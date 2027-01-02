@@ -1,0 +1,347 @@
+# Host tests that no other workflow runs.
+#
+# Each entry below was found by listing every Cargo manifest and every Python
+# test file in the checkout and comparing them with the commands in the other
+# workflow files. Only tests that no other workflow runs are listed here.
+# Test only: read-only token, no secrets, no guest boot, no signing, no
+# release artifacts, no writes outside the runner. Host results are not
+# Linux image acceptance.
+#
+# A failing test here is a real result. Do not weaken, skip or ignore it to
+# make this workflow pass; fix the code or the test in its own change.
+name: Unrun host tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/unrun-host-tests.yml
+      - rust-toolchain.toml
+      - apps/nagi-files/examples/pixel-preview/**
+      - apps/nagi-settings/**
+      - crates/nagi-c2-accepted-connection-proof-contract/**
+      - crates/nagi-fat32/**
+      - crates/nagi-init-spawn-contract/**
+      - crates/nagi-local-ai-channel/**
+      - crates/nagi-network-broker-contract/**
+      - crates/nagi-profile-volume-owner/**
+      - crates/nagi-service-contract/**
+      - crates/nagi-settings-watch-contract/**
+      - crates/nagi-system-service-launch/**
+      - fuzz/**
+      - samples/hello-nagi/**
+      - tests/service-package-trust-consumer/**
+      - tools/browser-fontconfig/**
+      - tools/linux-boot/**
+      - tools/nagi-cli/scripts/**
+      - tools/nagi-release/**
+      - tools/service-artifact-preflight/**
+      - user/nagi-dhcp-link-probe/**
+      - user/nagi-servo-broker-fixture/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/unrun-host-tests.yml
+      - rust-toolchain.toml
+      - apps/nagi-files/examples/pixel-preview/**
+      - apps/nagi-settings/**
+      - crates/nagi-c2-accepted-connection-proof-contract/**
+      - crates/nagi-fat32/**
+      - crates/nagi-init-spawn-contract/**
+      - crates/nagi-local-ai-channel/**
+      - crates/nagi-network-broker-contract/**
+      - crates/nagi-profile-volume-owner/**
+      - crates/nagi-service-contract/**
+      - crates/nagi-settings-watch-contract/**
+      - crates/nagi-system-service-launch/**
+      - fuzz/**
+      - samples/hello-nagi/**
+      - tests/service-package-trust-consumer/**
+      - tools/browser-fontconfig/**
+      - tools/linux-boot/**
+      - tools/nagi-cli/scripts/**
+      - tools/nagi-release/**
+      - tools/service-artifact-preflight/**
+      - user/nagi-dhcp-link-probe/**
+      - user/nagi-servo-broker-fixture/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unrun-host-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: 4
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rust:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # manifest: the Cargo.toml to test.
+        # args: extra `cargo test` arguments, such as the feature the tests
+        #   are written for.
+        # test_args: arguments after `--` for the test binaries.
+        # seed: for a crate without its own Cargo.lock, the lock file to start
+        #   from. The step fails if the crate would need any registry package
+        #   that is not already in the seed, so nothing new is resolved.
+        #   `no-registry` means the crate may not use any registry package.
+        # minimum: tests that must pass. It was the number of tests in the
+        #   entry when the entry was added. Lower it only in a change that
+        #   removes tests on purpose.
+        include:
+          - name: Files pixel preview example
+            manifest: apps/nagi-files/examples/pixel-preview/Cargo.toml
+            minimum: 1
+          - name: Settings (default features)
+            manifest: apps/nagi-settings/Cargo.toml
+            minimum: 82
+          - name: Settings (linux-settings-product)
+            manifest: apps/nagi-settings/Cargo.toml
+            args: --features linux-settings-product
+            minimum: 88
+          - name: Settings package preparer
+            manifest: apps/nagi-settings/package-preparer/Cargo.toml
+            minimum: 3
+          - name: C2 accepted connection proof contract
+            manifest: crates/nagi-c2-accepted-connection-proof-contract/Cargo.toml
+            args: --features c2-issuer
+            seed: crates/nagi-peer-authenticated-connection/Cargo.lock
+            minimum: 1
+          - name: FAT32
+            manifest: crates/nagi-fat32/Cargo.toml
+            seed: Cargo.lock
+            minimum: 7
+          - name: Init spawn contract
+            manifest: crates/nagi-init-spawn-contract/Cargo.toml
+            seed: no-registry
+            minimum: 2
+          - name: Local AI channel
+            manifest: crates/nagi-local-ai-channel/Cargo.toml
+            minimum: 11
+          - name: Network broker contract
+            manifest: crates/nagi-network-broker-contract/Cargo.toml
+            minimum: 9
+          - name: Profile volume owner
+            manifest: crates/nagi-profile-volume-owner/Cargo.toml
+            # ci.yml runs these exact tests with root privileges, which they
+            # need. Every other test in the crate runs here without root.
+            test_args: >-
+              --exact
+              --skip linux_data::tests::notes_reservation_returns_stable_private_app_process_root
+              --skip linux_data::tests::settings_and_calendar_roots_are_separate_and_reopen_with_exact_bindings
+              --skip linux_data::tests::settings_and_calendar_roots_resume_trusted_interrupted_reservations
+              --skip linux_data::tests::files_reservation_pins_the_original_root_identity
+              --skip linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity
+              --skip linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
+              --skip files_root::tests::durable_entry_id_survives_rename_and_reopen_without_aliasing_a_copy
+              --skip files_root::tests::concurrent_legacy_entry_reads_publish_one_durable_id
+              --skip files_root::tests::files_search_index_lock_is_shared_across_independent_owner_views
+              --skip files_root::tests::durable_entry_id_rejects_non_file_and_non_directory_entries
+              --skip files_root::tests::durable_entry_id_rejects_replacement_of_the_checked_entry
+              --skip files_root::tests::verified_durable_directory_visits_the_open_directory_after_rename
+              --skip linux_data::files_entry_id_rejects_unknown_version_zero_and_wrong_length
+            minimum: 89
+          - name: Service contract
+            manifest: crates/nagi-service-contract/Cargo.toml
+            seed: crates/nagi-capability/Cargo.lock
+            minimum: 1
+          - name: Settings watch contract
+            manifest: crates/nagi-settings-watch-contract/Cargo.toml
+            minimum: 11
+          - name: System service launch
+            manifest: crates/nagi-system-service-launch/Cargo.toml
+            minimum: 42
+          - name: Parser regression unit tests
+            manifest: fuzz/Cargo.toml
+            minimum: 12
+          - name: Hello Nagi sample
+            manifest: samples/hello-nagi/Cargo.toml
+            minimum: 1
+          - name: Service package trust consumer
+            manifest: tests/service-package-trust-consumer/Cargo.toml
+            minimum: 6
+          - name: Notes desktop development crates
+            manifest: tools/linux-boot/notes-desktop-dev-20261116/Cargo.toml
+            # notes-codec already runs in ci.yml. The desktop tests call the
+            # host preview entry points, which exist only with this feature.
+            args: >-
+              --workspace --exclude notes-files-codec-candidate
+              --features nagi-linux-notes-desktop-dev/dev-host-preview
+            minimum: 99
+          - name: Task24 login package preparer
+            manifest: tools/linux-boot/task24-login/package-preparer/Cargo.toml
+            minimum: 3
+          - name: DHCP link probe
+            manifest: user/nagi-dhcp-link-probe/Cargo.toml
+            minimum: 9
+          - name: Servo broker fixture
+            manifest: user/nagi-servo-broker-fixture/Cargo.toml
+            minimum: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Use a seed lock file for a crate without its own
+        if: matrix.seed != ''
+        shell: bash
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+          SEED: ${{ matrix.seed }}
+        run: |
+          set -euo pipefail
+          lock="$(dirname "$MANIFEST")/Cargo.lock"
+          if [[ -e "$lock" ]]; then
+            echo "::error::$lock exists; remove the seed from this entry"
+            exit 1
+          fi
+          if [[ "$SEED" != no-registry ]]; then
+            cp -- "$SEED" "$lock"
+          fi
+          # Writes the crate's own lock, keeping only what the crate uses.
+          cargo +nightly-2025-08-01 metadata --format-version 1 --manifest-path "$MANIFEST" >/dev/null
+          python3 -I - "$SEED" "$lock" <<'PY'
+          import sys
+          import tomllib
+
+          seed, lock = sys.argv[1], sys.argv[2]
+
+          def registry_packages(path):
+              with open(path, "rb") as file:
+                  packages = tomllib.load(file).get("package", [])
+              return {(p["name"], p["version"]) for p in packages if "source" in p}
+
+          allowed = set() if seed == "no-registry" else registry_packages(seed)
+          new = sorted(registry_packages(lock) - allowed)
+          if new:
+              for name, version in new:
+                  print(f"::error::{name} {version} is not in {seed}")
+              sys.exit(1)
+          print(f"every registry package comes from {seed}")
+          PY
+      - name: Test
+        shell: bash
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+          ARGS: ${{ matrix.args }}
+          TEST_ARGS: ${{ matrix.test_args }}
+          MINIMUM: ${{ matrix.minimum }}
+        run: |
+          set -euo pipefail
+          read -ra args <<< "$ARGS"
+          read -ra test_args <<< "$TEST_ARGS"
+          # The Notes desktop tests write their fixtures below this directory.
+          CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/unrun-host-tests.XXXXXX")
+          export CODEC_CANDIDATE_TMP
+          log="$RUNNER_TEMP/unrun-host-test.log"
+          status=0
+          cargo +nightly-2025-08-01 test --manifest-path "$MANIFEST" --locked "${args[@]}" \
+            -- --color never "${test_args[@]}" 2>&1 | tee "$log" || status=$?
+          # Tests that were compiled out or left unselected must fail here.
+          passed="$(awk '/^test result: / { total += $4 } END { print total + 0 }' "$log")"
+          printf '%s %s: %s passed, at least %s expected\n' "$MANIFEST" "$ARGS" "$passed" "$MINIMUM"
+          if (( status != 0 )); then
+            grep -E '^test .* \.\.\. FAILED$' "$log" | sed 's/^/::error::/' || true
+            exit "$status"
+          fi
+          if (( passed < MINIMUM )); then
+            printf '::error::%s ran %s tests, expected at least %s\n' "$MANIFEST" "$passed" "$MINIMUM"
+            exit 1
+          fi
+
+  python:
+    name: Python host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+      - name: Install host tools the tests call
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cpio e2fsprogs file fontconfig
+          command -v mke2fs debugfs e2fsck cpio file fc-list fc-match fc-pattern fc-cache
+      - name: Run every listed test file
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Each file runs on its own so one failure does not hide the others.
+          tests=(
+            tools/browser-fontconfig/test_fontconfig.py
+            tools/linux-boot/notes-desktop-dev-20261116/test_export_build_nagi_init_stage.py
+            tools/linux-boot/pt-caseid-runtime-v1/runtime-v5/test_linux_runtime_candidate.py
+            tools/linux-boot/test_boot_acceptance.py
+            tools/linux-boot/test_build_dev_service_cpio.py
+            tools/linux-boot/test_home_search_destinations.py
+            tools/linux-boot/test_home_search_fixture.py
+            tools/linux-boot/test_home_search_frames.py
+            tools/linux-boot/test_home_search_receipt.py
+            tools/linux-boot/test_main_image_evidence.py
+            tools/linux-boot/test_main_image_longrun.py
+            tools/linux-boot/test_package_inventory_observation.py
+            tools/linux-boot/test_prepare.py
+            tools/linux-boot/test_run_notification_reboot.py
+            tools/linux-boot/test_run_package_bootstrap_interrupt.py
+            tools/linux-boot/test_service_lifecycle_log.py
+            tools/linux-boot/test_system_verity.py
+            tools/linux-boot/test_system_verity_build_inputs.py
+            tools/linux-boot/test_verify_linux_source.py
+            tools/linux-boot/tests/test_build_development_servo_media.py
+            tools/linux-boot/tests/test_development_local_ai_bundle.py
+            tools/linux-boot/tests/test_development_servo_preflight.py
+            tools/linux-boot/tests/test_local_ai_model_image_fixture.py
+            tools/linux-boot/tests/test_prepare_development_model_media.py
+            tools/linux-boot/tests/test_prepare_development_servo_media.py
+            tools/linux-boot/tests/test_task24_recovery_preflight.py
+            tools/linux-boot/tests/test_task24_run_preflight.py
+            tools/nagi-cli/scripts/test_pack_linux_musl_guest.py
+            tools/nagi-cli/scripts/test_verify_cargo_lock.py
+            tools/nagi-release/test_release.py
+            tools/service-artifact-preflight/tests/test_preflight.py
+          )
+          # test_prepare.py writes only below a directory that it is given.
+          NAGI_LINUX_BOOT_TEST_ROOT=$(mktemp -d "$RUNNER_TEMP/linux-boot-test.XXXXXX")
+          export NAGI_LINUX_BOOT_TEST_ROOT
+          # The nagi-cli script tests make their scratch directories in target/.
+          mkdir -p target
+          failed=()
+          for test in "${tests[@]}"; do
+            echo "::group::$test"
+            log="$(mktemp)"
+            status=0
+            run=(env)
+            if [[ "$test" == tools/linux-boot/tests/test_task24_recovery_preflight.py ]]; then
+              # It loads tools/linux-boot modules by file path, and those
+              # modules import their siblings by name.
+              run+=(PYTHONPATH=tools/linux-boot)
+            fi
+            "${run[@]}" python3 -B -m unittest discover \
+              -s "$(dirname "$test")" -p "$(basename "$test")" -v >"$log" 2>&1 || status=$?
+            cat "$log"
+            echo "::endgroup::"
+            if [[ "$status" -ne 0 ]]; then
+              echo "::error::$test failed"
+              failed+=("$test")
+            elif ! grep -Eq '^Ran [1-9][0-9]* tests?' "$log"; then
+              echo "::error::no tests ran in $test"
+              failed+=("$test")
+            fi
+          done
+          if [[ "${#failed[@]}" -gt 0 ]]; then
+            printf 'failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
