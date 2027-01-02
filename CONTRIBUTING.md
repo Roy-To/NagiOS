@@ -72,11 +72,22 @@ test, then use the repository commands as appropriate:
 ./nagi lint
 ```
 
-`build`, `test`, and `lint` cover the host-compatible workspace and exclude
-`nagi-kernel`; they do not replace a Nagi target build. Use the milestone's
-documented target and acceptance workflow for target changes. The supported
-top-level image and QEMU commands are `./nagi image`, `./nagi run`, and the
-milestone commands shown by `./nagi --help`.
+On a fresh host, first install the tools and fill the offline Cargo cache as
+the "きれいな checkout からの準備" section of the
+[developer guide (Japanese)](docs/developer-preview/README.md) describes.
+`./nagi` runs Cargo offline, so even `./nagi --help` fails before
+`cargo fetch --locked` has run.
+
+`build`, `test`, and `lint` cover the host-compatible Cargo workspace; they do
+not replace a Linux development image build or guest acceptance. `./nagi test`
+runs every workspace test without exclusions. That includes the 36 `nagi-init`
+cases in `tools/linux-boot/live_pid1_ci_tests.json`, which need real `clone3`,
+root-owned markers or privileged mounts and which CI runs as PID 1 in a
+diskless QEMU guest, so `./nagi test` fails on an ordinary developer host. Run
+the host set with the command in the guide's "ホスト試験を CI と同じ範囲で実行する"
+section instead. `./nagi run` boots a prepared Linux development image. The
+older custom-kernel `image` and milestone QEMU commands were withdrawn, and
+`./nagi image` now reports an unknown command.
 
 Report exact commands, relevant outputs, commit or source revision, host and
 toolchain, and whether QEMU/acceptance ran. Separate verified results from

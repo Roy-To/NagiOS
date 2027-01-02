@@ -28,7 +28,59 @@
 
 Rust ツールチェーンは [`rust-toolchain.toml`](../../rust-toolchain.toml)、
 ホスト依存関係と OVMF の候補は [`nagi.toml`](../../nagi.toml) に記録されています。
-まずリポジトリのルートで実行します。
+初めて準備するホストでは、先に次の「きれいな checkout からの準備」を済ませてください。
+準備ができたら、リポジトリのルートで実行します。
+
+### きれいな checkout からの準備（Linux x86-64、Ubuntu 24.04 の例）
+
+2027-01-02 に、道具が何も入っていない Ubuntu 24.04 のコンテナーで、
+この節の手順だけで `doctor`、`fetch`、`build`、`lint`、`fmt` とホスト試験
+（下の「ホスト試験を CI と同じ範囲で実行する」）まで通ることを確かめました。
+ほかの Linux ではパッケージ名を読み替えてください。Windows と macOS では
+この節の手順を確かめていません。
+
+1. 基本の道具を入れます。C コンパイラー（`cc`）がないと、`./nagi` 自体の
+   ビルドが ``linker `cc` not found`` で止まります。
+
+   ```sh
+   sudo apt-get install -y git curl ca-certificates build-essential
+   ```
+
+2. [rustup](https://rustup.rs/) を入れます。Rust 本体は入れなくてかまいません
+   （`--default-toolchain none`）。リポジトリで最初に `cargo` を実行したときに、
+   `rust-toolchain.toml` の toolchain と `rustfmt`、`clippy` が入ります。
+   rustup を入れていない状態の `./nagi` は
+   `Cargo was not found; install the toolchain from rust-toolchain.toml` で止まります。
+
+3. `doctor` が調べる道具を入れます。Ubuntu 24.04 の `clang` は 18 で、
+   `nagi.toml` の下限 19 を満たさないため、`doctor` が
+   `reported unsupported or unparseable version` で失敗します。19 の版を入れ、
+   先に見つかるようにします。
+
+   ```sh
+   sudo apt-get install -y clang-19 lld-19 llvm-19 qemu-system-x86 ovmf cmake meson ninja-build python3
+   export PATH=/usr/lib/llvm-19/bin:$PATH
+   ```
+
+   CI（`.github/workflows/ci.yml` の `ubuntu-host`）は PATH の代わりに
+   `update-alternatives` で `clang` を 19 に切り替えています。CI はほかに
+   `acl`、`lsof`、`e2fsprogs`、`openssl` も入れますが、この節の手順では使いませんでした。
+
+4. Cargo の依存を取得します。ネットワークが要るのはここまでです。
+   `./nagi` は `cargo run --offline` で動くため、取得前の `./nagi --help` は
+   ``no matching package named `serde_json` found`` で失敗します。
+   `tools/legal` は別の lockfile なので別に取得が要り、取得しないと `./nagi test` の
+   Legal の試験が ``no matching package named `toml` found`` で失敗します。
+   `./nagi fetch` はフォントと smoltcp の固定情報の準備だけで、Cargo の依存は取得しません。
+
+   ```sh
+   cargo fetch --locked
+   cargo fetch --manifest-path tools/legal/Cargo.toml --locked
+   ```
+
+5. このあと、下の POSIX ホストの手順（`./nagi doctor` から）を進めます。
+   `./nagi test` は、普通の開発ホストでは下の「ホスト試験を CI と同じ範囲で実行する」
+   に書いた理由で失敗します。ホスト試験はそちらの手順で実行してください。
 
 macOS で Homebrew 版 Rust も使っている場合は、リポジトリの
 `rust-toolchain.toml` を選ぶ rustup shim が優先されるよう PATH を確認し、
@@ -78,6 +130,11 @@ python3 tools/linux-boot/make_dev_bundle.py path/to/prepared-task24-run
 ./nagi run
 ```
 
+準備済み Task24 の実行（`tools/linux-boot/task24_run_preflight.py` と署名つきイメージの
+ビルドで作るもの）を、きれいな checkout から作る手順は、このガイドにはまだ書いていません。
+文書だけで進める場合、開発イメージの起動はここで止まります。開発イメージの起動は
+開発用で、正式な受け入れではありません。
+
 既定の出力先は `out/linux-dev/` です。バンドル作成は準備済みの成果物を
 コピーし、同名バンドルがある場合は失敗します。System は読み取り専用で、
 Data はバンドル内の書き込み可能なコピーを次回も使います。
@@ -101,6 +158,48 @@ Data はバンドル内の書き込み可能なコピーを次回も使います
 `--ci` は対象リビジョンの結果を `out/test-results/` に JSON で記録します。
 旧ゲスト受け入れの記録は [`implementation_status.md`](../implementation_status.md)
 と各 workstream にあります。0.2 の未確認事項は全体点検を参照してください。
+
+### ホスト試験を CI と同じ範囲で実行する
+
+`./nagi test` は workspace 全体に `cargo test` を実行し、何も除外しません。
+このうち [`tools/linux-boot/live_pid1_ci_tests.json`](../../tools/linux-boot/live_pid1_ci_tests.json)
+に並んだ `nagi-init` の 36 件は、本物の `clone3`、root が持つ目印、特権つきの mount が要るため、
+CI では除外し、別の手順で diskless QEMU の PID 1 として実行しています。
+普通の開発ホストではこれらが失敗し、`cargo test` はその crate で止まるので、
+あとの crate の試験は実行されません。2027-01-02 に root ではない利用者で
+`./nagi test` を実行したところ、`nagi-init` の 35 件が失敗して止まりました。
+これは試験の失敗を隠すための除外ではありません。除外した試験は、CI の
+「Required Linux PID1 lifecycle tests in diskless QEMU」と、root で確かめる手順で実行されます。
+
+CI の `ubuntu-host` の「Test host-compatible workspace」と同じ範囲は、
+リポジトリのルートで次のように実行します（bash）。
+
+```bash
+mapfile -t guest_only < <(python3 -c 'import json; from pathlib import Path; print(*json.loads(Path("tools/linux-boot/live_pid1_ci_tests.json").read_text()), sep=chr(10))')
+host_args=(--exact)
+for test_name in "${guest_only[@]}"; do host_args+=(--skip "$test_name"); done
+host_args+=(
+  --skip tests::first_owner_registration_saves_locale_before_account_and_reopens_it
+  --skip tests::first_owner_registration_locale_failure_prevents_account_publication
+  --skip tests::first_owner_publication_failure_retains_the_saved_locale
+)
+CODEC_CANDIDATE_TMP=$(mktemp -d)
+export CODEC_CANDIDATE_TMP
+cargo test --workspace --locked --offline --no-fail-fast -- "${host_args[@]}"
+```
+
+最後の 3 件は、CI が root で別に確かめる試験です。除外する一覧は CI と同じものを使い、
+ここに書き写した一覧と `ci.yml` が違っていれば `ci.yml` に合わせてください。
+
+ディレクトリの権限を確かめる試験は、umask が `022` のときの権限を前提にしています。
+umask が `000` のシェル（たとえば `docker exec` の既定）では、package store や
+Data root の試験が `Unavailable` や `not an owner-controlled directory` で失敗します。
+実行前に `umask 022` にしてください。
+
+2027-01-02 の確認（commit `1324d189`、Ubuntu 24.04 のコンテナー、umask 022）では、
+この手順で 2091 件が通り、失敗は 0 件、無視は 15 件でした。同じ commit の CI
+（[run 53280173448](https://github.com/Roy-To/NagiOS/actions/runs/53280173448)）の
+`ubuntu-host` も成功しています。これはホストの試験で、QEMU でのゲストの受け入れではありません。
 
 ## SDK サンプル
 
