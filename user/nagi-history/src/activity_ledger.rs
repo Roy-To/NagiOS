@@ -329,7 +329,6 @@ impl ActivityLedger {
         let expected_checksum = read_u64(input, 28).ok_or(ActivityLedgerError::CorruptArchive)?;
         if count > MAX_ACTIVITY_RECORDS
             || next_sequence == 0
-            || next_sequence != count as u64 + 1
             || input[20..28].iter().any(|byte| *byte != 0)
             || payload_length != input.len() - ARCHIVE_HEADER_BYTES
             || crate::archive_checksum(input) != expected_checksum
@@ -340,11 +339,13 @@ impl ActivityLedger {
         let mut restored = Self::new();
         restored.next_sequence = next_sequence;
         let mut offset = ARCHIVE_HEADER_BYTES;
+        let mut previous_sequence = 0;
         for index in 0..count {
             let record = decode_record(input, &mut offset)?;
-            if record.sequence != index as u64 + 1 {
+            if record.sequence <= previous_sequence || record.sequence >= next_sequence {
                 return Err(ActivityLedgerError::CorruptArchive);
             }
+            previous_sequence = record.sequence;
             if let Some(transaction_id) = record.transaction_id {
                 if restored.record_for_transaction(transaction_id).is_some() {
                     return Err(ActivityLedgerError::CorruptArchive);
@@ -981,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sequence_gaps_in_checksum_valid_archives() {
+    fn restores_sparse_v1_sequences_and_preserves_the_next_sequence() {
         let ledger = new_two_record_ledger();
         let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
         let length = ledger
@@ -995,10 +996,31 @@ mod tests {
         archive[8..16].copy_from_slice(&4_u64.to_le_bytes());
         refresh_archive_checksum(&mut archive[..length]);
 
-        assert_eq!(
-            ActivityLedger::restore_recoverable(&archive[..length]),
-            Err(ActivityLedgerError::CorruptArchive)
-        );
+        let mut restored = ActivityLedger::restore_recoverable(&archive[..length])
+            .expect("legacy v1 accepted monotonic sparse sequences");
+        assert_eq!(restored.record_at(0).unwrap().sequence(), 1);
+        assert_eq!(restored.record_at(1).unwrap().sequence(), 3);
+        assert_eq!(restored.next_sequence, 4);
+
+        let mut round_trip = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let round_trip_length = restored
+            .serialize_recoverable(&mut round_trip)
+            .expect("re-serialize legacy v1 archive");
+        assert_eq!(&round_trip[..round_trip_length], &archive[..length]);
+
+        let next = restored
+            .record_action(ActivityRecordInput {
+                occurred_at: 3,
+                context: CONTEXT,
+                transaction_id: None,
+                user_intent: "continue a sparse legacy archive",
+                selected_model: None,
+                action_id: "file.search",
+                plan_summary: "query=continued",
+                object_ids: &[],
+            })
+            .expect("append after legacy sparse sequence");
+        assert_eq!(next, 4);
     }
 
     #[test]
@@ -1009,7 +1031,30 @@ mod tests {
             .serialize_recoverable(&mut archive)
             .expect("serialize bounded archive");
 
-        archive[8..16].copy_from_slice(&4_u64.to_le_bytes());
+        archive[8..16].copy_from_slice(&2_u64.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        assert_eq!(
+            ActivityLedger::restore_recoverable(&archive[..length]),
+            Err(ActivityLedgerError::CorruptArchive)
+        );
+    }
+
+    #[test]
+    fn rejects_non_monotonic_record_sequences_with_valid_header_and_checksum() {
+        let ledger = new_two_record_ledger();
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize bounded archive");
+        let first_record_offset = ARCHIVE_HEADER_BYTES;
+        let second_record_offset =
+            first_record_offset + record_encoded_length(ledger.record_at(0).expect("first record"));
+
+        archive[first_record_offset..first_record_offset + 8].copy_from_slice(&2_u64.to_le_bytes());
+        archive[second_record_offset..second_record_offset + 8]
+            .copy_from_slice(&1_u64.to_le_bytes());
+        archive[8..16].copy_from_slice(&3_u64.to_le_bytes());
         refresh_archive_checksum(&mut archive[..length]);
 
         assert_eq!(
