@@ -1092,6 +1092,26 @@ impl BootOwnerConsole {
         })
     }
 
+    /// Clear the previous Desktop's queued records before making the Unlock
+    /// frame visible. Input typed against the visible Unlock frame then stays
+    /// queued for its input loop instead of being consumed by this drain.
+    #[cfg(all(
+        any(nagi_release_build, test),
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))]
+    pub(super) fn present_unlock_after_discard(
+        &mut self,
+        mut present_unlock: impl FnMut(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let events_lost = self.discard_queued_keyboard_input()?;
+        present_unlock(self)?;
+        if events_lost {
+            present_unlock(self)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn run_registration<SaveAccount, E>(
         &mut self,
         mut screen: LinuxOwnerRegistration<SaveAccount>,
@@ -1409,11 +1429,25 @@ mod tests {
         record(0, 0, 0); // SYN_REPORT.
 
         let mut console = registration_test_console(File::from(OwnedFd::from(keyboard)));
-        assert!(console.discard_queued_keyboard_input().unwrap());
+
+        let mut unlock_visible = false;
+        let mut presentations = 0;
+        console
+            .present_unlock_after_discard(|_| {
+                presentations += 1;
+                if !unlock_visible {
+                    unlock_visible = true;
+                    // A key typed after the frame is presented must remain
+                    // available to Unlock; it is written after the drain.
+                    record(libnagi::INPUT_EVENT_KEY, 30, 1);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(unlock_visible);
+        assert_eq!(presentations, 2);
         assert!(!console.discard_until_sync_report);
 
-        // Input arriving after the old queue drains remains available to Unlock.
-        record(libnagi::INPUT_EVENT_KEY, 30, 1);
         assert_eq!(
             console
                 .next_console_key_timeout(std::time::Duration::ZERO)

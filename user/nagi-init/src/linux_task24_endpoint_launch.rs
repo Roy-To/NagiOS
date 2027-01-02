@@ -1246,18 +1246,10 @@ pub(super) fn run_release_login(
                                     .map_err(|_| BackendError::Unavailable)?,
                             );
                             console
-                                .present_unlock(&unlock)
+                                .present_unlock_after_discard(|console| {
+                                    console.present_unlock(&unlock)
+                                })
                                 .map_err(|_| BackendError::Unavailable)?;
-                            // Desktop and Unlock share this keyboard descriptor. Clear
-                            // records queued during logout before accepting Unlock input.
-                            if console
-                                .discard_queued_keyboard_input()
-                                .map_err(|_| BackendError::Unavailable)?
-                            {
-                                console
-                                    .present_unlock(&unlock)
-                                    .map_err(|_| BackendError::Unavailable)?;
-                            }
                             continue;
                         }
                     } else if storage.end().is_ok() {
