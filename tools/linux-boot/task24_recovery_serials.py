@@ -13,6 +13,14 @@ import json
 import re
 from pathlib import Path
 
+MAX_CLI_SERIAL_BYTES = 4 * 1024 * 1024
+MAX_SERIAL_BYTES = MAX_CLI_SERIAL_BYTES  # Preserve the existing CLI-limit name.
+MAX_VALIDATED_SERIAL_BYTES = 16 * 1024 * 1024
+
+
+class SerialInputError(ValueError):
+    """The supplied serial is too large or is not valid UTF-8."""
+
 MOUNT = "NAGI_DEV_IDENTITY_DATA_MOUNTED retained_fd=true"
 SESSION = "NAGI_DEV_TASK24_SESSION_ATTACHED"
 HANDSHAKE = "NAGI_DEV_TASK24_IDENTITY_HANDSHAKE_COMPLETED"
@@ -86,12 +94,35 @@ NOTE_PATTERNS = {
 
 
 def _complete_lines(serial: str, phase: str) -> list[str]:
+    if len(serial) > MAX_VALIDATED_SERIAL_BYTES:
+        raise SerialInputError(
+            f"{phase} serial input exceeds {MAX_VALIDATED_SERIAL_BYTES} bytes"
+        )
+    try:
+        serial_bytes = serial.encode("utf-8")
+    except UnicodeEncodeError:
+        raise SerialInputError(f"{phase} serial input is not valid UTF-8") from None
+    if len(serial_bytes) > MAX_VALIDATED_SERIAL_BYTES:
+        raise SerialInputError(
+            f"{phase} serial input exceeds {MAX_VALIDATED_SERIAL_BYTES} bytes"
+        )
     if not serial.endswith(("\n", "\r")):
         raise ValueError(f"{phase} serial ends with a partial line")
     lines = serial.splitlines()
     if any(line.startswith(FAILURES) for line in lines):
         raise ValueError(f"{phase} serial contains a recovery or lifecycle failure")
     return lines
+
+
+def _read_serial_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        data = stream.read(MAX_CLI_SERIAL_BYTES + 1)
+    if len(data) > MAX_CLI_SERIAL_BYTES:
+        raise SerialInputError(f"serial input exceeds {MAX_CLI_SERIAL_BYTES} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SerialInputError("serial input is not valid UTF-8") from None
 
 
 def _unique_index(lines: list[str], marker: str, phase: str, *, prefix: bool = False) -> int:
@@ -534,10 +565,12 @@ def main() -> None:
         return
     if args.save_serial is None or args.read_serial is None:
         parser.error("provide --save-serial and --read-serial, or --self-check")
-    result = validate_save_read(
-        args.save_serial.read_text(encoding="utf-8", errors="replace"),
-        args.read_serial.read_text(encoding="utf-8", errors="replace"),
-    )
+    try:
+        save_serial = _read_serial_file(args.save_serial)
+        read_serial = _read_serial_file(args.read_serial)
+    except SerialInputError as error:
+        parser.error(str(error))
+    result = validate_save_read(save_serial, read_serial)
     print(json.dumps(result, sort_keys=True))
 
 

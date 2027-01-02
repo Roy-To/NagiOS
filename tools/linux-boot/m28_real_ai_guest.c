@@ -45,6 +45,37 @@ static unsigned long kib(const char *path, const char *field) {
     return 0;
 }
 
+static int no_model_control(const char *path) {
+    FILE *file = fopen(path, "re");
+    if (!file) return -1;
+    char cmdline[4096];
+    const bool complete = fgets(cmdline, sizeof(cmdline), file) && strchr(cmdline, '\n');
+    fclose(file);
+    if (!complete) {
+        errno = EINVAL;
+        return -1;
+    }
+    char *cursor;
+    for (char *word = strtok_r(cmdline, " \t\n", &cursor); word;
+         word = strtok_r(NULL, " \t\n", &cursor)) {
+        if (strcmp(word, "nagi.m28-control=1") == 0) return 1;
+    }
+    return 0;
+}
+
+static void measure_control(int serial) {
+    const long deadline = now_seconds() + SAMPLE_WINDOW_SEC;
+    dprintf(serial, "nagi-m28-control: sample-window=started\n");
+    while (now_seconds() < deadline) {
+        unsigned long available = kib("/proc/meminfo", "MemAvailable:");
+        if (!available) fail(serial, "control-memory");
+        dprintf(serial, "nagi-m28-control: sample mem_available_kib=%lu\n", available);
+        sleep(1);
+    }
+    dprintf(serial, "nagi-m28-control: sample-window=stopped\n");
+    _exit(0);
+}
+
 static void start_engine(int output) {
     int null = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (null < 0 || dup2(null, STDIN_FILENO) < 0 || dup2(output, STDOUT_FILENO) < 0 ||
@@ -73,7 +104,15 @@ static void measure(void) {
      * The fixture mounts the third, QEMU-read-only disk in a private mount
      * namespace and never mounts either product disk. */
     const long device_deadline = now_seconds() + 120;
-    while (access("/dev/vdc", F_OK) < 0 || access("/proc/meminfo", R_OK) < 0) {
+    while (access("/proc/meminfo", R_OK) < 0) {
+        if (now_seconds() >= device_deadline) fail(serial, "proc-memory");
+        sleep(1);
+    }
+    const int control = no_model_control("/proc/cmdline");
+    if (control < 0) fail(serial, "kernel-cmdline");
+    if (control) measure_control(serial);
+
+    while (access("/dev/vdc", F_OK) < 0) {
         if (now_seconds() >= device_deadline) fail(serial, "device");
         sleep(1);
     }
@@ -97,6 +136,7 @@ static void measure(void) {
     char status_path[64];
     snprintf(status_path, sizeof(status_path), "/proc/%ld/status", (long)child);
     unsigned long emitted = 0;
+    unsigned long pre_output_minimum = 0;
     long deadline = now_seconds() + LOAD_LIMIT_SEC;
     long sample_after = 0;
     bool live_window = false;
@@ -122,7 +162,18 @@ static void measure(void) {
             failure = "engine-exited-early";
             break;
         }
-        if (!emitted || now_seconds() < sample_after) continue;
+        if (!emitted) {
+            unsigned long available = kib("/proc/meminfo", "MemAvailable:");
+            if (!available) {
+                failure = "pre-output-memory";
+                break;
+            }
+            if (!pre_output_minimum || available < pre_output_minimum) {
+                pre_output_minimum = available;
+            }
+            continue;
+        }
+        if (now_seconds() < sample_after) continue;
         unsigned long available = kib("/proc/meminfo", "MemAvailable:");
         unsigned long rss = kib(status_path, "VmRSS:");
         if (!available || !rss) {
@@ -130,6 +181,10 @@ static void measure(void) {
             break;
         }
         if (!live_window) {
+            if (pre_output_minimum) {
+                dprintf(serial, "nagi-m28-ai: memory phase=pre-output-minimum "
+                        "mem_available_kib=%lu\n", pre_output_minimum);
+            }
             live_window = true;
             deadline = now_seconds() + SAMPLE_WINDOW_SEC;
             dprintf(serial, "nagi-m28-ai: generation=started\n");

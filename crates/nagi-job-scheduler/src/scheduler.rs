@@ -493,6 +493,9 @@ pub struct Scheduler {
     runtime: Arc<Mutex<RuntimeState>>,
     id_sequence: Arc<AtomicU64>,
     dispatch_lock: Arc<Mutex<()>>,
+    // Keep the marker revision so a stale retry cannot clear a newer marker
+    // committed by another dispatch of the same job.
+    authorization_unavailable_ids: Arc<Mutex<Option<HashMap<JobId, u64>>>>,
     diagnostic_dispatch: Arc<DiagnosticDispatchQueue>,
 }
 
@@ -625,6 +628,7 @@ impl Scheduler {
             runtime: Arc::new(Mutex::new(RuntimeState::default())),
             id_sequence: Arc::new(AtomicU64::new(1)),
             dispatch_lock: Arc::new(Mutex::new(())),
+            authorization_unavailable_ids: Arc::new(Mutex::new(None)),
             diagnostic_dispatch: Arc::new(DiagnosticDispatchQueue::default()),
         })
     }
@@ -1080,6 +1084,7 @@ impl Scheduler {
     /// the virtual clock or cancel from another thread while it cooperates.
     pub fn dispatch_one(&self) -> Result<DispatchResult, SchedulerError> {
         self.ensure_clock_available()?;
+        let blocked_authorization = self.requeue_authorization_unavailable()?;
         let selection = {
             // Recovery and claim/control installation share this lock so a
             // recovered record cannot be claimed after its control was missed.
@@ -1139,7 +1144,7 @@ impl Scheduler {
                         .map_err(|_| SchedulerError::RuntimeStatePoisoned)?
                         .active
                         .insert(claimed.id().clone(), control.clone());
-                    selected = Some((claimed, provider, control, now));
+                    selected = Some((candidate, claimed, provider, control, now));
                     break;
                 }
                 Ok(selected)
@@ -1153,8 +1158,11 @@ impl Scheduler {
             }
         };
 
-        let Some((claimed, provider, control, now)) = selected else {
+        let Some((queued, claimed, provider, control, now)) = selected else {
             self.drain_diagnostics();
+            if let Some(error) = blocked_authorization {
+                return Err(SchedulerError::Authorization(error));
+            }
             return Ok(DispatchResult::Idle);
         };
         let _active_guard = ActiveRunGuard {
@@ -1175,7 +1183,6 @@ impl Scheduler {
                 attempt: claimed.attempt_count(),
             });
         }
-        self.emit_for_record(now, JobEventCode::Started, &claimed, None);
         let attempted_attempt = claimed.attempt_count();
 
         let (current, claim_is_current) = self.current_active_claim(&claimed, &control)?;
@@ -1191,15 +1198,41 @@ impl Scheduler {
             });
         }
 
-        if self
+        let authorization = self
             .authorization
-            .authorize_handler(claimed.owner(), claimed.handler())
-            .is_err()
-        {
-            let completion =
-                self.complete_authorization_denied_with_clock_retention(claimed, &control, false)?;
-            return Ok(completion.into_dispatch_result(attempted_attempt));
+            .authorize_handler(claimed.owner(), claimed.handler());
+        let (current, claim_is_current) = self.current_active_claim(&claimed, &control)?;
+        if !claim_is_current {
+            if let Some(completion) =
+                self.settle_pre_execution_stop(&claimed, &current, &control)?
+            {
+                return Ok(completion.into_dispatch_result(attempted_attempt));
+            }
+            return Ok(DispatchResult::Superseded {
+                record: Box::new(current),
+                attempt: attempted_attempt,
+            });
         }
+
+        match authorization {
+            Ok(()) => {}
+            Err(error) if error.code() == AuthorizationErrorCode::Denied => {
+                self.emit_for_record(now, JobEventCode::Started, &claimed, None);
+                let completion = self
+                    .complete_authorization_denied_with_clock_retention(claimed, &control, false)?;
+                return Ok(completion.into_dispatch_result(attempted_attempt));
+            }
+            Err(error) => {
+                if let Some(completion) = self
+                    .mark_authorization_unavailable_before_execution(&claimed, &queued, &control)?
+                {
+                    return Ok(completion.into_dispatch_result(attempted_attempt));
+                }
+                return Err(SchedulerError::Authorization(error));
+            }
+        }
+
+        self.emit_for_record(now, JobEventCode::Started, &claimed, None);
 
         if self.sample_time().is_err() {
             self.retain_clock_outcome(claimed, None, false)?;
@@ -1225,6 +1258,155 @@ impl Scheduler {
         .unwrap_or(HandlerOutcome::Failed(JobFailureCode::Permanent));
         let completion = self.complete_with_clock_retention(claimed, outcome, &control, true)?;
         Ok(completion.into_dispatch_result(attempted_attempt))
+    }
+
+    fn requeue_authorization_unavailable(
+        &self,
+    ) -> Result<Option<AuthorizationError>, SchedulerError> {
+        let mut blocked_ids = {
+            let mut tracked = self
+                .authorization_unavailable_ids
+                .lock()
+                .map_err(|_| SchedulerError::RuntimeStatePoisoned)?;
+            if tracked.is_none() {
+                let records = self.store.list().map_err(SchedulerError::Store)?;
+                *tracked = Some(
+                    records
+                        .into_iter()
+                        .filter(|record| {
+                            matches!(record.state(), JobState::Interrupted)
+                                && record.pre_execution_authorization_unavailable()
+                        })
+                        .map(|record| (record.id().clone(), record.revision()))
+                        .collect(),
+                );
+            }
+            tracked
+                .as_ref()
+                .expect("authorization-unavailable index initialized")
+                .iter()
+                .map(|(id, revision)| (id.clone(), *revision))
+                .collect::<Vec<_>>()
+        };
+        blocked_ids.sort_by(|(left, _), (right, _)| left.cmp(right));
+        if blocked_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let now = self.sample_time()?;
+        let mut first_unavailable = None;
+        for (id, indexed_revision) in blocked_ids {
+            let Some(mut record) = self.store.get(&id).map_err(SchedulerError::Store)? else {
+                self.forget_authorization_unavailable(&id, indexed_revision)?;
+                continue;
+            };
+            if !matches!(record.state(), JobState::Interrupted)
+                || !record.pre_execution_authorization_unavailable()
+            {
+                self.forget_authorization_unavailable(&id, indexed_revision)?;
+                continue;
+            }
+            self.remember_authorization_unavailable(&id, record.revision())?;
+            match self
+                .authorization
+                .authorize_handler(record.owner(), record.handler())
+            {
+                Err(error) if error.code() != AuthorizationErrorCode::Denied => {
+                    first_unavailable.get_or_insert(error);
+                }
+                Ok(()) | Err(_) => {
+                    let marker_revision = record.revision();
+                    record
+                        .set_state(JobState::Queued, now)
+                        .map_err(|_| SchedulerError::InvalidTransition)?;
+                    match self.save_record(record) {
+                        Ok(saved) => {
+                            self.forget_authorization_unavailable(&id, marker_revision)?;
+                            self.emit_for_record_deferred(
+                                now,
+                                JobEventCode::StateTransition,
+                                &saved,
+                                None,
+                            );
+                        }
+                        Err(SchedulerError::Store(JobStoreError::Conflict)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        Ok(first_unavailable)
+    }
+
+    fn remember_authorization_unavailable(
+        &self,
+        id: &JobId,
+        revision: u64,
+    ) -> Result<(), SchedulerError> {
+        self.authorization_unavailable_ids
+            .lock()
+            .map_err(|_| SchedulerError::RuntimeStatePoisoned)?
+            .get_or_insert_with(HashMap::new)
+            .entry(id.clone())
+            .and_modify(|indexed_revision| *indexed_revision = (*indexed_revision).max(revision))
+            .or_insert(revision);
+        Ok(())
+    }
+
+    fn forget_authorization_unavailable(
+        &self,
+        id: &JobId,
+        expected_revision: u64,
+    ) -> Result<(), SchedulerError> {
+        if let Some(ids) = self
+            .authorization_unavailable_ids
+            .lock()
+            .map_err(|_| SchedulerError::RuntimeStatePoisoned)?
+            .as_mut()
+        {
+            if ids.get(id) == Some(&expected_revision) {
+                ids.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_authorization_unavailable_before_execution(
+        &self,
+        claimed: &JobRecord,
+        queued: &JobRecord,
+        control: &Arc<RunControl>,
+    ) -> Result<Option<CompletionResult>, SchedulerError> {
+        for _ in 0..MAX_RECORD_CAS_RETRIES {
+            let (current, claim_is_current) = self.current_active_claim(claimed, control)?;
+            if !claim_is_current {
+                return self.settle_pre_execution_stop(claimed, &current, control);
+            }
+
+            let mut replacement = queued.clone();
+            replacement
+                .set_state(JobState::Interrupted, claimed.updated_at())
+                .map_err(|_| SchedulerError::InvalidTransition)?;
+            replacement.mark_pre_execution_authorization_unavailable();
+            match self
+                .store
+                .compare_and_swap(claimed.id(), current.revision(), replacement)
+            {
+                Ok(saved) => {
+                    self.remember_authorization_unavailable(saved.id(), saved.revision())?;
+                    self.emit_for_record(
+                        saved.updated_at(),
+                        JobEventCode::StateTransition,
+                        &saved,
+                        None,
+                    );
+                    return Ok(None);
+                }
+                Err(JobStoreError::Conflict) => continue,
+                Err(error) => return Err(SchedulerError::Store(error)),
+            }
+        }
+        Err(SchedulerError::Store(JobStoreError::Conflict))
     }
 
     fn settle_pre_execution_stop(
@@ -1294,6 +1476,24 @@ impl Scheduler {
                 .map_err(|_| SchedulerError::RuntimeStatePoisoned)?;
             (|| {
                 let records = self.store.list().map_err(SchedulerError::Store)?;
+                let persisted_authorization_unavailable = records
+                    .iter()
+                    .filter(|record| {
+                        matches!(record.state(), JobState::Interrupted)
+                            && record.pre_execution_authorization_unavailable()
+                    })
+                    .map(|record| (record.id().clone(), record.revision()))
+                    .collect::<HashMap<_, _>>();
+                {
+                    let mut indexed_authorization_unavailable = self
+                        .authorization_unavailable_ids
+                        .lock()
+                        .map_err(|_| SchedulerError::RuntimeStatePoisoned)?;
+                    merge_authorization_unavailable_index(
+                        &mut indexed_authorization_unavailable,
+                        persisted_authorization_unavailable,
+                    );
+                }
                 if has_dependency_cycle(&records) {
                     return Err(SchedulerError::DependencyCycle);
                 }
@@ -1312,11 +1512,9 @@ impl Scheduler {
                 for record in records {
                     let candidate = matches!(
                         record.state(),
-                        JobState::Running
-                            | JobState::CancelRequested
-                            | JobState::PauseRequested
-                            | JobState::Interrupted
-                    );
+                        JobState::Running | JobState::CancelRequested | JobState::PauseRequested
+                    ) || (matches!(record.state(), JobState::Interrupted)
+                        && !record.pre_execution_authorization_unavailable());
                     let Some(control) = controls.get(record.id()).cloned() else {
                         if !candidate {
                             continue;
@@ -1391,13 +1589,12 @@ impl Scheduler {
         now: TimestampMillis,
     ) -> Result<(JobRecord, bool), SchedulerError> {
         for _ in 0..MAX_RECORD_CAS_RETRIES {
-            if !matches!(
+            let needs_recovery = matches!(
                 record.state(),
-                JobState::Running
-                    | JobState::CancelRequested
-                    | JobState::PauseRequested
-                    | JobState::Interrupted
-            ) {
+                JobState::Running | JobState::CancelRequested | JobState::PauseRequested
+            ) || (matches!(record.state(), JobState::Interrupted)
+                && !record.pre_execution_authorization_unavailable());
+            if !needs_recovery {
                 return Ok((record, false));
             }
             let target = self.recovery_target(&record, now)?;
@@ -2331,6 +2528,21 @@ fn record_timed_out(record: &JobRecord, now: TimestampMillis) -> bool {
             .is_some_and(|deadline| now >= deadline)
 }
 
+fn merge_authorization_unavailable_index(
+    index: &mut Option<HashMap<JobId, u64>>,
+    persisted: HashMap<JobId, u64>,
+) {
+    // Startup's list snapshot may race a marker insertion. Merge instead of
+    // replacing the live index, and retain the newer revision for each ID.
+    let indexed = index.get_or_insert_with(HashMap::new);
+    for (id, revision) in persisted {
+        indexed
+            .entry(id)
+            .and_modify(|indexed_revision| *indexed_revision = (*indexed_revision).max(revision))
+            .or_insert(revision);
+    }
+}
+
 fn dependency_result(
     record: &JobRecord,
     states_by_id: &HashMap<JobId, JobState>,
@@ -2439,5 +2651,33 @@ fn reason_for_failure(code: JobFailureCode) -> JobEventReason {
         JobFailureCode::StoreUnavailable => JobEventReason::StoreUnavailable,
         JobFailureCode::UnsupportedSchema => JobEventReason::UnsupportedSchema,
         _ => JobEventReason::RetryExhausted,
+    }
+}
+
+#[cfg(test)]
+mod authorization_unavailable_index_tests {
+    use super::merge_authorization_unavailable_index;
+    use crate::model::JobId;
+    use std::collections::HashMap;
+
+    #[test]
+    fn startup_merge_keeps_a_newer_concurrent_marker_revision() {
+        let id = JobId::new("marker-race").unwrap();
+        let snapshot_only = JobId::new("snapshot-marker").unwrap();
+        let concurrently_inserted = JobId::new("concurrent-marker").unwrap();
+        let mut index = Some(HashMap::from([
+            (id.clone(), 9),
+            (concurrently_inserted.clone(), 11),
+        ]));
+
+        merge_authorization_unavailable_index(
+            &mut index,
+            HashMap::from([(id.clone(), 8), (snapshot_only.clone(), 4)]),
+        );
+
+        let index = index.unwrap();
+        assert_eq!(index.get(&id), Some(&9));
+        assert_eq!(index.get(&snapshot_only), Some(&4));
+        assert_eq!(index.get(&concurrently_inserted), Some(&11));
     }
 }
