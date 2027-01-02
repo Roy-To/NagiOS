@@ -609,16 +609,16 @@ class HomeImageTests(unittest.TestCase):
                                  include_home)
                 init = cargo.call_args.args
                 self.assertEqual("linux-home-app" in init[3].split(","), include_home)
-                if include_home and not (notification_reboot or home_notification_display):
-                    # Home needs no development switch: the image runs the
-                    # PID 1 configuration that the release script builds.
+                if include_home:
+                    # Home and notices need no development switch: the image runs
+                    # the PID 1 configuration that the release script builds.
                     release = (repo / "tools/linux-boot/build_task24_acceptance_elf.sh").read_text()
                     common = re.search(r"^features=(\S+)$", release, re.M)[1]
                     added = re.search(r"^else\n    features\+=,(\S+)$", release, re.M)[1]
                     self.assertEqual(set(init[3].split(",")), {*common.split(","), *added.split(",")})
-                    self.assertEqual([cfg for cfg in init[5] if cfg.startswith("nagi_dev_")], [])
-                self.assertEqual("linux-notification-owner" in init[3].split(","),
-                                 notification_reboot or home_notification_display)
+                    self.assertEqual([cfg for cfg in init[5] if cfg.startswith("nagi_dev_")],
+                                     ["nagi_dev_notification_reboot"] if notification_reboot else [])
+                self.assertEqual("linux-notification-owner" in init[3].split(","), include_home)
                 self.assertEqual("nagi_dev_notification_reboot" in init[5], notification_reboot)
         manifest = repo / "user/nagi-init/manifests/org.nagi.home.manifest"
         self.assertEqual([line for line in manifest.read_text().splitlines()
