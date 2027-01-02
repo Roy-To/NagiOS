@@ -10,13 +10,19 @@
 - [4 アプリの panic 候補と保護条件](panic-audit.md)
 - [リポジトリの作業規約](../../AGENTS.md)
 - [実装仕様](../Nagi_OS_0.1_Codex_Implementation_Spec.md)
-- [現在の実装状態と受け入れ証拠](../implementation_status.md)
+- [0.2 受入対応表の全体点検](../0.2/ACCEPTANCE_AUDIT_20261223.md)（0.2 の各項目の根拠と残り）
+- [実装状態の記録](../implementation_status.md)（作業の記録で、受入の根拠ではありません）
 - [言語アーキテクチャ](../architecture/language-architecture.md)
 - [サードパーティ通知](../../THIRD_PARTY_NOTICES.md)
 
-マイルストーンの判定は `docs/implementation_status.md` と各
-`docs/workstreams/` の記録を参照してください。コマンドやライブラリが
-存在することだけでは、ゲスト統合やマイルストーンの `PASS` を意味しません。
+公開済みの 0.1 でできることは、各リリースのリリースノートと `acceptance.json`
+に書かれた範囲です。0.2 はまだ公開しておらず、受入に合格した 0.2 のマイルストーンは
+ありません。0.2 の各項目に `main` でどこまで根拠があるかは、上の全体点検を見てください。
+コマンドやライブラリが存在することだけでは、ゲスト統合やマイルストーンの `PASS` を意味しません。
+
+このガイドの「M10」「M18」「M21」「M22」「M23」「M27」「M29」などの番号は、
+開発を終えた旧独自カーネル（0.1 の時代）のマイルストーン番号です。
+0.2 の M 番号（たとえば 0.2 の M23 は Files）とは一致しません。
 
 ## ホストの準備と基本操作
 
@@ -93,8 +99,8 @@ Data はバンドル内の書き込み可能なコピーを次回も使います
 
 現在登録されているのは M0 のホスト依存関係と launcher の試験です。
 `--ci` は対象リビジョンの結果を `out/test-results/` に JSON で記録します。
-旧ゲスト受け入れの記録と現在の未確認事項は
-[`implementation_status.md`](../implementation_status.md) と各 workstream を参照してください。
+旧ゲスト受け入れの記録は [`implementation_status.md`](../implementation_status.md)
+と各 workstream にあります。0.2 の未確認事項は全体点検を参照してください。
 
 ## SDK サンプル
 
@@ -117,11 +123,13 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 - 初回起動は QEMU の参照構成を対象とします。準備済みの Linux 開発イメージを
   `run` で起動できます。現在、利用者向けの初回設定ウィザードや物理 PC 用
   インストーラーの Acceptance はありません。
-- `user/nagi-init/src/desktop.rs` の M10 desktop は Calculator、Notes、Files、
-  Terminal の固定パネルを描く受け入れ用サーフェスです。完成したアプリランチャー、
+- `user/nagi-init/src/desktop.rs` の M10 desktop は、旧独自カーネルの時代に
+  Calculator、Notes、Files、Terminal の固定パネルを描いた受け入れ用サーフェスです。
+  Linux 版の製品用 Desktop のランチャーは `user/nagi-init/src/desktop_shell_model.rs`
+  にあり、選べるアプリはビルド構成によって変わります。どちらも、完成したアプリランチャー、
   既定アプリ選択、統合 Settings UI の完成を意味しません。
 - 言語アーキテクチャは `en-US` と `ja-JP` を同等のユーザー言語として定義します。
-  ただし現在の desktop サーフェスは英語の固定ラベルと日本語サンプル文字列を含む
+  ただし旧独自カーネルの M10 desktop サーフェスは英語の固定ラベルと日本語サンプル文字列を含む
   受け入れ用表示であり、システム言語・地域・入力言語を切り替える完成した Settings
   画面や全画面の翻訳完了は確認されていません。
 - Albert の view model には状態を示す localization key がありますが、画面全体の
@@ -130,21 +138,25 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 - ブート障害の共通ダイアログ、Recovery Environment の画面、起動時間の測定値は
   まだありません。回復機能は [M27 の記録](../workstreams/NagiOS_M27_AB_Recovery_Workstream.md)
   と実際の acceptance 状態を確認してください。
-- このリポジトリには QEMU ゲスト画面の受け入れ用キャプチャがあります。
+- このリポジトリには、旧独自カーネルの QEMU ゲスト画面の受け入れ用キャプチャがあります。
   [M10 の固定デスクトップ](../assets/screenshots/nagi-m10-qemu-desktop.png)、
   [M18 の Albert ブラウザー](../assets/screenshots/nagi-m18-qemu-browser.png)、
   [M29 の日本語 Settings](../assets/screenshots/nagi-m29-settings-ja-jp.png)
-  を参照してください。これらは各受け入れ時点の画面であり、完成した UX、
-  全画面の翻訳、アクセシビリティ対応を示すものではありません。
+  がそれです。これらは旧独自カーネルの各受け入れ時点の画面で、Linux 版の 0.1 や
+  0.2 の画面ではありません。Linux 版の Albert で実際のサイトを表示した記録はまだありません。
+  完成した UX、全画面の翻訳、アクセシビリティ対応を示すものでもありません。
 
 ## 未接続プロバイダーを切り分ける
 
 「機能が利用できない」場合は、まずホスト環境の失敗とゲスト側の
-プロバイダー未実装を分けてください。
+プロバイダー未実装を分けてください。この節の M 番号も旧独自カーネルの番号です。
 
 - Model Manager はモデル manifest、取得元 pin、成果物ハッシュ検証、
-  provider-neutral runtime 契約を持ちます。現在の実装状態では Nagi 内の
-  llama.cpp backend、モデル保管／ロードサービス、Granite 推論は未接続です。
+  provider-neutral runtime 契約を持ちます。旧独自カーネルでは Nagi 内の
+  llama.cpp backend、モデル保管／ロードサービス、Granite 推論は未接続でした。
+  Linux 版の `main` では、開発用の起動イメージで Home の AI が Granite で回答した
+  実行（[53227330378](https://github.com/Roy-To/NagiOS/actions/runs/53227330378)）がありますが、
+  リリース設定の起動イメージでの受入はまだありません（0.2 の M16.04）。
 - M21 の AI サービスは検証・実行境界と `file.search` adapter を持ちますが、
   production guest service と認証済み caller policy は未接続です。
   `app.launch`、`file.copy`、`file.move`、`system.volume.set` の本番 handler が

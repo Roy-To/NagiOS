@@ -29,11 +29,27 @@ pub(super) fn append(
     storage: &mut dyn SnapshotStorage<Error = impl Sized>,
     edit: NotesEdit,
 ) -> Result<EventId, ActivitySnapshotError> {
+    append_action(key, storage, |activity| activity.append(edit))
+}
+
+pub(super) fn append_restore(
+    key: ObjectId,
+    storage: &mut dyn SnapshotStorage<Error = impl Sized>,
+    restored: NotesEdit,
+) -> Result<EventId, ActivitySnapshotError> {
+    append_action(key, storage, |activity| activity.append_restore(restored))
+}
+
+fn append_action(
+    key: ObjectId,
+    storage: &mut dyn SnapshotStorage<Error = impl Sized>,
+    append: impl FnOnce(&mut NotesActivitySnapshot) -> Result<EventId, NotesActivitySnapshotError>,
+) -> Result<EventId, ActivitySnapshotError> {
     let observed = storage
         .read(key)
         .map_err(|_| ActivitySnapshotError::Unavailable)?;
     let mut activity = decode(observed.as_ref())?;
-    let event_id = activity.append(edit).map_err(|error| match error {
+    let event_id = append(&mut activity).map_err(|error| match error {
         NotesActivitySnapshotError::Invalid => ActivitySnapshotError::InvalidSnapshot,
         NotesActivitySnapshotError::Full => ActivitySnapshotError::Full,
     })?;
@@ -56,7 +72,7 @@ pub(super) fn latest(
     let observed = storage
         .read(key)
         .map_err(|_| ActivitySnapshotError::Unavailable)?;
-    Ok(decode(observed.as_ref())?.latest())
+    Ok(decode(observed.as_ref())?.latest_edit())
 }
 
 pub(super) fn lookup(
@@ -196,6 +212,32 @@ mod tests {
             displayed.resolve(selected, &replaced.get(selected).unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn confirmed_restore_keeps_the_existing_home_edit_selection() {
+        use nagi_history::activity::ActionKind;
+
+        let mut store = Store {
+            current: None,
+            writes: 0,
+            reads: Cell::new(0),
+            sync_unknown: false,
+        };
+        let edit = NotesEdit {
+            actor: ActorId(1),
+            app_session: AppSessionId(2),
+            node: NodeId(3),
+            note: ObjectId(4),
+            time: Timestamp::new(5, 0).unwrap(),
+        };
+        let edited = append(KEY, &mut store, edit).unwrap();
+        let restored = append_restore(KEY, &mut store, edit).unwrap();
+        assert_eq!(latest(KEY, &store).unwrap().unwrap().id(), edited);
+        let event = lookup(KEY, &store, restored).unwrap().unwrap();
+        assert_eq!(event.action(), ActionKind::ObjectRestored);
+        assert!(DisplayedNotesEdit::from_visible(event).is_none());
+        assert_eq!(store.writes, 2);
     }
 
     #[test]
