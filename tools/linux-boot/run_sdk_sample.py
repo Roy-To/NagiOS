@@ -126,8 +126,9 @@ def run(bundle, scratch, source, public_key, receipt_tool):
         if not stopped_serial.startswith(live_serial):
             raise ValueError("SDK sample serial changed after QEMU stopped")
         installed = read_installed_inventory(
-            data, system, public_key, receipt_tool, include_sdk_sample=True,
-            expected_data_identity=before,
+            data, system, public_key, receipt_tool,
+            stopped_serial.decode("utf-8", errors="replace").splitlines(),
+            include_sdk_sample=True, expected_data_identity=before,
         )[SDK_SAMPLE_ID]
         check_system()
         sample = checked_sample(witness, installed)

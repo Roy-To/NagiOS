@@ -7,7 +7,7 @@ use nagi_init_package_provider::{
         InstallationState, InstalledPackageBlobStore, InstalledPackageDigestIndex,
         InstalledPackageDigestRecord, InstalledPackageInventory, InventoryReadError,
         OwnedPackageInventorySnapshot, PackageProviderError, PackageSecurityProvider,
-        PackageServiceSessionOwner, PackageServiceSessionOwnerError,
+        PackageServiceSessionOwner, PackageServiceSessionOwnerError, SystemPackageStore,
     },
 };
 use nagi_model::AppId;
@@ -1084,6 +1084,190 @@ fn inventory_matches_storage_after_each_interrupted_install_update_and_removal()
         install(boot(&[&peer]), &update);
         drop(boot(&[&update, &peer]));
     }
+}
+
+/// Admit one boot's built-in packages from a System directory.
+fn boot_system<'key>(
+    key: &'key [u8; 32],
+    data: &PackageServiceSessionOwner<'_>,
+    system: &std::path::Path,
+    names: &'static [&'static str],
+) -> Result<(PackageServiceSessionOwner<'key>, SystemPackageStore), PackageServiceSessionOwnerError>
+{
+    let system = system.to_path_buf();
+    PackageServiceSessionOwner::from_system_packages(
+        key,
+        data,
+        names.len(),
+        Box::new(move |index| fs::read(system.join(names.get(index)?)).ok()),
+    )
+}
+
+#[test]
+fn each_system_runs_its_own_built_in_packages_across_update_and_rollback() {
+    const NAMES: &[&str] = &["fixture.xapp", "other.xapp"];
+    const ID: &[u8] = b"org.nagi.fixture";
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trusted = key.verifying_key().to_bytes();
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let old = signed_package(MANIFEST, &key);
+    let new = signed_package_with_executable(MANIFEST, b"changed fixture ELF", &key);
+    let other = signed_package(OTHER_MANIFEST, &key);
+    let systems = [TestPackagePersistence::new(), TestPackagePersistence::new()];
+    for (system, fixture) in systems.iter().zip([&old, &new]) {
+        fs::write(system.path.join(NAMES[0]), fixture).unwrap();
+        fs::write(system.path.join(NAMES[1]), &other).unwrap();
+    }
+
+    // `legacy` is Data on which an earlier System installed its own built-ins.
+    for legacy in [false, true] {
+        let data = TestPackagePersistence::new();
+        data.open_adapter().initialize_empty_index().unwrap();
+        let restore = || {
+            PackageServiceSessionOwner::restore_from_persistent_storage(
+                Some(&trusted),
+                policy,
+                &data.open_adapter(),
+                &data.open_adapter(),
+            )
+            .unwrap()
+        };
+        if legacy {
+            for package in [&old, &other] {
+                restore()
+                    .install_with_persistent_storage(
+                        package,
+                        policy,
+                        &mut data.open_adapter(),
+                        &mut data.open_adapter(),
+                    )
+                    .unwrap();
+            }
+        }
+        let count = if legacy { 2 } else { 0 };
+        let (before, records) = durable_index_snapshot(&data, count);
+
+        // A, the updated B, back to A, and B again, all on the same Data.
+        for (system, expected) in [(0, &old), (1, &new), (0, &old), (1, &new)] {
+            let installed = restore();
+            let (mut owner, store) =
+                boot_system(&trusted, &installed, &systems[system].path, NAMES).unwrap();
+            let bytes = owner
+                .read_installed_system_service_package(ID, &store)
+                .unwrap();
+            assert_eq!(&bytes, expected);
+            let snapshot = owner.capture_for_system_service(&bytes, ID).unwrap();
+            assert!(owner.lease_for_system_service_dispatch(&snapshot).is_ok());
+            assert!(records
+                .iter()
+                .flatten()
+                .all(|record| record.generation() < snapshot.generation()));
+
+            // The other version is signed too, but this System did not ship it.
+            let foreign = if expected == &old { &new } else { &old };
+            assert_eq!(
+                owner.capture_for_system_service(foreign, ID),
+                Err(PackageServiceSessionOwnerError::InstalledPackageBytesMismatch)
+            );
+
+            // Nothing may change the built-in set or copy it to Data.
+            let unavailable = Err(PackageServiceSessionOwnerError::Unavailable);
+            assert_eq!(
+                owner
+                    .install_with_persistent_storage(
+                        foreign,
+                        policy,
+                        &mut data.open_adapter(),
+                        &mut data.open_adapter(),
+                    )
+                    .map(|_| ()),
+                unavailable
+            );
+            assert_eq!(
+                owner.remove_with_digest_index(snapshot.app_id(), &mut data.open_adapter()),
+                unavailable
+            );
+            assert_eq!(
+                owner.restore_digest_index(&data.open_adapter()),
+                unavailable
+            );
+            assert_eq!(
+                owner.read_installed_system_service_package(ID, &store),
+                Ok(bytes)
+            );
+            assert_eq!(durable_index_snapshot(&data, count).0, before);
+        }
+
+        // The System that wrote the old records still finds its own packages.
+        if legacy {
+            let owner = restore();
+            assert_eq!(
+                owner.read_installed_system_service_package(ID, &data.open_adapter()),
+                Ok(old.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn system_packages_reject_wrong_signatures_duplicates_and_later_changes() {
+    const NAMES: &[&str] = &["fixture.xapp", "other.xapp"];
+    const ID: &[u8] = b"org.nagi.fixture";
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trusted = key.verifying_key().to_bytes();
+    let empty = PackageServiceSessionOwner::new(None, PackageService::new());
+    let good = signed_package(MANIFEST, &key);
+    let other = signed_package(OTHER_MANIFEST, &key);
+    let system = TestPackagePersistence::new();
+    fs::write(system.path.join(NAMES[0]), &good).unwrap();
+
+    // A missing package stops the whole set.
+    assert_eq!(
+        boot_system(&trusted, &empty, &system.path, NAMES).err(),
+        Some(PackageServiceSessionOwnerError::PackageBlobUnavailable)
+    );
+    let mut altered = other.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    for (bytes, expected) in [
+        (
+            signed_package(
+                OTHER_MANIFEST,
+                &SigningKey::from_bytes(&OTHER_TEST_ONLY_SEED),
+            ),
+            PackageError::InvalidSignature,
+        ),
+        (altered, PackageError::InvalidSignature),
+        (
+            unsigned_package(OTHER_MANIFEST),
+            PackageError::SignatureRequired,
+        ),
+        (good.clone(), PackageError::AlreadyInstalled),
+    ] {
+        fs::write(system.path.join(NAMES[1]), bytes).unwrap();
+        assert_eq!(
+            boot_system(&trusted, &empty, &system.path, NAMES).err(),
+            Some(PackageServiceSessionOwnerError::Package(expected))
+        );
+    }
+
+    // Bytes that change after admission are not returned, even when signed.
+    fs::write(system.path.join(NAMES[1]), &other).unwrap();
+    let (owner, mut store) = boot_system(&trusted, &empty, &system.path, NAMES).unwrap();
+    let replacement = signed_package_with_executable(MANIFEST, b"later fixture ELF", &key);
+    fs::write(system.path.join(NAMES[0]), &replacement).unwrap();
+    assert_eq!(
+        owner.read_installed_system_service_package(ID, &store),
+        Err(PackageServiceSessionOwnerError::PackageBlobFailed)
+    );
+    let digest: [u8; 32] = Sha256::digest(&replacement).into();
+    assert!(store.insert_immutable(&digest, &replacement).is_err());
+    assert_eq!(
+        owner.read_installed_system_service_package(b"org.nagi.absent", &store),
+        Err(PackageServiceSessionOwnerError::NotInstalled)
+    );
 }
 
 #[test]

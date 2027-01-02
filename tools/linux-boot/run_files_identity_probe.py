@@ -160,7 +160,8 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, receipt_tool
             raise ValueError("QEMU did not confirm a clean quit")
         require_one_running_pid1(guest.lines())
         installed = read_installed_inventory(
-            data, bundle / "system.raw", public_key, receipt_tool, expected_data_identity=before,
+            data, bundle / "system.raw", public_key, receipt_tool, guest.lines(),
+            expected_data_identity=before,
         )[FILES_ID]
         inside, elsewhere, fixed = probe_paths(data, expected_identity=before)
         if fixed:

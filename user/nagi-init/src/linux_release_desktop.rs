@@ -209,8 +209,7 @@ pub(super) fn run(
     boot: &AuthenticatedBootService<'_>,
     authority: &BootLoginIssuer<'_>,
     login_lease: super::pid1_live_peer_supplier::SessionLease,
-    packages: &PackageServiceSessionOwner<'_>,
-    blobs: &dyn InstalledPackageBlobStore,
+    release: &super::linux_task24_endpoint_launch::ReleasePackages<'_>,
     storage: &mut AppStorageOwners,
     #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
         &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
@@ -268,9 +267,13 @@ pub(super) fn run(
         let sample_session = authority
             .desktop_session_revalidation(login_lease)
             .map_err(|_| BackendError::Revoked)?;
-        if let Err(error) =
-            run_development_sdk_sample(&mut children, packages, blobs, sample_session, locale)
-        {
+        if let Err(error) = run_development_sdk_sample(
+            &mut children,
+            &release.installed,
+            &release.installed_store,
+            sample_session,
+            locale,
+        ) {
             if children.active_len() != 0 {
                 fence_app_cleanup(console, false, children);
             }
@@ -392,8 +395,8 @@ pub(super) fn run(
                             &desktop,
                             authority,
                             login_lease,
-                            packages,
-                            blobs,
+                            &release.system,
+                            &release.system_store,
                             storage,
                             model.locale(),
                             &mut children,
