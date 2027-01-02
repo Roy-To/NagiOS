@@ -11,59 +11,118 @@
 # make this workflow pass; fix the code or the test in its own change.
 name: Unrun host tests
 
+# The paths below are every directory whose tests run here, plus every local
+# path dependency of the Rust entries (from `cargo metadata`), so that a change
+# to a dependency alone also runs the tests. Keep the two lists the same.
 on:
   pull_request:
     branches: [main]
     paths:
       - .github/workflows/unrun-host-tests.yml
       - rust-toolchain.toml
-      - apps/nagi-files/examples/pixel-preview/**
+      - Cargo.lock
+      - apps/nagi-files/**
       - apps/nagi-settings/**
+      - crates/nagi-abi/**
+      - crates/nagi-account-credential/**
+      - crates/nagi-app-context-contract/**
       - crates/nagi-c2-accepted-connection-proof-contract/**
+      - crates/nagi-capability/**
+      - crates/nagi-desktop-surface-contract/**
       - crates/nagi-fat32/**
+      - crates/nagi-i18n/**
+      - crates/nagi-identity-session/**
       - crates/nagi-init-spawn-contract/**
       - crates/nagi-local-ai-channel/**
+      - crates/nagi-model/**
       - crates/nagi-network-broker-contract/**
+      - crates/nagi-nipc-v1-stream/**
+      - crates/nagi-notification-core/**
+      - crates/nagi-peer-authenticated-connection/**
+      - crates/nagi-persistence-contract/**
       - crates/nagi-profile-volume-owner/**
       - crates/nagi-service-contract/**
+      - crates/nagi-settings-owner-channel/**
       - crates/nagi-settings-watch-contract/**
+      - crates/nagi-sheets-core/**
+      - crates/nagi-system-principal-contract/**
       - crates/nagi-system-service-launch/**
+      - crates/nagi-system-service-recovery-contract/**
+      - crates/nagi-writer-core/**
       - fuzz/**
       - samples/hello-nagi/**
+      - sdk/rust/**
       - tests/service-package-trust-consumer/**
       - tools/browser-fontconfig/**
       - tools/linux-boot/**
       - tools/nagi-cli/scripts/**
       - tools/nagi-release/**
       - tools/service-artifact-preflight/**
+      - user/libnagi/**
       - user/nagi-dhcp-link-probe/**
+      - user/nagi-history/**
+      - user/nagi-home-search/**
+      - user/nagi-init-package-provider/**
+      - user/nagi-localization/**
+      - user/nagi-model-manager/**
+      - user/nagi-notes/**
+      - user/nagi-package/**
       - user/nagi-servo-broker-fixture/**
+      - user/nagi-ui/**
   push:
     branches: [main]
     paths:
       - .github/workflows/unrun-host-tests.yml
       - rust-toolchain.toml
-      - apps/nagi-files/examples/pixel-preview/**
+      - Cargo.lock
+      - apps/nagi-files/**
       - apps/nagi-settings/**
+      - crates/nagi-abi/**
+      - crates/nagi-account-credential/**
+      - crates/nagi-app-context-contract/**
       - crates/nagi-c2-accepted-connection-proof-contract/**
+      - crates/nagi-capability/**
+      - crates/nagi-desktop-surface-contract/**
       - crates/nagi-fat32/**
+      - crates/nagi-i18n/**
+      - crates/nagi-identity-session/**
       - crates/nagi-init-spawn-contract/**
       - crates/nagi-local-ai-channel/**
+      - crates/nagi-model/**
       - crates/nagi-network-broker-contract/**
+      - crates/nagi-nipc-v1-stream/**
+      - crates/nagi-notification-core/**
+      - crates/nagi-peer-authenticated-connection/**
+      - crates/nagi-persistence-contract/**
       - crates/nagi-profile-volume-owner/**
       - crates/nagi-service-contract/**
+      - crates/nagi-settings-owner-channel/**
       - crates/nagi-settings-watch-contract/**
+      - crates/nagi-sheets-core/**
+      - crates/nagi-system-principal-contract/**
       - crates/nagi-system-service-launch/**
+      - crates/nagi-system-service-recovery-contract/**
+      - crates/nagi-writer-core/**
       - fuzz/**
       - samples/hello-nagi/**
+      - sdk/rust/**
       - tests/service-package-trust-consumer/**
       - tools/browser-fontconfig/**
       - tools/linux-boot/**
       - tools/nagi-cli/scripts/**
       - tools/nagi-release/**
       - tools/service-artifact-preflight/**
+      - user/libnagi/**
       - user/nagi-dhcp-link-probe/**
+      - user/nagi-history/**
+      - user/nagi-home-search/**
+      - user/nagi-init-package-provider/**
+      - user/nagi-localization/**
+      - user/nagi-model-manager/**
+      - user/nagi-notes/**
+      - user/nagi-package/**
       - user/nagi-servo-broker-fixture/**
+      - user/nagi-ui/**
   workflow_dispatch:
 
 permissions:
