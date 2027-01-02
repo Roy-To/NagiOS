@@ -42,6 +42,56 @@ const FBIOGET_FSCREENINFO: u64 = 0x4602;
 const FBIOPAN_DISPLAY: u64 = 0x4606;
 const FBIOBLANK: u64 = 0x4611;
 const EVIOCGRAB: u64 = 0x40044590;
+#[cfg(all(
+    nagi_release_build,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime
+))]
+const EVIOCSCLOCKID: u64 = 0x400445a0;
+
+#[cfg(all(
+    any(nagi_release_build, test),
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime
+))]
+fn evdev_monotonic_us(record: &[u8; 24]) -> Option<u64> {
+    // The x86-64 Linux input_event ABI begins with two native-endian i64s.
+    let seconds = i64::from_le_bytes(record[..8].try_into().ok()?);
+    let micros = i64::from_le_bytes(record[8..16].try_into().ok()?);
+    if !(0..1_000_000).contains(&micros) {
+        return None;
+    }
+    u64::try_from(seconds)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(u64::try_from(micros).ok()?)
+}
+
+#[cfg(all(
+    any(nagi_release_build, test),
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime
+))]
+fn monotonic_now_us() -> io::Result<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is writable for the duration of clock_gettime.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seconds = u64::try_from(time.tv_sec)
+        .map_err(|_| io::Error::other("monotonic clock returned a negative second"))?;
+    let nanos = u64::try_from(time.tv_nsec)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)
+        .ok_or_else(|| io::Error::other("monotonic clock returned invalid nanoseconds"))?;
+    seconds
+        .checked_mul(1_000_000)
+        .and_then(|base| base.checked_add(nanos / 1_000))
+        .ok_or_else(|| io::Error::other("monotonic timestamp overflow"))
+}
 
 #[cfg(linux_task24_owner_co_location)]
 #[repr(C)]
@@ -601,6 +651,12 @@ impl UnlockInput {
 pub(super) struct ConsoleKey {
     pub(super) event: InputEvent,
     #[cfg(all(
+        any(nagi_release_build, test),
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))]
+    unlock_monotonic_us: Option<u64>,
+    #[cfg(all(
         linux_task24_owner_co_location,
         linux_task24_initial_login_runtime,
         linux_task24_notes_consumer,
@@ -715,6 +771,12 @@ pub(super) struct BootOwnerConsole {
     framebuffer: Framebuffer,
     pixels: Vec<u32>,
     frame_presented: Arc<AtomicBool>,
+    #[cfg(all(
+        any(nagi_release_build, test),
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))]
+    unlock_input_after_us: Option<u64>,
     #[cfg(nagi_release_build)]
     desktop_display_drm_observation:
         Option<registration_drm_observation::RegistrationDrmObservation>,
@@ -728,6 +790,16 @@ impl BootOwnerConsole {
     pub(super) fn open() -> io::Result<Self> {
         let (_, keyboard) = select_development_keyboard()
             .map_err(|_| io::Error::other("trusted boot keyboard unavailable"))?;
+        #[cfg(all(
+            nagi_release_build,
+            linux_task24_owner_co_location,
+            linux_task24_initial_login_runtime
+        ))]
+        if unsafe { ioctl(keyboard.as_raw_fd(), EVIOCSCLOCKID, &libc::CLOCK_MONOTONIC) } < 0 {
+            return Err(io::Error::other(
+                "trusted boot keyboard monotonic clock unavailable",
+            ));
+        }
         // EVIOCGRAB gives this retained descriptor exclusive input delivery.
         if unsafe { ioctl(keyboard.as_raw_fd(), EVIOCGRAB, 1i32) } < 0 {
             return Err(io::Error::last_os_error());
@@ -741,8 +813,8 @@ impl BootOwnerConsole {
         ))]
         let keyboard_clock_ready_ns =
             crate::task24_notes_performance::monotonic_ns().and_then(|before| {
-                // Linux x86-64 EVIOCSCLOCKID takes a pointer to a clockid_t.
                 const EVIOCSCLOCKID: u64 = 0x4004_45a0;
+                // Linux x86-64 EVIOCSCLOCKID takes a pointer to a clockid_t.
                 // SAFETY: the retained evdev FD is live and ioctl reads one clockid_t.
                 let result =
                     unsafe { ioctl(keyboard.as_raw_fd(), EVIOCSCLOCKID, &libc::CLOCK_MONOTONIC) };
@@ -769,6 +841,12 @@ impl BootOwnerConsole {
             framebuffer,
             pixels,
             frame_presented: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(
+                any(nagi_release_build, test),
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime
+            ))]
+            unlock_input_after_us: None,
             #[cfg(nagi_release_build)]
             desktop_display_drm_observation: None,
             #[cfg(nagi_release_build)]
@@ -965,6 +1043,12 @@ impl BootOwnerConsole {
                         value,
                     },
                     #[cfg(all(
+                        any(nagi_release_build, test),
+                        linux_task24_owner_co_location,
+                        linux_task24_initial_login_runtime
+                    ))]
+                    unlock_monotonic_us: evdev_monotonic_us(&data),
+                    #[cfg(all(
                         linux_task24_owner_co_location,
                         linux_task24_initial_login_runtime,
                         linux_task24_notes_consumer,
@@ -1009,6 +1093,30 @@ impl BootOwnerConsole {
             self.read_key_event()
         } else {
             Ok(None)
+        }
+    }
+
+    #[cfg(linux_task24_initial_login_runtime)]
+    pub(super) fn next_unlock_key_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> io::Result<Option<InputEvent>> {
+        loop {
+            let Some(key) = self.next_console_key_timeout(timeout)? else {
+                return Ok(None);
+            };
+            #[cfg(all(
+                any(nagi_release_build, test),
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime
+            ))]
+            if let Some(boundary_us) = self.unlock_input_after_us {
+                match key.unlock_monotonic_us {
+                    Some(event_us) if event_us > boundary_us => {}
+                    _ => continue,
+                }
+            }
+            return Ok(Some(key.event));
         }
     }
 
@@ -1092,9 +1200,9 @@ impl BootOwnerConsole {
         })
     }
 
-    /// Clear the previous Desktop's queued records before making the Unlock
-    /// frame visible. Input typed against the visible Unlock frame then stays
-    /// queued for its input loop instead of being consumed by this drain.
+    /// Bind Unlock input to the monotonic instant after its frame is presented.
+    /// A record queued during the drain-to-present interval is rejected by the
+    /// Unlock loop; records after the presentation boundary remain available.
     #[cfg(all(
         any(nagi_release_build, test),
         linux_task24_owner_co_location,
@@ -1108,6 +1216,14 @@ impl BootOwnerConsole {
         present_unlock(self)?;
         if events_lost {
             present_unlock(self)?;
+        }
+        #[cfg(all(
+            any(nagi_release_build, test),
+            linux_task24_owner_co_location,
+            linux_task24_initial_login_runtime
+        ))]
+        {
+            self.unlock_input_after_us = Some(monotonic_now_us()?);
         }
         Ok(())
     }
@@ -1270,7 +1386,7 @@ impl BootOwnerConsole {
                 interval.min(wait)
             };
             let event = match poll_task24_input(
-                || self.next_key_timeout(slice),
+                || self.next_unlock_key_timeout(slice),
                 &mut poll_required_identity_exit,
             ) {
                 Ok(Task24InputPoll::Pending) => continue,
@@ -1414,46 +1530,61 @@ mod tests {
 
     #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
     #[test]
-    fn queued_desktop_keyboard_input_is_discarded_before_unlock_input() {
+    fn unlock_rejects_input_before_presentation_boundary_and_keeps_later_input() {
         let (keyboard, mut writer) = UnixStream::pair().unwrap();
-        let mut record = |event_type: u16, code: u16, value: i32| {
+        let mut record = |timestamp_us: u64, event_type: u16, code: u16, value: i32| {
             let mut bytes = [0; 24];
+            let seconds = (timestamp_us / 1_000_000) as i64;
+            let micros = (timestamp_us % 1_000_000) as i64;
+            bytes[..8].copy_from_slice(&seconds.to_le_bytes());
+            bytes[8..16].copy_from_slice(&micros.to_le_bytes());
             bytes[16..18].copy_from_slice(&event_type.to_le_bytes());
             bytes[18..20].copy_from_slice(&code.to_le_bytes());
             bytes[20..].copy_from_slice(&value.to_le_bytes());
             writer.write_all(&bytes).unwrap();
         };
-        record(libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_TAB, 1);
-        record(0, 3, 0); // SYN_DROPPED.
-        record(libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_ENTER, 1);
-        record(0, 0, 0); // SYN_REPORT.
+        record(0, libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_TAB, 1);
+        record(0, 0, 3, 0); // SYN_DROPPED.
+        record(0, libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_ENTER, 1);
+        record(0, 0, 0, 0); // SYN_REPORT.
 
         let mut console = registration_test_console(File::from(OwnedFd::from(keyboard)));
 
-        let mut unlock_visible = false;
+        let mut interstice_key_written = false;
         let mut presentations = 0;
         console
             .present_unlock_after_discard(|_| {
                 presentations += 1;
-                if !unlock_visible {
-                    unlock_visible = true;
-                    // A key typed after the frame is presented must remain
-                    // available to Unlock; it is written after the drain.
-                    record(libnagi::INPUT_EVENT_KEY, 30, 1);
+                if !interstice_key_written {
+                    interstice_key_written = true;
+                    // This event arrives after the last empty poll but before
+                    // the presentation callback has returned.
+                    record(monotonic_now_us().unwrap(), libnagi::INPUT_EVENT_KEY, 30, 1);
                 }
                 Ok(())
             })
             .unwrap();
-        assert!(unlock_visible);
+        assert!(interstice_key_written);
         assert_eq!(presentations, 2);
         assert!(!console.discard_until_sync_report);
+        let boundary_us = console.unlock_input_after_us.unwrap();
+        assert!(console
+            .next_unlock_key_timeout(std::time::Duration::ZERO)
+            .unwrap()
+            .is_none());
 
+        record(
+            boundary_us + 1,
+            libnagi::INPUT_EVENT_KEY,
+            libnagi::INPUT_KEY_ENTER,
+            1,
+        );
         assert_eq!(
             console
-                .next_console_key_timeout(std::time::Duration::ZERO)
+                .next_unlock_key_timeout(std::time::Duration::ZERO)
                 .unwrap()
-                .map(|key| key.event.code),
-            Some(30)
+                .map(|event| event.code),
+            Some(libnagi::INPUT_KEY_ENTER)
         );
     }
 
@@ -1657,6 +1788,12 @@ mod tests {
             },
             pixels: vec![0; width * height],
             frame_presented: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(
+                any(nagi_release_build, test),
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime
+            ))]
+            unlock_input_after_us: None,
             #[cfg(nagi_release_build)]
             desktop_display_drm_observation: None,
             #[cfg(nagi_release_build)]

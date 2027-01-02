@@ -259,7 +259,7 @@ jobs:
             login_screen::linux_registration_tests::c1_c3_binding_precedes_locale_and_account_publication \
             login_screen::linux_registration_tests::c1_provision_failure_skips_locale_and_account_publication \
             linux_init::linux_owner_registration_console::tests::registration_clears_input_after_syn_dropped_and_accepts_fresh_submission \
-            linux_init::linux_owner_registration_console::tests::queued_desktop_keyboard_input_is_discarded_before_unlock_input \
+            linux_init::linux_owner_registration_console::tests::unlock_rejects_input_before_presentation_boundary_and_keeps_later_input \
             linux_init::linux_owner_registration_console::tests::registration_language_diagnostic_reports_a_failed_draw \
             linux_init::linux_owner_registration_console::registration_fbdev_observation::tests::registration_fbdev_rgb_digest_matches_panned_bgr_pixels \
             linux_init::linux_owner_registration_console::registration_drm_observation::tests::registration_drm_counters_reject_partial_and_backward_samples
