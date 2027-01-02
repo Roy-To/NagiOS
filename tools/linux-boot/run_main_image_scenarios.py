@@ -16,6 +16,8 @@ Scenarios:
   files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
   files-search-consent  check trusted Desktop confirmation across Files launches.
   files-search-consent-reboot  repeat trusted confirmation on the same saved Data.
+  saved-work  rename, move and search Files items and refuse a Notes save for
+              lack of space, over four boots of the same Data.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -700,6 +702,17 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         guest.keys("ret")  # Desktop retains the Files tile selection.
         s.shot(guest, stage + "-files", "Files reopened")
 
+    def close_reply(frame: bytes) -> None:
+        # A reply in the toolbar layout takes every other key until it is closed.
+        # In the earlier layout Escape would close Files instead.
+        pixel = flow.l9_surface_pixels(frame)
+        if pixel is not None and any(
+            files_search_caption(pixel, glyphs, caption, files_search_headings(count)[1], full_row=True)
+            for caption, count in (("Top search results", 1), ("No matching files or folders", 0))
+        ):
+            guest.keys("esc")
+            s.shot(guest, "search-dismissed", "Files returned to its list")
+
     def result(stage: str) -> bytes:
         s.shot(guest, stage, "Files search reply")
         ppm = guest.ppm_frame()
@@ -746,6 +759,7 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         unmatched = result("search-no-match")
         submit(target)
         repeated = result("search-match-repeated")
+        close_reply(repeated)
 
         guest.keys("home", "f2")
         guest.pause()
@@ -756,11 +770,13 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         old_name = result("search-old-name")
         submit(renamed)
         new_name = result("search-new-name")
+        close_reply(new_name)
 
         guest.keys("home", "delete")
         s.shot(guest, "search-fixture-trashed", "Moved the renamed fixture to the trash")
         submit(renamed)
         trashed = result("search-trashed")
+        close_reply(trashed)
         guest.keys("t")
         s.shot(guest, "search-fixture-trash", "Opened Files trash")
         guest.keys("ret")  # The one fixture is selected.
@@ -890,6 +906,12 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
         "M23.06 the same saved folder needs fresh consent after reboot": True,
         "M23.06 the saved folder is visible after fresh consent": True,
     }
+
+
+def saved_work(s: Scenario) -> dict[str, bool]:
+    from saved_work import saved_work as run
+
+    return run(s)
 
 
 def edits(s: Scenario) -> dict[str, bool]:
@@ -2510,6 +2532,7 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
     "files-search-consent": files_search_consent,
     "files-search-consent-reboot": files_search_consent_reboot,
+    "saved-work": saved_work,
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
     "notes-activity": notes_activity,
@@ -2652,6 +2675,16 @@ FILES_PUBLIC_CHECKS = {
         "M19.03 search excludes the trashed folder",
         "M19.03 search finds the restored folder",
     ),
+    "saved-work": (
+        "M23.03 rename, move and reboot keep the durable Files ID",
+        "M23.03 a duplicate gets its own durable Files ID",
+        "M23.06 the next boot asks again before it searches",
+        "M19.03 search follows the rename and move, and drops the old name",
+        "a name held only by an unregistered directory beside the Profile gets the reply of an unknown name",
+        "M24.02 a refused save shows the warning and keeps the typed text",
+        "M24.02 a refused save leaves every saved revision unchanged",
+        "M24.02 the same note saves again after space is freed",
+    ),
     "files-delete-confirmation": (
         "M23.02 denial preserves both fixture entries and bytes",
         "M23.01 confirmation removes only the selected trash entry",
@@ -2731,6 +2764,14 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
             if public["passed"]:
                 public["boot_media"] = media
                 public["frame_sha256"] = frame_digests
+    if scenario == "saved-work":
+        from saved_work import NOT_COVERED, public_evidence
+
+        public["not_covered"] = list(NOT_COVERED)
+        evidence_fields = public_evidence(result.get("recorded"))
+        public["passed"] = public["passed"] and evidence_fields is not None
+        if public["passed"]:
+            public.update(evidence_fields)
     if scenario == "files-delete-confirmation":
         recorded = result.get("recorded")
         stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None
@@ -2792,7 +2833,7 @@ def main() -> None:
     if args.activity_reboot_public_result and (args.scenario != "notes-activity-reboot" or args.locale != "en"):
         parser.error("--activity-reboot-public-result requires the English Notes Activity reboot scenario")
     if args.files_public_result and args.scenario not in FILES_PUBLIC_CHECKS:
-        parser.error("--files-public-result requires a Files confirmation scenario")
+        parser.error("--files-public-result requires a scenario with fixed Files checks")
     if args.home_public_result and (args.scenario not in HOME_PUBLIC_CHECKS or args.locale != "en"):
         parser.error("--home-public-result requires an English Home search scenario")
     if args.public_result and args.scenario not in ("notes-activity", "notes-activity-reboot"):
