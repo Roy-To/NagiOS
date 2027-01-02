@@ -745,6 +745,9 @@ impl RevisionDraft {
     }
 
     fn validate(self) -> Result<Self, RevisionError> {
+        if let Some(parent) = self.parent {
+            RevisionId::new(parent.0).map_err(|_| RevisionError::InvalidId)?;
+        }
         if self.backend_ref.0 == 0 {
             return Err(RevisionError::InvalidBackendReference);
         }
@@ -4103,10 +4106,20 @@ pub mod sandbox {
                 parent = store.append_revision(child(parent, index)).unwrap();
             }
 
-            // A missing parent, including a reference to the pending ID itself,
-            // must not consume the last slot or advance the ID sequence.
+            // Invalid parent identifiers are rejected before lookup. A valid
+            // but missing parent, including a reference to the pending ID
+            // itself, must not consume the last slot or advance the ID sequence.
             let next = parent.0 + 1;
-            for missing in [RevisionId(0), RevisionId(next), RevisionId(u64::MAX)] {
+            for invalid in [RevisionId(0), RevisionId(u64::MAX)] {
+                assert_eq!(
+                    store.append_revision(child(invalid, next)),
+                    Err(RevisionError::InvalidId)
+                );
+                assert_eq!(store.len(), MAX_REVISIONS - 1);
+                assert!(store.can_append_revision());
+                assert!(store.get(RevisionId(next)).is_none());
+            }
+            for missing in [RevisionId(next)] {
                 assert_eq!(
                     store.append_revision(child(missing, next)),
                     Err(RevisionError::MissingParent)
@@ -4135,6 +4148,24 @@ pub mod sandbox {
             assert_eq!(cursor, stored);
             assert_eq!(store.get(stored).unwrap().parent(), None);
             assert_eq!(store.get(stored).unwrap().object_id(), ObjectId(10));
+        }
+
+        #[test]
+        fn revision_draft_rejects_invalid_parent_ids_before_materializing() {
+            for parent in [RevisionId(0), RevisionId(u64::MAX)] {
+                let draft = RevisionDraft::new(
+                    ObjectId(3),
+                    Some(parent),
+                    time(4),
+                    USER,
+                    CONTEXT,
+                    SnapshotBackendRef(6),
+                );
+                assert_eq!(
+                    draft.into_record(RevisionId(31)),
+                    Err(RevisionError::InvalidId)
+                );
+            }
         }
 
         #[test]
