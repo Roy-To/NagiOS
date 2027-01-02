@@ -1,5 +1,6 @@
 use super::*;
 use nagi_calendar_core::model::{EventDraft, Interval, Schedule};
+use nagi_calendar_core::store::EventStore;
 use nagi_calendar_core::time::{FixedClock, Instant};
 use nagi_calendar_core::ObjectId;
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
@@ -229,6 +230,107 @@ fn known_failure_rolls_back_and_unverified_readback_fences_further_writes() {
         assert_eq!(session.commit(edit()), Err(SaveRejected::StateUnknown));
     }
     assert_eq!(io.writes, 3);
+}
+
+/// An object whose Calendar has used every event ID that its history can hold.
+/// `live` of them are still there; the rest were deleted.
+fn full_history(live: usize) -> MemoryObject {
+    let mut io = MemoryObject::default();
+    CalendarSession::open(&mut io, FixedClock(1000)).unwrap();
+    let saved = io.saved.take().unwrap();
+    let mut store = InMemoryStore::new(FixedClock(1000), SequentialIds::new(), CAPACITY).unwrap();
+    store
+        .restore_snapshot(StoreSnapshot::from_bytes(&saved.bytes).unwrap())
+        .unwrap();
+    let calendar = store.list_calendars(1).unwrap().remove(0).id;
+    for index in 0..CAPACITY {
+        let event = store.create(draft(&calendar)).unwrap();
+        if index >= live {
+            store.delete(&event.id, event.revision).unwrap();
+        }
+    }
+    let bytes = store.snapshot().to_bytes().unwrap();
+    io.saved = Some(Snapshot::new(saved.revision, bytes));
+    io
+}
+
+fn used_event_ids(io: &MemoryObject) -> Vec<String> {
+    StoreSnapshot::from_bytes(&io.saved.as_ref().unwrap().bytes)
+        .unwrap()
+        .used_event_ids
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect()
+}
+
+#[test]
+fn deleted_events_do_not_use_up_the_calendar() {
+    let mut io = full_history(0);
+    let newest = {
+        let mut session = CalendarSession::open(&mut io, FixedClock(2000)).unwrap();
+        let created = session
+            .commit(CalendarEdit::Create(draft(session.calendar_id())))
+            .unwrap();
+        assert_eq!(created.id.as_str(), "event_1001");
+        session
+            .commit(CalendarEdit::Delete(created.id.clone(), created.revision))
+            .unwrap();
+        created.id
+    };
+    // The newest ID stays in the saved history, so a later start cannot give
+    // it to another event.
+    assert_eq!(used_event_ids(&io), [newest.as_str()]);
+    let mut reopened = CalendarSession::open(&mut io, FixedClock(3000)).unwrap();
+    let next = reopened
+        .commit(CalendarEdit::Create(draft(reopened.calendar_id())))
+        .unwrap();
+    assert_eq!(next.id.as_str(), "event_1002");
+}
+
+#[test]
+fn a_full_calendar_takes_a_new_event_after_its_newest_one_is_deleted() {
+    let mut io = full_history(CAPACITY);
+    let mut session = CalendarSession::open(&mut io, FixedClock(2000)).unwrap();
+    let create = CalendarEdit::Create(draft(session.calendar_id()));
+    assert_eq!(
+        session.commit(create),
+        Err(SaveRejected::Invalid(Error::Capacity))
+    );
+    let newest = EventId::new("event_1000").unwrap();
+    let revision = EventRevision::new(1).unwrap();
+    session
+        .commit(CalendarEdit::Delete(newest, revision))
+        .unwrap();
+    let created = session
+        .commit(CalendarEdit::Create(draft(session.calendar_id())))
+        .unwrap();
+    assert_eq!(created.id.as_str(), "event_1001");
+    assert_eq!(session.events().unwrap().len(), CAPACITY);
+}
+
+#[test]
+fn a_refused_create_keeps_the_deleted_id_history() {
+    let mut io = full_history(1);
+    let history = used_event_ids(&io);
+    {
+        let mut session = CalendarSession::open(&mut io, FixedClock(2000)).unwrap();
+        let mut invalid = draft(session.calendar_id());
+        invalid.title = "x".repeat(8192);
+        assert!(matches!(
+            session.commit(CalendarEdit::Create(invalid)),
+            Err(SaveRejected::Invalid(_))
+        ));
+        session.io.scope.mode = WriteMode::KeepOld;
+        let create = CalendarEdit::Create(draft(session.calendar_id()));
+        assert_eq!(session.commit(create), Err(SaveRejected::NotApplied));
+        session.io.scope.mode = WriteMode::Apply;
+        // The next save of another kind must still carry the whole history.
+        let kept = session.events().unwrap().remove(0);
+        session
+            .commit(CalendarEdit::Delete(kept.id, kept.revision))
+            .unwrap();
+    }
+    assert_eq!(used_event_ids(&io), history);
 }
 
 #[test]
