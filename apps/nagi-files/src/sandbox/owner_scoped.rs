@@ -23,8 +23,8 @@ use crate::{
 
 use super::{
     decode_kind, encode_kind, hex_decode, hex_encode, is_internal_component, map_destination_error,
-    map_io_error, next_trash_id, report_trash_recovery, restore_readback, system_time_seconds,
-    tags_on_device, valid_trash_name, StoredTrash, INDEX_FILE, INTERNAL_DIR,
+    map_io_error, next_trash_id, report_trash_recovery, restore_readback, same_inode,
+    system_time_seconds, tags_on_device, valid_trash_name, StoredTrash, INDEX_FILE, INTERNAL_DIR,
     MAX_METADATA_INDEX_BYTES, TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
 };
 
@@ -596,15 +596,14 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tagged),
             Err(error) => return Err(error),
         };
-        // Linux may have renumbered the device since the item was trashed.
-        if tags.contains_key(&id) {
-            tagged.insert(id);
-        }
+        // Linux may have renumbered the device since the item was trashed, and
+        // rows of earlier boots that disagree keep their own device numbers.
+        let saved: BTreeSet<_> = tags.keys().map(|id| id.0 as u64).collect();
+        let mut inodes = BTreeSet::from([id.0 as u64]);
         let mut directories = Vec::new();
         let mut visit = |path: PathBuf, metadata: FilesRootMetadata| {
-            let id = resource_id(metadata);
-            if tags.contains_key(&id) {
-                tagged.insert(id);
+            if saved.contains(&metadata.inode) {
+                inodes.insert(metadata.inode);
             }
             (metadata.kind == FilesRootEntryKind::Directory).then_some(path)
         };
@@ -615,6 +614,11 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
                 Ok(())
             })?;
         }
+        tagged.extend(
+            tags.keys()
+                .filter(|id| inodes.contains(&(id.0 as u64)))
+                .copied(),
+        );
         Ok(tagged)
     }
 
@@ -1226,21 +1230,13 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         {
             let mut state = self.ensure_state()?;
             self.ensure_internal_dir(&mut state)?;
-            let previous = state.tags.get(&entry.id).cloned();
-            if tags.is_empty() {
-                state.tags.remove(&entry.id);
-            } else {
+            let previous = state.tags.clone();
+            state.tags.retain(|id, _| !same_inode(*id, entry.id));
+            if !tags.is_empty() {
                 state.tags.insert(entry.id, tags);
             }
             if let Err(error) = self.persist_tags(&state) {
-                match previous {
-                    Some(previous) => {
-                        state.tags.insert(entry.id, previous);
-                    }
-                    None => {
-                        state.tags.remove(&entry.id);
-                    }
-                }
+                state.tags = previous;
                 return Err(error.at(location.clone()));
             }
         }
@@ -3952,6 +3948,7 @@ mod tests {
                     let earlier_boot = ResourceId(id.0 ^ (1 << 64));
                     saved.insert(earlier_boot, vec!["before".to_owned()]);
                 }
+                root.create_file_new(Path::new("unclear"), b"body")?;
                 let index = encode_tags_index(&saved).unwrap();
                 root.create_file_new(&internal_path(TAG_INDEX_FILE), index.as_bytes())?;
                 Ok(())
@@ -3960,6 +3957,47 @@ mod tests {
                 let [first, second] =
                     ["first", "second"].map(|name| Location::parse(name).unwrap());
                 let recovery_reported = Cell::new(false);
+                // Rows of two earlier boots that differ: neither is chosen, editing
+                // another file keeps both, and setting the tags or deleting the
+                // file forgets both.
+                for delete in [false, true] {
+                    let unclear = Location::parse("unclear").unwrap();
+                    let inode = files_root
+                        .with_active_root(|root| {
+                            let provider = OwnerScopedView::new(root, &recovery_reported);
+                            let mut state = provider.load_state(false).unwrap();
+                            let id = provider.metadata(&unclear).unwrap().id;
+                            for (bit, tag) in [(65, "one"), (66, "two")] {
+                                let earlier_boot = ResourceId(id.0 ^ (1 << bit));
+                                state.tags.insert(earlier_boot, vec![tag.to_owned()]);
+                            }
+                            state.tags.remove(&id);
+                            provider.persist_tags(&state).unwrap();
+                            id.0 as u64
+                        })
+                        .unwrap();
+                    let rows = |provider: &OwnerScopedView<'_, '_>| {
+                        let tags = provider.load_state(false).unwrap().tags;
+                        tags.keys().filter(|id| id.0 as u64 == inode).count()
+                    };
+                    files_root
+                        .with_active_root(|root| {
+                            let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                            assert!(provider.metadata(&unclear).unwrap().tags.is_empty());
+                            provider.set_tags(&second, &["before".into()]).unwrap();
+                            assert_eq!(rows(&provider), 2);
+                            if delete {
+                                let id = provider.trash(&unclear).unwrap().id;
+                                provider
+                                    .permanently_delete_with_admission(id, &mut || Ok(()))
+                                    .unwrap();
+                            } else {
+                                provider.set_tags(&unclear, &[]).unwrap();
+                            }
+                            assert_eq!(rows(&provider), 0);
+                        })
+                        .unwrap();
+                }
                 files_root
                     .with_active_root(|root| {
                         let mut provider = OwnerScopedView::new(root, &recovery_reported);

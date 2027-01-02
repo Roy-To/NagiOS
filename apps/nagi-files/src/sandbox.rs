@@ -382,16 +382,18 @@ impl SandboxProvider {
         if tags.is_empty() {
             return Ok(BTreeSet::new());
         }
+        // Rows of earlier boots that disagree keep their own device numbers.
+        let tagged: BTreeSet<_> = tags.keys().map(|id| id.0 as u64).collect();
         let mut visit = |name: &str, metadata: &cap_std::fs::Metadata| {
-            let id = self.resource_id(Path::new(name), metadata);
-            if tags.contains_key(&id) {
+            let inode = self.resource_id(Path::new(name), metadata).0 as u64;
+            if tagged.contains(&inode) {
                 // A directory has one name; its count covers its children.
                 let links = if metadata.is_dir() {
                     1
                 } else {
                     metadata.nlink()
                 };
-                let left = links_left.entry(id).or_insert(links);
+                let left = links_left.entry(inode).or_insert(links);
                 *left = left.saturating_sub(1);
             }
         };
@@ -421,9 +423,10 @@ impl SandboxProvider {
                 }
             }
         }
-        Ok(links_left
-            .into_iter()
-            .filter_map(|(id, left)| (left == 0).then_some(id))
+        Ok(tags
+            .keys()
+            .copied()
+            .filter(|id| links_left.get(&(id.0 as u64)) == Some(&0))
             .collect())
     }
 
@@ -1207,10 +1210,9 @@ impl FilesystemProvider for SandboxProvider {
         let entry = self.metadata(location)?;
         self.ensure_internal_dir()?;
         self.tags_mode.require_writable()?;
-        let previous = self.tags.get(&entry.id).cloned();
-        if tags.is_empty() {
-            self.tags.remove(&entry.id);
-        } else {
+        let previous = self.tags.clone();
+        self.tags.retain(|id, _| !same_inode(*id, entry.id));
+        if !tags.is_empty() {
             self.tags.insert(entry.id, tags);
         }
         if let Err(error) = self.persist_tags() {
@@ -1218,14 +1220,7 @@ impl FilesystemProvider for SandboxProvider {
             if error.kind == FilesErrorKind::PartialFailure {
                 return Err(error.at(location.clone()));
             }
-            match previous {
-                Some(previous) => {
-                    self.tags.insert(entry.id, previous);
-                }
-                None => {
-                    self.tags.remove(&entry.id);
-                }
-            }
+            self.tags = previous;
             return Err(error.at(location.clone()));
         }
         self.metadata(location)
@@ -2530,6 +2525,54 @@ mod save_crash_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn tags_that_differ_between_earlier_device_numbers_are_kept_until_set_or_deleted() {
+        let temp = TempSandbox::new();
+        let locations = ["unclear", "agreed", "other"].map(|name| {
+            fs::write(temp.path().join(name), name).unwrap();
+            Location::parse(name).unwrap()
+        });
+        let [unclear, agreed, other] = &locations;
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let ids = [unclear, agreed].map(|item| provider.metadata(item).unwrap().id);
+        drop(provider);
+        let row = |device: u64, id: ResourceId, tag: &str| {
+            let id = ResourceId((u128::from(device) << 64) | u128::from(id.0 as u64));
+            format!("{id}\t{}\n", hex_encode(tag.as_bytes()))
+        };
+        let differing = [row(1, ids[0], "one"), row(u64::MAX, ids[0], "two")];
+        let agreeing = [row(1, ids[1], "same"), row(u64::MAX, ids[1], "same")];
+        let saved = [differing.concat(), agreeing.concat()].concat();
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, &saved).unwrap();
+        let has_row = |row: &String| fs::read_to_string(&index).unwrap().contains(row.as_str());
+
+        // Neither row is chosen, and editing another file keeps both.
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        assert!(provider.metadata(unclear).unwrap().tags.is_empty());
+        assert_eq!(provider.metadata(agreed).unwrap().tags, ["same"]);
+        provider.set_tags(other, &["new".into()]).unwrap();
+        assert!(differing.iter().all(has_row));
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        assert!(provider.metadata(unclear).unwrap().tags.is_empty());
+
+        // Setting the tags settles it, for later device numbers too.
+        provider.set_tags(unclear, &["set".into()]).unwrap();
+        assert!(!differing.iter().any(has_row));
+        drop(provider);
+
+        // Deleting the file forgets both rows, or a new file could show one.
+        fs::write(&index, &saved).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let id = provider.trash(unclear).unwrap().id;
+        provider.permanently_delete(id).unwrap();
+        assert!(!differing.iter().any(has_row));
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(provider.metadata(agreed).unwrap().tags, ["same"]);
+    }
+
     #[test]
     fn save_crash_tags_require_directory_sync_after_index_replacement() {
         let temp = TempSandbox::new();
@@ -3174,20 +3217,43 @@ fn load_tags_index(internal: &Dir) -> Result<(TagsIndex, IndexMode), FilesError>
 /// A `ResourceId` starts with the device number, which another disk or kernel
 /// can change while the inodes stay. The index and the files it describes are
 /// on one volume, so only the inode tells whose tags a row holds. Where earlier
-/// boots left several rows for one inode, the row of the current number wins,
-/// and otherwise the first.
+/// boots left several rows for one inode, the row of the current number wins.
+/// Without one, rows that agree become one, and rows that differ stay as they
+/// are: nothing tells which is newest, so the file shows no tags until its
+/// tags are set again.
 #[cfg(unix)]
 fn tags_on_device(saved: TagsIndex, device: u64) -> TagsIndex {
-    let mut tags = TagsIndex::new();
+    let mut rows_by_inode = BTreeMap::<u64, Vec<(ResourceId, Vec<String>)>>::new();
     for (id, values) in saved {
-        let current = ResourceId((u128::from(device) << 64) | u128::from(id.0 as u64));
-        if current == id {
-            tags.insert(current, values);
+        rows_by_inode
+            .entry(id.0 as u64)
+            .or_default()
+            .push((id, values));
+    }
+    let mut tags = TagsIndex::new();
+    for (inode, mut rows) in rows_by_inode {
+        let current = ResourceId((u128::from(device) << 64) | u128::from(inode));
+        if let Some(index) = rows.iter().position(|(id, _)| *id == current) {
+            tags.insert(current, rows.swap_remove(index).1);
+        } else if rows.iter().all(|(_, values)| *values == rows[0].1) {
+            tags.insert(current, rows.swap_remove(0).1);
         } else {
-            tags.entry(current).or_insert(values);
+            tags.extend(rows);
         }
     }
     tags
+}
+
+/// Whether two IDs name one file, whatever number its volume had.
+#[cfg(unix)]
+fn same_inode(left: ResourceId, right: ResourceId) -> bool {
+    left.0 as u64 == right.0 as u64
+}
+
+/// IDs come from paths here and hold no device number.
+#[cfg(not(unix))]
+fn same_inode(left: ResourceId, right: ResourceId) -> bool {
+    left == right
 }
 
 /// A path-based resource ID is insufficient to prove that two Windows file
