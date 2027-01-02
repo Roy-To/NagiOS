@@ -28,7 +28,7 @@
 - 根拠は run の番号と試験名で書きます。Actions の run で実行の記録が見つからない試験は、手元で通っていても「ある」の根拠にしません（12/24〜12/26 の手元実行 L・H だけで「ある」にしていた項目は、同じ試験名の run を探し直し、見つからないものは「一部」にしました）。
 - 試験ファイルがあるだけの行には「実行記録なし」と書きます。
 - 起動した Minagi（QEMU）で確かめたものと、Host だけで確かめたものを「確かめた場所」の列で分けます。QEMU の起動試験は、どれも PID 1 を開発用の設定（`linux_dev_*` などの feature、`scope: development_*`、`release_accepted=false`）で作った起動イメージを使うので、すべて「QEMU（開発用）」と書きます。開発用の起動は正式な受入ではありません。項目が target での確認を求める場合、開発用の起動だけでは「ある」にしていません。
-- 「ある」にするのは、項目の文が求める範囲を満たし、さらに対応表のその章の「Linux acceptance work」がその項目に当たる確認を Linux・target・実際の（fixture でない）提供者や画面で求めている場合は、その確認まで済んでいるときだけです。その確認は正式な（リリース設定の）起動イメージで行うもので、開発用の起動や Host の試験では足りません。正式な起動イメージはまだなく、作るには実装が要る（M05.05）ので、該当する項目はすべて「一部」で、残りの種類に (b) が入ります。Host の試験・fixture・CI・版の文書そのものを求める項目（例: M01、M02.01〜M02.05、M03.02〜M03.05、M12.01〜M12.03、M17.02〜M17.05）は、その章のほかの行と比べたうえで、Host の試験で「ある」にしています。この基準は 1/2 のレビューを受けてそろえたもので、12/24〜1/2 の版より厳しく、前の版で Host の試験（と開発用の起動）だけで「ある」だった36項目を「一部」にしました（3章）。
+- 「ある」にするのは、項目の文が求める範囲を満たし、さらに対応表のその章の「Linux acceptance work」がその項目に当たる確認を Linux・target・実際の（fixture でない）提供者や画面で求めている場合は、その確認まで済んでいるときだけです。その確認は正式な（リリース設定の）起動イメージで行うもので、開発用の起動や Host の試験では足りません。正式な起動イメージはまだなく、作るには実装が要る（M05.05）ので、該当する項目はすべて「一部」で、残りの種類に (b) が入ります。Host の試験・fixture・CI・版の文書そのものを求める項目（例: M01.01〜M01.05、M02.01〜M02.05、M03.02・M03.05、M12.01〜M12.03、M17.02〜M17.05）は、その章のほかの行と比べたうえで、Host の試験で「ある」にしています。この基準は 1/2 のレビューを受けてそろえたもので、12/24〜1/2 の版より厳しく、前の版で Host の試験（と開発用の起動）だけで「ある」だった37項目を「一部」にしました（3章）。
 - QEMU の run の版が今の `main` より古く、その後に関係するファイルが変わったものは「版が古い」と書きます。
 - 1章の「判定の意味」の表は、12/24〜1/2 の版から言い回しを変えました。「ある」は「その試験名が実行され通った Actions の run を照合した」と条件を足し、「一部」の「Linux 実機（target）」は「Linux の起動イメージ（target）」と書き直しました。target は、対応表が参照にする QEMU（x86-64、UEFI）の起動イメージのことで、条件は弱めていません。
 - 「残りの種類」の列は、「ある」になるまでに要るものを3つに分けます。(a) 起動して確かめるだけ（製品コードを変えずに、試験の実行・起動試験の追加・Actions での実行で済む）、(b) 実装が要る、(c) 本人の判断が要る。正式な起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので (b) を付けています。6章にまとめます。
@@ -86,25 +86,26 @@
 
 | 判定 | 項目数（2027-01-02） | 前の版（1/2 の追補まで） |
 | --- | --- | --- |
-| ある | 33 | 77 |
-| 一部 | 162 | 107 |
+| ある | 31 | 77 |
+| 一部 | 164 | 107 |
 | ない | 7 | 18 |
 | 対象外 | 1 | 1 |
 | 合計 | 203 | 203 |
 
 「推測」と書いた項目は7件で、上の数に含まれます。
 
-「ある」の33件の確かめた場所は、Host だけが28件、文書が5件です。どれも、項目の文と対応表の Linux acceptance work が Host の試験・fixture・CI・文書そのものを求めるもので、同じ章のほかの行（特に同じ Linux acceptance work の文から来る行）と1つずつ比べました。根拠の run は、点検した時点の main（`4c35407d`）の run か、その後 main まで対象のファイルが変わっていない run だけです。起動した Minagi での確認で「ある」にした項目はありません。正式な（リリース設定の）起動イメージがまだないため、target での確認を求める項目はすべて「一部」です（1章）。
+「ある」の31件の確かめた場所は、Host だけが26件、文書が5件です。どれも、項目の文と対応表の Linux acceptance work が Host の試験・fixture・CI・文書そのものを求めるもので、同じ章のほかの行（特に同じ Linux acceptance work の文から来る行）と1つずつ比べました。根拠の run は、点検した時点の main（`4c35407d`）の run か、その後 main まで対象のファイルが変わっていない run だけです。起動した Minagi での確認で「ある」にした項目はありません。正式な（リリース設定の）起動イメージがまだないため、target での確認を求める項目はすべて「一部」です（1章）。
 
-### 判定を変えた項目（57件）
+### 判定を変えた項目（59件）
 
-前の版で Host の試験（と開発用の起動）だけで「ある」だったもののうち36件は、対応表の Linux acceptance work が target での確認を求めるため、1章の基準で「一部」にしました。理由の欄に「1章の基準」と書いた行です。
+前の版で Host の試験（と開発用の起動）だけで「ある」だったもののうち37件は、対応表の Linux acceptance work が target での確認を求めるため、1章の基準で「一部」にしました。理由の欄に「1章の基準」と書いた行です。
 
 | 項目 | 前 → 今 | 理由 |
 | --- | --- | --- |
 | M00.02 | 一部 → ある | `M00_MIGRATION_LEDGER.md` が 0.1.0・0.1.1 の版と `SHA256SUMS` のハッシュを記録しており、Releases のタグの版と取り直した `SHA256SUMS` のハッシュが一致した（文書）。不変の参照は台帳の commit SHA とハッシュ |
 | M03.01 | ある → 一部 | 根拠が手元実行だけだった。リポジトリ全体の `nagi-legal check --root` は PR #1657 の run 53111074598 でしか動いておらず、その後 main で変わった |
 | M03.03 | ある → 一部 | リポジトリ全体の走査の根拠が PR #1657 の run 53111074598 だけで、点検した時点の main の記録ではない（M03.01 と同じ）。CI の試験は fixture を走査するだけ |
+| M03.04 | ある → 一部 | fixture の試験は通っているが、対応表の M03 の2文目は固定のリリースの source から作る候補の中で unknown・conflicting が見えることを求める（M03.06 と同じ文。1章の基準） |
 | M04.01 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M04.02 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M04.06 | ない → 一部 | #1502 の `notes_activity_readback_requires_a_typed_edit_record` が run 53252357377 で通った。Notes 以外と target はまだ |
@@ -143,6 +144,7 @@
 | M19.06 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M20.01 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M20.04 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
+| M21.05 | ある → 一部 | C と Rust の host client の往復が、#1668 の枝の run 53244704586 にしか記録がなく、その後 main で SDK が変わった（M12.04 と同じ扱い）。Rust 側の4件は run 53252357377 で ok |
 | M23.02 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M23.04 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M23.05 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
@@ -213,10 +215,10 @@
 | 項目 | 判定 | 確かめた場所 | 根拠 | 残りの作業 | 残りの種類 |
 | --- | --- | --- | --- | --- | --- |
 | M03.01 | 一部 | Host | リポジトリ全体への `nagi-legal check --root` は、Release source legal candidates の [run 53111074598](https://github.com/Roy-To/NagiOS/actions/runs/53111074598/job/164464928136)（#1657 の PR の run。記録の版は #1657 の head `dc872dac`。#1657 は main へ取り込み済み）で `Structural check errors: 0`、`PASS: no structural inventory or SPDX profile errors`（部品385件、うち不明 378件は REVIEW として表示）。その後 main で `user/nagi-servo-embed-probe/Cargo.toml` が変わったため、今の main での実行記録にはならない。main の Nagi CI の `tools/legal` の試験は fixture を読むもので、リポジトリのメタデータは読んでいない | 今の main で `nagi-legal check --root .` を Actions で実行した記録を残す（main の CI に入れる、または同じ workflow を main で動かす） | (a) |
-| M03.02 | ある | Host | `generated_spdx_is_deterministic_except_for_creation_time_and_has_valid_shape`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし | — |
+| M03.02 | ある | Host | `generated_spdx_is_deterministic_except_for_creation_time_and_has_valid_shape`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし（対応表の M03 の Linux acceptance work の1文目「deterministic fixtures」に当たり、fixture の試験そのものを求める。2文目の固定のリリースの source からの候補は M03.04・M03.06 の残り） | — |
 | M03.03 | 一部 | Host | `offline_fixture_scan_parses_lock_metadata_and_sorts_components`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`）。リポジトリ全体の走査も [run 53111074598](https://github.com/Roy-To/NagiOS/actions/runs/53111074598/job/164464928136)（`dc872dac`）で完走 | 点検した時点の main で、リポジトリ全体に `nagi-legal check --root .` を Actions で実行した記録を残す（M03.01 と同じ。run 53111074598 は #1657 の PR の run で、その後 main で変わったため、点検した時点の main の記録にはしない。CI の `offline_fixture_scan_parses_lock_metadata_and_sorts_components` は一時的な fixture を走査するだけで、リポジトリは読まない） | (a) |
-| M03.04 | ある | Host | `tools/provenance-sbom-contract/tests/contracts.rs` の `unknown_license_survives_inventory_sbom_and_roundtrip`（Standalone crate host tests [run 53247555686](https://github.com/Roy-To/NagiOS/actions/runs/53247555686/job/164897046570)、`8b4f7762`。その後 main までこのクレートは変わっていない）。conflicting の側は、`tools/legal/tests/acceptance.rs` の `conflicting_duplicate_identity_is_detected`（`license_status` が `conflict` になり、`CONFLICTING_COMPONENT_IDENTITY` を出す）が [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)（`4c35407d`）で ok | なし | — |
-| M03.05 | ある | Host | `sbom_and_notice_outputs_exclude_host_paths_credentials_and_upstream_text`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし | — |
+| M03.04 | 一部 | Host | `tools/provenance-sbom-contract/tests/contracts.rs` の `unknown_license_survives_inventory_sbom_and_roundtrip`（Standalone crate host tests [run 53247555686](https://github.com/Roy-To/NagiOS/actions/runs/53247555686/job/164897046570)、`8b4f7762`。その後 main までこのクレートは変わっていない）。conflicting の側は、`tools/legal/tests/acceptance.rs` の `conflicting_duplicate_identity_is_detected`（`license_status` が `conflict` になり、`CONFLICTING_COMPONENT_IDENTITY` を出す）が [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)（`4c35407d`）で ok | 対応表の M03 の Linux acceptance work の2文目は、固定のリリースの source から作る SBOM・NOTICE の候補の中で unknown・conflicting が見えるままであることを求める（M03.06 と同じ文）。fixture の試験は通っている。リリースの固定の source から作った候補で、unknown・conflicting が見えることを確かめる。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） | (a)(b)(c) |
+| M03.05 | ある | Host | `sbom_and_notice_outputs_exclude_host_paths_credentials_and_upstream_text`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし（対応表の M03 の Linux acceptance work の1文目「parser/redaction negatives」に当たり、伏せ字の否定の試験そのものを求める。2文目の固定のリリースの source からの候補は M03.04・M03.06 の残り） | — |
 | M03.06 | 一部 | Host | #1543 の `.github/workflows/release-source-legal-candidates.yml` は、版のタグで clean checkout・lock 固定・commit 時刻固定のまま source SPDX・NOTICE 候補・`SHA256SUMS` を2回作って一致を確かめる。PR の経路では [run 53111074598](https://github.com/Roy-To/NagiOS/actions/runs/53111074598/job/164464928136)（`dc872dac`、その後 `tools/legal` と workflow は不変）で2回とも `OK` で一致。タグで動いた記録はない（v0.1.x は除外。0.2 のタグはまだない） | リリースのタグ（または同等の固定版）で動かして候補を保存した記録を残す。候補は source だけなので、カーネル・rootfs・アプリ・モデルの条項を含める。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） | (a)(b)(c) |
 
 ### M04 診断 / 観測の土台
@@ -311,7 +313,7 @@
 | M12.01 | ある | Host | `user/nagi-init-package-provider` の `parses_real_package_bytes_and_rejects_duplicate_or_missing_manifest_fields`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d、ubuntu-host） | なし | — |
 | M12.02 | ある | Host | `tools/nagi-pkg/tests/manifest_diagnostics.rs` の `one_public_manifest_entry_rejects_invalid_id_version_and_capability`（[run 53247818178](https://github.com/Roy-To/NagiOS/actions/runs/53247818178)、9961d185、NDP Developer Platform host checks。その後 `tools/nagi-pkg` は変わっていない）、`tools/nagi-installer/tests/metadata_contract.rs` の `sdk_adapter_preserves_the_manifest_rejection_reason`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d、ubuntu-host）。旧表の手元実行 H と同じ試験名を Actions で確認 | なし（Host のみ） | — |
 | M12.03 | ある | Host | `user/nagi-package` の `tests::rejects_duplicate_single_fields_duplicate_surfaces_and_missing_fields`、`tools/nagi-installer` の `duplicate_capabilities_in_prior_and_target_are_rejected_before_recovery_writes`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d） | なし | — |
-| M12.04 | 一部 | 文書 | 受入の条件の文書 `docs/Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md` の「Accepted 0.2 limitation」で、M12.04 は部分受入で閉じ、XAPP v1 の署名済み投影の外の SDK 項目は 0.2 の製品経路で対象外と決定済み（`docs/0.2/REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md`）。#1477 の `tests/m21-sdk-host` の Host 試験は main での実行記録なし（M21 external SDK Linux Host は pull_request と workflow_dispatch だけで、最新は #1668 の枝の [run 53244704586](https://github.com/Roy-To/NagiOS/actions/runs/53244704586)、7f1625d6。その後 main で `sdk/rust/src/app_contract/capability.rs` が変わり版が古い） | 0.2 で追加の実装はない（決定済み）。#1477 の Host 試験を今の main で実行した記録を残す | (a) |
+| M12.04 | 一部 | 文書 | 受入の条件の文書 `docs/Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md` の「Accepted 0.2 limitation」で、M12.04 は部分受入で閉じ、XAPP v1 の署名済み投影の外の SDK 項目は 0.2 の製品経路で対象外と決定済み（`docs/0.2/REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md`）。#1477 の `tests/m21-sdk-host` の Host 試験は main での実行記録なし（M21 external SDK Linux Host は pull_request と workflow_dispatch だけで、最新は #1668 の枝の [run 53244704586](https://github.com/Roy-To/NagiOS/actions/runs/53244704586)、7f1625d6。その後 main で `sdk/rust/src/app_contract/capability.rs` が変わり版が古い） | 0.2 で追加の実装はない（決定済み）。対応表はこの項目を部分受入（closed with partial acceptance）で閉じると決めているので、#1477 の Host 試験を点検した時点の main で Actions で実行しても、判定は「一部」（部分受入）のまま。「ある」にするには、部分受入で閉じる決定を見直すかの本人の判断が要る | (a)(c) |
 | M12.05 | 一部 | Host | `user/nagi-package` の `tests::accepts_v01_xapp_without_rewriting_the_signed_bytes`、`tests::rejects_an_unknown_xapp_format_even_when_signed_by_the_fixture_key`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d）。0.1.1 の XAPP v1 を書き換えずに受け入れ、未知形式を拒む。0.1 形式から 0.2 への移行そのものはない | 0.2 でも XAPP v1 を維持して形式の移行を設けないか（＝黙って分岐しない）を本人が決める。移行するなら実装が要る | (c)(b) |
 
 ### M13 App Supervisor と背景ジョブ
@@ -421,7 +423,7 @@
 | M21.02 | 一部 | QEMU（開発用）と Host | Host: 署名済みパッケージの読み戻し、導入したネイティブの見本の起動（[run 53244704586](https://github.com/Roy-To/NagiOS/actions/runs/53244704586/job/164887869617)、7f1625d6）。開発用の起動: 署名済みの見本を監督が起動して終了を回収し、停止後の Data の導入世代と実行ファイルの SHA-256 が起動時の記録と作った ELF に一致（M21 external SDK Linux product path、scope `development_sdk_sample`、`release_accepted=false`、[run 53247555540](https://github.com/Roy-To/NagiOS/actions/runs/53247555540/job/164897045874)、8b4f7762、main への push） | 正式な配布候補で、パッケージの検証・導入・監督からの起動を確かめる | (a)(b) |
 | M21.03 | 一部 | QEMU（開発用）と Host | Host: 「Host grants ... passed」（未宣言の権限の拒否、一回だけの許可の終了時の失効、次回の起動での同意の取り直し。[run 53244704586](https://github.com/Roy-To/NagiOS/actions/runs/53244704586/job/164887869617)、7f1625d6）。開発用の起動: 起動中の見本で `no_undeclared_grant=true retired=true`（[run 53247555540](https://github.com/Roy-To/NagiOS/actions/runs/53247555540/job/164897045874)、8b4f7762） | 製品の同意画面と IPC を通して、宣言した権限が同意の後にだけ使え、拒否したら操作が実行されないことを確かめる | (b) |
 | M21.04 | ある | Host | `sdk/rust` の `manifest_contract_rejects_incompatible_sdk_major_version`、`unsupported_intent_and_version_are_rejected`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d） | なし（Host のみ） | — |
-| M21.05 | ある | Host | `application_v1_fixture_roundtrips_through_generated_bindings`、`external_application_preserves_a_localized_error_inside_the_ipc_frame` ほか4件と「PASS application@1 generated bindings and C/Rust host clients with the shared fixture」（[run 53244704586](https://github.com/Roy-To/NagiOS/actions/runs/53244704586/job/164887869617)、7f1625d6）。`application_v1_fixture_roundtrips_through_generated_bindings` は [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)（4c35407d）でも成功 | なし（Host のみ） | — |
+| M21.05 | 一部 | Host | `application_v1_fixture_roundtrips_through_generated_bindings`、`external_application_preserves_a_localized_error_inside_the_ipc_frame` ほか2件と「PASS application@1 generated bindings and C/Rust host clients with the shared fixture」（[run 53244704586](https://github.com/Roy-To/NagiOS/actions/runs/53244704586/job/164887869617)、7f1625d6）。`application_v1_fixture_roundtrips_through_generated_bindings` は [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)（4c35407d）でも成功 | C と Rust の host client が同じ fixture で往復すること（「PASS application@1 generated bindings and C/Rust host clients with the shared fixture」）を、点検した時点の main で Actions で実行した記録を残す。この行は #1668 の枝の run 53244704586 にしか出ず、その後 main で `sdk/rust/src/app_contract/capability.rs` が変わった（M12.04 と同じ扱い）。Rust 側の4件は run 53252357377 で ok だが、対応表の M21 は C ABI も保つことを求めるので、Rust 側だけでは「ある」にしない | (a) |
 | M21.06 | 一部 | Host | 「intent opt-in passed」（宣言した intent だけを受け取り、未宣言なら起動の引数に渡さない。[run 53244704586](https://github.com/Roy-To/NagiOS/actions/runs/53244704586/job/164887869617)、7f1625d6）、`declared_intent_and_payload_free_deep_link_validate`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d）。0.2 の署名済み XAPP v1 では intent の宣言が投影されず、製品の intent の配送はない（[0.2 の既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md) に記載） | Level 0 からより深い統合へ、非公開の API なしで進めることを製品で確かめる。製品の intent の配送を入れるか、既知の制限のまま残すかを決める | (b)(c) |
 
 ### M22 一人称アプリの共通枠組み
@@ -510,7 +512,7 @@
 | M28.09 | 一部（推測） | QEMU（開発用）と Host | Host: [run 53214121214](https://github.com/Roy-To/NagiOS/actions/runs/53214121214)（Nagi Linux host matrix、#1666 の head `1139b7c3`、取り込み済み、job 164789512156 x86_64 と 164789511792 aarch64）の `h01_create_insert_move_delete_and_read_without_ai` ok（`crates/nagi-writer-core`・`tests/writer-core` はその後変わっていない）。[run 53244704723](https://github.com/Roy-To/NagiOS/actions/runs/53244704723)（M24 embedding、#1668 の head `7f1625d6`、job 164887870131）の `missing_model_is_reported_as_unavailable` ok。QEMU: [run 53218519566](https://github.com/Roy-To/NagiOS/actions/runs/53218519566) の build.json にモデルの媒体がなく（E-4 の run だけが `local-ai-model.raw` を付ける）、その起動で Notes・Calendar・Files・Settings の流れが英日で通った。AI なしを目的にした試験ではない（推測） | モデルの実行環境なしを明示した通し試験を固定のイメージで行い、Home・Search の AI の部分が「使えない」を返し、ほかの中核アプリが使えることを確かめる。正式な起動イメージは M05.05 の実装が要る | (a)(b) |
 | M28.10 | 一部 | QEMU（開発用）と Host | [run 52761773303](https://github.com/Roy-To/NagiOS/actions/runs/52761773303)（pinned development candidate、候補 `0c10b4b4`、`FIVE_APP_INPUT`、job 163305657738）で Home を含む5アプリの keyboard と pointer の経路が英日とも `passed: true`。[run 52491276717](https://github.com/Roy-To/NagiOS/actions/runs/52491276717)（候補 `63da1a59`、`TERMINAL_INPUT`）の手順「Verify Terminal input on the development guest」success（`run_terminal_input.py`: keyboard・pointer、初回と同じ Data の再起動、英日。結果の中身はログに出ない）。[run 53220084270](https://github.com/Roy-To/NagiOS/actions/runs/53220084270)（`0deb13f5`）の `home-search-setup` は英語だけのキー操作。Host: [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377) の `focus::tests::tab_and_reverse_tab_select_open_dialog_scope_order`、`desktop_shell_model::tests::focus_cycles_and_only_key_press_activates` など focus の試験 78 件が ok。どの候補も今の main より前の版 | リリース設定の候補でキー操作とフォーカスの経路を確かめる。Albert など残りの代表アプリも含める | (a)(b)（推測） |
 | M28.11 | 一部 | QEMU（開発用） | [run 53218519566](https://github.com/Roy-To/NagiOS/actions/runs/53218519566)（`0deb13f5`、job 164803421133）で `run_main_image_flow.py` の en・ja が passed、edits・power-cut・fast-typing も英日で passed（data-full は #1119）。[run 53227330378](https://github.com/Roy-To/NagiOS/actions/runs/53227330378) で日本語の質問に Home の AI が回答（開発用、回答の中身は人が見る前提）。PID 1 は開発用の設定（`linux_dev_ws10` など、`build_main_image.py`）で、リリース設定のイメージでの英日の試験はない。[run 52659374097](https://github.com/Roy-To/NagiOS/actions/runs/52659374097)（Minagi release boot smoke）は v0.1.1 を初回登録の画面まで起動するだけ | リリース設定の固定イメージで英日の簡易試験を通す | (a)(b)（推測） |
-| M28.12 | 一部 | QEMU（開発用） | [run 53218519566](https://github.com/Roy-To/NagiOS/actions/runs/53218519566) のログの build.json に `source: 0deb13f5…` と、kernel・initramfs・system.raw・data-template.raw・init・各 xapp（署名済みパッケージと実行ファイル）の SHA-256 が出る。E-4 の [run 53227330378](https://github.com/Roy-To/NagiOS/actions/runs/53227330378) も `source: b3b0cfbd…` と各媒体のハッシュを出す | 基準負荷での統合結果を、リリースの固定のソースとビルドの指紋（BUILD_PROVENANCE_ARTIFACT_FINGERPRINT）に結びつける。リリースの固定の成果物と正式な起動イメージ（M05.05）が要る | (a)(b) |
+| M28.12 | 一部 | QEMU（開発用） | [run 53218519566](https://github.com/Roy-To/NagiOS/actions/runs/53218519566) のログの build.json に `source: 0deb13f5…` と、kernel・initramfs・system.raw・data-template.raw・init・各 xapp（署名済みパッケージと実行ファイル）の SHA-256 が出る。E-4 の [run 53227330378](https://github.com/Roy-To/NagiOS/actions/runs/53227330378) も `source: b3b0cfbd…` と各媒体のハッシュを出す | 基準負荷での統合結果を、リリースの固定のソースとビルドの指紋（BUILD_PROVENANCE_ARTIFACT_FINGERPRINT）に結びつける。リリースの固定の成果物と正式な起動イメージ（M05.05）が要る。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） | (a)(b)(c) |
 
 ### M29 リリースの仕上げ / 文書 / 参照機器
 
@@ -560,18 +562,18 @@
 
 ## 6. あと何があれば「ある」になるか
 
-「一部」と「ない」の169項目を、4章の「残りの種類」で3つに分けました。複数の種類が要る項目は、(c) → (b) → (a) の順で先に当たる表に入れ、「種類」の列にすべてを書いています。種類の見立ては、4章の行に「推測」とあるものを含みます。
+「一部」と「ない」の171項目を、4章の「残りの種類」で3つに分けました。複数の種類が要る項目は、(c) → (b) → (a) の順で先に当たる表に入れ、「種類」の列にすべてを書いています。種類の見立ては、4章の行に「推測」とあるものを含みます。
 
-正式な（リリース設定の）起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので、(b) を付けています。残りの作業が、まだない 0.2 のリリース（のコミット・タグ・公開物・成果物）を前提にする項目は、どの版をリリースにするかが本人の判断（M30.02）なので、(c) を付けています（M02.06、M03.06、M05.06、M21.01、M29.04、M29.05、M30.01〜M30.08）。「リリース設定の起動イメージ」や「配布候補」だけを求める項目は、リリースのコミットを前提にしないので (c) を付けていません。
+正式な（リリース設定の）起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので、(b) を付けています。残りの作業が、まだない 0.2 のリリース（のコミット・タグ・公開物・成果物）を前提にする項目は、どの版をリリースにするかが本人の判断（M30.02）なので、(c) を付けています（M02.06、M03.04、M03.06、M05.06、M21.01、M28.12、M29.04、M29.05、M30.01、M30.02、M30.03、M30.04、M30.05、M30.06、M30.07、M30.08）。「リリース設定の起動イメージ」や「配布候補」だけを求める項目は、リリースのコミットを前提にしないので (c) を付けていません。
 
-(b) の143項目のうち120項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。
+(b) の142項目のうち119項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。
 
 | 分け方 | 項目数 |
 | --- | --- |
 | (a) 起動して確かめるだけ | 6 |
-| (b) 実装が要る（(c) は要らない） | 143 |
-| (c) 本人の判断が要る | 20 |
-| 合計 | 169 |
+| (b) 実装が要る（(c) は要らない） | 142 |
+| (c) 本人の判断が要る | 23 |
+| 合計 | 171 |
 
 ### (a) 起動して確かめるだけ
 
@@ -582,7 +584,7 @@
 | M03.03 | 一部 | (a) | 点検した時点の main で、リポジトリ全体に `nagi-legal check --root .` を Actions で実行した記録を残す（M03.01 と同じ。run 53111074598 は #1657 の PR の run で、その後 main で変わったため、点検した時点の main の記録にはしない。CI の `offline_fixture_scan_parses_lock_metadata_and_sorts_components` は一時的な fixture を走査するだけで、リポジトリは読まない） |
 | M05.03 | 一部 | (a) | 点検した時点の main の `test_pinned_candidate_receipt.py` を Actions で実行した記録を残す（根拠の run は `0deb13f5` で、その後 #1668 で試験ファイルが変わった。M03.01 と同じ扱い） |
 | M05.04 | 一部 | (a) | `test_main_image_evidence.py` を今の main で Actions で実行した記録を残す（#1668 で 205 行変わっている） |
-| M12.04 | 一部 | (a) | 0.2 で追加の実装はない（決定済み）。#1477 の Host 試験を今の main で実行した記録を残す |
+| M21.05 | 一部 | (a) | C と Rust の host client が同じ fixture で往復すること（「PASS application@1 generated bindings and C/Rust host clients with the shared fixture」）を、点検した時点の main で Actions で実行した記録を残す。この行は #1668 の枝の run 53244704586 にしか出ず、その後 main で `sdk/rust/src/app_contract/capability.rs` が変わった（M12.04 と同じ扱い）。Rust 側の4件は run 53252357377 で ok だが、対応表の M21 は C ABI も保つことを求めるので、Rust 側だけでは「ある」にしない |
 
 ### (b) 実装が要る
 
@@ -728,7 +730,6 @@
 | M28.09 | 一部（推測） | (a)(b) | モデルの実行環境なしを明示した通し試験を固定のイメージで行い、Home・Search の AI の部分が「使えない」を返し、ほかの中核アプリが使えることを確かめる。正式な起動イメージは M05.05 の実装が要る |
 | M28.10 | 一部 | (a)(b)（推測） | リリース設定の候補でキー操作とフォーカスの経路を確かめる。Albert など残りの代表アプリも含める |
 | M28.11 | 一部 | (a)(b)（推測） | リリース設定の固定イメージで英日の簡易試験を通す |
-| M28.12 | 一部 | (a)(b) | 基準負荷での統合結果を、リリースの固定のソースとビルドの指紋（BUILD_PROVENANCE_ARTIFACT_FINGERPRINT）に結びつける。リリースの固定の成果物と正式な起動イメージ（M05.05）が要る |
 | M29.01 | 一部 | (a)(b) | Linux 製品の固定入力から、未署名の出力一式（PID 1、アプリ、System、Data の型）を別の絶対パスの clean checkout で再現する |
 | M29.07 | 一部 | (a)(b) | 別の構成か選定した実機で、同じ上位サービスの契約とデータの読み戻しを比べる。正式な起動イメージは M05.05 の実装が要る |
 
@@ -738,14 +739,17 @@
 | --- | --- | --- | --- |
 | M00.03 | 一部（推測） | (a)(c) | 0.1 の受入の条件を弱めた変更がないことを機械的に確かめる試験（目録の blob との照合など）を足す。`release/0.1` は GitHub の branch の API で `protected: false`（台帳は「保護する」と書く）で、保護するかを決める |
 | M02.06 | 一部 | (b)(c) | カーネル以外（rootfs、アプリ、パッチ、System・Data の image）も含め、0.2 の公開物から正確な入力までたどる仕組みと、その実行記録。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） |
+| M03.04 | 一部 | (a)(b)(c) | 対応表の M03 の Linux acceptance work の2文目は、固定のリリースの source から作る SBOM・NOTICE の候補の中で unknown・conflicting が見えるままであることを求める（M03.06 と同じ文）。fixture の試験は通っている。リリースの固定の source から作った候補で、unknown・conflicting が見えることを確かめる。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） |
 | M03.06 | 一部 | (a)(b)(c) | リリースのタグ（または同等の固定版）で動かして候補を保存した記録を残す。候補は source だけなので、カーネル・rootfs・アプリ・モデルの条項を含める。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） |
 | M05.06 | 一部 | (a)(b)(c) | 0.2 のリリース用の実行を、取り消されない形で固定の source と成果物の記録に結び付け、実際に1回動かす。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） |
 | M07.05 | 一部 | (b)(c) | Terminal と Albert が共有の部品を使う形にする（またはその必要がないことを決める）。起動した Minagi の実画面で確かめる |
+| M12.04 | 一部 | (a)(c) | 0.2 で追加の実装はない（決定済み）。対応表はこの項目を部分受入（closed with partial acceptance）で閉じると決めているので、#1477 の Host 試験を点検した時点の main で Actions で実行しても、判定は「一部」（部分受入）のまま。「ある」にするには、部分受入で閉じる決定を見直すかの本人の判断が要る |
 | M12.05 | 一部 | (c)(b) | 0.2 でも XAPP v1 を維持して形式の移行を設けないか（＝黙って分岐しない）を本人が決める。移行するなら実装が要る |
 | M16.04 | 一部 | (b)(c) | 人が回答の画面を見て中身を確かめる。リリース設定の起動イメージに、Session に結びついたローカル Granite の呼び出しを入れ、正式な E-4 として受け入れる |
 | M21.01 | 一部 | (a)(c) | 0.2 で配布する SDK の固定版（リポジトリの外から取れる形）で、外部の見本をビルドする |
 | M21.06 | 一部 | (b)(c) | Level 0 からより深い統合へ、非公開の API なしで進めることを製品で確かめる。製品の intent の配送を入れるか、既知の制限のまま残すかを決める |
 | M27.06 | ない（推測） | (b)(c) | 何と比べるかを統合の担当が決め、等価 fixture と回帰の試験を用意する |
+| M28.12 | 一部 | (a)(b)(c) | 基準負荷での統合結果を、リリースの固定のソースとビルドの指紋（BUILD_PROVENANCE_ARTIFACT_FINGERPRINT）に結びつける。リリースの固定の成果物と正式な起動イメージ（M05.05）が要る。まだない 0.2 のリリース（のコミット・タグ・成果物）が前提で、どの版をリリースにするかは本人の判断（M30.02） |
 | M29.04 | 一部 | (a)(c) | 固定のリリースのコミットと同梱物で候補を作り直す。未判定のライセンス 378 件と NOTICE の参照のない 368 件を判定する |
 | M29.05 | ない | (a)(b)(c) | 各行の「Release condition」を満たす修正と否定の試験・target の試験を揃える。リリースのコミットで安全の担当者が非公開の報告が残っていないことを記録する |
 | M30.01 | ない | (a)(b)(c) | 必須ゲートの PASS |
