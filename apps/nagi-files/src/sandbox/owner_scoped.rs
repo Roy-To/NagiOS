@@ -3977,7 +3977,7 @@ mod tests {
                     .unwrap();
                 // Trash from an earlier boot keeps that boot's ID. Deleting it must
                 // still forget its tag, or a new file with its inode would show it.
-                files_root
+                let earlier_boot = files_root
                     .with_active_root(|root| {
                         let mut provider = OwnerScopedView::new(root, &recovery_reported);
                         let id = provider.trash(&second).unwrap().id;
@@ -3986,6 +3986,15 @@ mod tests {
                         let earlier_boot = ResourceId(id.0 ^ (1 << 64));
                         trash[0].entry.id = earlier_boot;
                         provider.persist_index(&state, &trash).unwrap();
+                        earlier_boot
+                    })
+                    .unwrap();
+                // A view keeps the state it read, so the next boot needs a new one.
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.list_trash().unwrap()[0].id, earlier_boot);
+                        assert_eq!(provider.load_state(false).unwrap().tags.len(), 1);
                         provider
                             .permanently_delete_with_admission(earlier_boot, &mut || Ok(()))
                             .unwrap();
