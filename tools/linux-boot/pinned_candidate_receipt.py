@@ -50,7 +50,15 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
              home_focus_cycle=False, home_focus_locale=None,
              package_bootstrap_interrupt=False,
              home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None,
-             notification_dismissal_reboot=False, activity_reboot_only=False, pointer_sign_out=False):
+             notification_dismissal_reboot=False, activity_reboot_only=False, pointer_sign_out=False,
+             files_identity_probe=False):
+    if files_identity_probe and (home_search is not None or any((
+            pointer_sign_out, activity_reboot_only, include_home, package_inventory, bootstrap_recovery,
+            profile_settings, notification_reboot, home_notification_display, home_focus_cycle,
+            home_focus_locale, package_bootstrap_interrupt, home_registry_open, terminal_input, sdk_sample,
+            notification_dismissal_reboot,
+    ))):
+        raise ValueError("Files identity probe requires its dedicated development run")
     if pointer_sign_out and (home_search is not None or any((
             activity_reboot_only, include_home, package_inventory, bootstrap_recovery, profile_settings,
             notification_reboot, home_notification_display, home_focus_cycle, home_focus_locale,
@@ -122,6 +130,47 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     if success and home_focus_cycle != (build.get("home_focus_witness") is True):
         raise ValueError("receipt mode does not match the pinned Home Focus witness")
     identity = {"source": start["source"], "artifacts": pins}
+    if files_identity_probe:
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {},
+                   "guest_flows": {"files-identity-probe": False}, "release_accepted": False}
+        if success:
+            from run_files_identity_probe import expected_check_names
+
+            result = flows.get("files-identity-probe")
+            expected = {"source", "artifacts", "scope", "passed", "release_accepted", "boot_media",
+                        "boot_count", "installed_files", "checks"}
+            if (not verified or build.get("files_identity_probe") is not True
+                    or set(flows) != {"files-identity-probe"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != "development_files_identity_probe"
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or result["boot_media"] != ["system", "data"]
+                    or type(result["boot_count"]) is not int or result["boot_count"] != 1):
+                raise ValueError("successful run lacks matching one-boot Files identity evidence")
+            require_fixed_guest_identity(result, identity)
+            checks = result["checks"]
+            installed = result["installed_files"]
+            expected_installed = {"version", "generation", "signed_package_sha256", "executable_sha256"}
+            if (not isinstance(checks, dict) or set(checks) != expected_check_names()
+                    or any(value is not True for value in checks.values())
+                    or not isinstance(installed, dict) or set(installed) != expected_installed
+                    or not isinstance(installed["version"], str) or not installed["version"]
+                    or type(installed["generation"]) is not int
+                    or not 1 <= installed["generation"] < (1 << 64) - 1
+                    or any(not isinstance(installed[key], str)
+                           or not re.fullmatch("[0-9a-f]{64}", installed[key])
+                           for key in ("signed_package_sha256", "executable_sha256"))):
+                raise ValueError("Files identity evidence differs from the fixed installed package")
+            packages = build.get("system_packages")
+            if (not isinstance(packages, dict)
+                    or packages.get("files.xapp") != package_digests(installed)):
+                raise ValueError("Files identity evidence differs from the System build record")
+            receipt.update(scope=result["scope"], boot_media=result["boot_media"],
+                           guest_flows={"files-identity-probe": True},
+                           files_identity_probe={"boot_count": 1, "installed_files": installed,
+                                                 "checks": checks})
+        write(directory / "completed.json", receipt)
+        return receipt
     if pointer_sign_out:
         receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
                    "artifacts": pins if verified else {}, "guest_flows": dict.fromkeys(("en", "ja"), False),
@@ -271,7 +320,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             flags = {"index_staged_before_cut", "package_bootstrap_recovered",
                      "same_data_inventory_preserved"}
             if build.get("package_login_witness") is True:
-                flags.add("login_used_recovered_package")
+                flags.add("login_used_system_package")
             scope = "development_package_bootstrap_interrupt"
             expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
             if (not verified or build.get("package_bootstrap_interrupt") is not True
@@ -456,10 +505,12 @@ def main():
     finish.add_argument("--home-search", choices=HOME_SEARCH_SCENARIOS)
     finish.add_argument("--activity-reboot-only", action="store_true")
     finish.add_argument("--pointer-sign-out", action="store_true")
+    finish.add_argument("--files-identity-probe", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
     verify.add_argument("--home-focus-cycle", action="store_true")
+    verify.add_argument("--files-identity-probe", action="store_true")
     for command in (start, finish):
         command.add_argument("run", type=int)
         command.add_argument("attempt", type=int)
@@ -468,7 +519,8 @@ def main():
     if args.command == "begin":
         begin(args.directory, args.candidate, args.workflow, args.run, args.attempt)
     elif args.command == "verify":
-        print(json.dumps(evidence(args.bundle, args.candidate, home_focus_cycle=args.home_focus_cycle),
+        print(json.dumps(evidence(args.bundle, args.candidate, home_focus_cycle=args.home_focus_cycle,
+                                  files_identity_probe=args.files_identity_probe),
                          sort_keys=True))
     else:
         build = {}
@@ -476,9 +528,12 @@ def main():
         if args.outcome == "success":
             build = read(args.bundle / "build.json")
             candidate = read(args.directory / "started.json")["source"]
-            verify_bundle = (input_acceptance_preflight
-                             if args.include_home or args.activity_reboot_only else evidence)
-            pins = verify_bundle(args.bundle, candidate, home_focus_cycle=args.home_focus_cycle)["artifacts"]
+            if args.files_identity_probe:
+                pins = evidence(args.bundle, candidate, files_identity_probe=True)["artifacts"]
+            else:
+                verify_bundle = (input_acceptance_preflight
+                                 if args.include_home or args.activity_reboot_only else evidence)
+                pins = verify_bundle(args.bundle, candidate, home_focus_cycle=args.home_focus_cycle)["artifacts"]
         flows = {}
         routes = ("en", "ja")
         if args.notification_reboot:
@@ -493,6 +548,8 @@ def main():
             routes = ("home-search",)
         if args.activity_reboot_only:
             routes = ("notes-activity",)
+        if args.files_identity_probe:
+            routes = ("files-identity-probe",)
         for locale in routes:
             public = args.home_search or args.activity_reboot_only or args.pointer_sign_out
             name = "public-result.json" if public else "result.json"
@@ -516,7 +573,8 @@ def main():
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
                  home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
                  sdk_sample=args.sdk_sample, home_search=args.home_search,
-                 activity_reboot_only=args.activity_reboot_only, pointer_sign_out=args.pointer_sign_out)
+                 activity_reboot_only=args.activity_reboot_only, pointer_sign_out=args.pointer_sign_out,
+                 files_identity_probe=args.files_identity_probe)
         print("Wrote pinned candidate completion receipt.")
 
 

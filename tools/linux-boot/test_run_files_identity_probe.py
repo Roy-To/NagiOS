@@ -26,6 +26,7 @@ class JudgeTests(unittest.TestCase):
     def test_complete_records_pass_every_check(self):
         checks = subject.judge(PASSING, set())
         self.assertEqual(len(checks), 9 + 4 + 2)
+        self.assertEqual(set(checks), subject.expected_check_names())
         self.assertEqual({type(value) for value in checks.values()}, {bool})
         self.assertTrue(all(checks.values()))
 
@@ -232,6 +233,23 @@ class ImageModeTests(unittest.TestCase):
                     with (self.subTest(malformed=malformed, requested=requested),
                           self.assertRaisesRegex(ValueError, "must be true or false")):
                         bundle_evidence.evidence(bundle, source, files_identity_probe=requested)
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_pinned_workflow_routes_only_the_fixed_candidate_through_the_probe(self):
+        workflow = (REPO / ".github/workflows/qemu-pinned-candidate.yml").read_text(encoding="utf-8")
+        self.assertIn("files_identity_probe:", workflow)
+        self.assertIn("FILES_IDENTITY_PROBE: ${{ inputs.files_identity_probe }}", workflow)
+        self.assertIn("if: github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn("id: files_identity_probe\n        if: inputs.files_identity_probe", workflow)
+        self.assertIn("$RUNNER_TEMP/candidate/tools/linux-boot/run_files_identity_probe.py", workflow)
+        self.assertIn("--public-key \"$RUNNER_TEMP/work/test-public.raw\"", workflow)
+        self.assertIn("--receipt-tool \"$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt\"", workflow)
+        self.assertEqual(workflow.count("--files-identity-probe"), 3)
+        self.assertIn("!inputs.files_identity_probe", workflow)
+        self.assertIn("candidate-complete-${{ github.run_id }}-${{ github.run_attempt }}", workflow)
+        self.assertNotIn("secrets.", workflow)
 
 
 if __name__ == "__main__":
