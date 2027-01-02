@@ -10,7 +10,7 @@ that a feature passed acceptance in the guest.
 
 ## Published releases
 
-| Release | Published | Type | Notes |
+| Release | Published (UTC) | Type | Notes |
 | --- | --- | --- | --- |
 | [v0.1.1](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1) | 2026-12-16 | Developer Preview (pre-release) | Fixes reopening Notes data saved at the maximum size, adds sign-out diagnostics, and measures startup and response times in QEMU. |
 | [v0.1.0](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.0) | 2026-12-14 | Developer Preview (pre-release) | First Linux preview: the desktop with Notes, Files, Settings and Calendar. |
@@ -31,8 +31,9 @@ for which acceptance items have evidence on `main`.
 
 ## Licensing
 
-The Minagi source license applies only to the source scope in
-[LICENSE_SCOPE.md](LICENSE_SCOPE.md). Third-party components and assets keep
+The Minagi source license, MPL-2.0, applies only to the source scope in
+[LICENSE_SCOPE.md](LICENSE_SCOPE.md). It is not clearance for a complete
+source bundle or executable image. Third-party components and assets keep
 their own terms. The rights review is not complete. The
 [scope review](docs/oss/mpl-2.0-scope-review.md#limitations-and-open-items)
 lists items that are still open, including the origin and permission of the
