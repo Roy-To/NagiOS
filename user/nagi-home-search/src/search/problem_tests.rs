@@ -53,6 +53,24 @@ impl SearchProvider for DescriptorPanics {
     }
 }
 
+#[derive(Debug)]
+struct ProviderPanicPayload;
+
+#[derive(Debug)]
+struct OrdinaryPanicPayload;
+
+struct DescriptorPanicsWithNonStringPayload;
+
+impl SearchProvider for DescriptorPanicsWithNonStringPayload {
+    fn descriptor(&self) -> ProviderDescriptor {
+        std::panic::panic_any(ProviderPanicPayload)
+    }
+
+    fn search(&self, _: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        unreachable!("a provider with a panicking descriptor is never started")
+    }
+}
+
 fn note(title: &str, tags: &[&str]) -> SearchCandidate {
     SearchCandidate {
         identity: SearchIdentity::Object(ObjectId(1)),
@@ -226,8 +244,6 @@ fn descriptor_panic_is_generic_and_keeps_other_provider_results() {
 #[test]
 fn provider_panic_payloads_do_not_reach_stderr() {
     const CHILD_ENV: &str = "NAGI_HOME_SEARCH_TEST_PANIC_HOOK_CHILD";
-    const DESCRIPTOR_PAYLOAD: &str = "private descriptor panic payload";
-    const ANSWER_PAYLOAD: &str = "private answer panic payload";
 
     if std::env::var_os(CHILD_ENV).is_some() {
         let previous_hook_calls = Arc::new(AtomicUsize::new(0));
@@ -239,33 +255,45 @@ fn provider_panic_payloads_do_not_reach_stderr() {
         // Install the first wrapper, then model a host that replaces its
         // process-wide hook before a later Home search.
         let _ = search(&coordinator(5_000), "plan", &[healthy()]);
-        let later_hook_payloads = Arc::new(Mutex::new(Vec::<String>::new()));
-        let payloads_from_hook = Arc::clone(&later_hook_payloads);
+        let later_hook_calls = Arc::new(AtomicUsize::new(0));
+        let private_payload_seen = Arc::new(AtomicBool::new(false));
+        let ordinary_non_string_payload_seen = Arc::new(AtomicBool::new(false));
+        let calls_from_hook = Arc::clone(&later_hook_calls);
+        let private_from_hook = Arc::clone(&private_payload_seen);
+        let ordinary_from_hook = Arc::clone(&ordinary_non_string_payload_seen);
         std::panic::set_hook(Box::new(move |info| {
-            if let Some(payload) = info.payload().downcast_ref::<&str>() {
-                payloads_from_hook
-                    .lock()
-                    .unwrap()
-                    .push((*payload).to_owned());
+            calls_from_hook.fetch_add(1, Ordering::SeqCst);
+            if info.payload().is::<ProviderPanicPayload>() {
+                private_from_hook.store(true, Ordering::SeqCst);
+            }
+            if info.payload().is::<OrdinaryPanicPayload>() {
+                ordinary_from_hook.store(true, Ordering::SeqCst);
             }
         }));
 
         let descriptor_panics: Arc<dyn SearchProvider> =
-            Arc::new(DescriptorPanics(DESCRIPTOR_PAYLOAD));
-        let answer_panics = provider("activity", |_| panic!("{ANSWER_PAYLOAD}"));
+            Arc::new(DescriptorPanicsWithNonStringPayload);
+        let answer_panics = provider("activity", |_| std::panic::panic_any(ProviderPanicPayload));
         let _ = search(
             &coordinator(5_000),
             "plan",
             &[descriptor_panics, answer_panics],
         );
         assert_eq!(previous_hook_calls.load(Ordering::SeqCst), 0);
-        assert!(later_hook_payloads.lock().unwrap().is_empty());
+        assert_eq!(later_hook_calls.load(Ordering::SeqCst), 0);
+        assert!(!private_payload_seen.load(Ordering::SeqCst));
 
-        let _ = std::panic::catch_unwind(|| panic!("ordinary panic"));
-        assert_eq!(
-            *later_hook_payloads.lock().unwrap(),
-            ["ordinary panic".to_owned()]
-        );
+        for _ in 0..64 {
+            let _ = search(&coordinator(5_000), "plan", &[healthy()]);
+        }
+        PANIC_HOOK_LAYER_INVOCATIONS.store(0, Ordering::SeqCst);
+        let _ = std::panic::catch_unwind(|| {
+            std::panic::panic_any(OrdinaryPanicPayload);
+        });
+        assert_eq!(later_hook_calls.load(Ordering::SeqCst), 1);
+        assert!(!private_payload_seen.load(Ordering::SeqCst));
+        assert!(ordinary_non_string_payload_seen.load(Ordering::SeqCst));
+        assert_eq!(PANIC_HOOK_LAYER_INVOCATIONS.load(Ordering::SeqCst), 1);
         return;
     }
 

@@ -20,6 +20,17 @@ thread_local! {
     static SUPPRESS_PROVIDER_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
+type ProviderPanicHook = Box<dyn for<'a> Fn(&panic::PanicHookInfo<'a>) + Send + Sync + 'static>;
+type ProviderPanicHookMetadata =
+    std::ptr::DynMetadata<dyn for<'a> Fn(&panic::PanicHookInfo<'a>) + Send + Sync>;
+
+static PREVIOUS_PROVIDER_PANIC_HOOK: Mutex<Option<ProviderPanicHook>> = Mutex::new(None);
+static INSTALLED_PROVIDER_PANIC_HOOK: Mutex<Option<ProviderPanicHookMetadata>> = Mutex::new(None);
+static PROVIDER_PANIC_HOOK_UPDATE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+static PANIC_HOOK_LAYER_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
+
 struct ProviderPanicHookGuard(bool);
 
 impl ProviderPanicHookGuard {
@@ -46,19 +57,49 @@ fn catch_provider_unwind<T>(
 
 fn refresh_provider_panic_hook() {
     // The process-wide hook may be replaced by the host between searches.
-    // Re-wrap the current hook at each search boundary so provider panics in
-    // this search stay private while ordinary panics still reach that hook.
+    // Replacing our own wrapper must keep the original host hook rather than
+    // wrap the previous wrapper again. Comparing the concrete hook metadata
+    // lets repeated searches re-install the one wrapper without growing a
+    // process-wide hook chain.
     if thread::panicking() {
         return;
     }
-    panic::update_hook(|previous_hook, info| {
+    let _update = PROVIDER_PANIC_HOOK_UPDATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previous_hook = panic::take_hook();
+    let previous_metadata = std::ptr::metadata(&*previous_hook);
+    let is_our_hook = INSTALLED_PROVIDER_PANIC_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|installed| *installed == previous_metadata);
+    if !is_our_hook {
+        *PREVIOUS_PROVIDER_PANIC_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(previous_hook);
+    }
+
+    let hook: ProviderPanicHook = Box::new(|info| {
+        #[cfg(test)]
+        PANIC_HOOK_LAYER_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
         let suppress = SUPPRESS_PROVIDER_PANIC_HOOK
             .try_with(|flag| flag.get())
             .unwrap_or(false);
         if !suppress {
-            previous_hook(info);
+            if let Some(previous_hook) = PREVIOUS_PROVIDER_PANIC_HOOK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                previous_hook(info);
+            }
         }
     });
+    *INSTALLED_PROVIDER_PANIC_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::ptr::metadata(&*hook));
+    panic::set_hook(hook);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
