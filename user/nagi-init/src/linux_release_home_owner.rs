@@ -26,6 +26,9 @@ use nagi_model::AppId;
 pub(super) mod choice;
 #[path = "linux_release_home_owner/consent.rs"]
 pub(super) mod consent;
+#[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+#[path = "linux_release_home_owner/denials.rs"]
+pub(super) mod denials;
 #[path = "linux_release_home_owner/grants.rs"]
 pub(super) mod grants;
 #[path = "linux_release_home_owner/launching.rs"]
@@ -200,6 +203,9 @@ pub(super) fn start<App: Clone + Send + 'static>(
     #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))] consent: Arc<
         consent::SearchConsent,
     >,
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))] denials: Arc<
+        denials::SavedDenials,
+    >,
 ) -> Result<HomeBroker<App>, Arc<HomeOwner<App, Arc<SessionLeaseRevalidationHandle>>>> {
     #[cfg(feature = "linux-notes-app")]
     let notes_search = notes.map(|notes| {
@@ -208,6 +214,7 @@ pub(super) fn start<App: Clone + Send + 'static>(
             record,
             Arc::clone(&session),
             Arc::clone(&consent),
+            Arc::clone(&denials),
         ))
     });
     #[cfg(feature = "linux-files-app")]
@@ -217,6 +224,7 @@ pub(super) fn start<App: Clone + Send + 'static>(
             record,
             Arc::clone(&session),
             Arc::clone(&consent),
+            Arc::clone(&denials),
         ))
     });
     #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
