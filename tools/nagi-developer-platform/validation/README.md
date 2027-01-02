@@ -156,14 +156,27 @@ a skip is not a pass. Host result only, not Nagi target acceptance.
 
 ## Template build outside the repository
 
-`external_build.py` generates the Level 0 template into a private temporary directory,
-with the SDK pinned to a full commit SHA, and runs `cargo build --lib` there. It checks
-that the build resolved only `nagi-sdk` and `nagi-model` from that commit, then validates
-the generated Manifest with Stage 1.
+`external_build.py` takes the Level 0 template from generation to an unsigned package,
+outside the repository and with only the public SDK:
+
+1. Generate the `linux-static-executable` template in a private temporary directory,
+   with the SDK pinned to a full commit SHA.
+2. Build the library, check that only `nagi-sdk` and `nagi-model` from that commit were
+   resolved, and run the template's own test.
+3. Validate the Manifest with Stage 1. If it is not accepted, stop here.
+4. Build the static Linux executable and check its ELF shape (`payload.py`).
+5. Run `nagi-pkg build`, then read the package back with `info` and `compare`.
 
 ```sh
-python3 tools/nagi-developer-platform/validation/external_build.py              # no network
-python3 tools/nagi-developer-platform/validation/external_build.py --rev <SHA>  # real SDK repository
+python3 tools/nagi-developer-platform/validation/external_build.py                 # no network
+python3 tools/nagi-developer-platform/validation/external_build.py --rev <SHA>     # real SDK repository
+python3 tools/nagi-developer-platform/validation/external_build.py --library-only  # default template, no package
+```
+
+Prepare `nagi-pkg` and the Rust target first. The check never downloads a toolchain:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
 ```
 
 Without `--rev`, the commit comes from a temporary Git repository holding only the two
@@ -171,10 +184,11 @@ public SDK crates of this checkout, including uncommitted changes. The generated
 `Cargo.toml` keeps the real repository URL. Cargo uses a temporary home directory, and
 caller settings such as `RUSTFLAGS` are not passed on.
 
-`status: passed` means that the build and the Manifest check passed. A missing Cargo, Git
-or `nagi-pkg` is `unavailable`. `package` stays `not_run` with `package_reason` set to
-`no_entrypoint_payload`. The template builds a library. It supplies no entrypoint
-artifact for [unsigned XAPP packaging](../../nagi-pkg/UNSIGNED.md).
+`status: passed` means that every step above passed. `tests`, `manifest`, `payload` and
+`package` report the single steps. A missing Cargo, Git, `nagi-pkg` or Rust target is
+`unavailable` (exit code 2), never passed. The package is deleted with the temporary
+directory, and the executable is never run. See the
+[payload formats and limits](../../../docs/development/developer-platform/payload-formats.md).
 
 A separate host test passes the generator's manifest and synthetic bytes to
 `nagi-pkg build` and reads the container back with `nagi-pkg info`. It never

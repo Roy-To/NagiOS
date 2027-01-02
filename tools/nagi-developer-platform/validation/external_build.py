@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Build the generated Level 0 template outside the repository (host-only).
+"""Build, test and package the generated Level 0 template outside the repository.
 
 The real generator writes the template into a private temporary directory with the
-SDK pinned to a full commit SHA. Cargo then builds it with a fixed argument vector,
+SDK pinned to a full commit SHA. Cargo then tests it with a fixed argument vector,
 the resolved packages are compared with the public SDK crates, and Stage 1 checks
-the generated Manifest.
+the generated Manifest. Only then is the static Linux executable built, checked and
+passed to the real `nagi-pkg`, whose unsigned package is read back and compared.
 
 By default the commit comes from a temporary Git repository that holds only the
 public SDK crates of this checkout, so nothing is downloaded and an undeclared
 dependency on the rest of Nagi fails the build. `--rev SHA` fetches that commit from
 the real SDK repository instead.
 
-The template builds a library and supplies no entrypoint payload for unsigned
-packaging. Installation and launch on Nagi are not attempted. Host results are
-not Nagi target acceptance.
+`--library-only` checks the default library template, which has no executable. The
+executable is never run. Signing, installation and launch on Nagi are not attempted.
+Host results are not Nagi target acceptance.
 """
 import argparse
 import json
@@ -25,12 +26,14 @@ import sys
 import tempfile
 
 import generated_check
+import payload
 import validate
 
 REPO = validate.REPO
 # The complete public SDK: nagi-sdk and the one crate it depends on.
 SDK_CRATES = {"nagi-sdk": "sdk/rust", "nagi-model": "crates/nagi-model"}
 PROJECT = "level-zero"
+LIBRARY, EXECUTABLE = "host-contract-library", "linux-static-executable"
 MAX_OUTPUT = 1_048_576
 MAX_DETAIL = 2000
 
@@ -90,12 +93,55 @@ def _check_packages(metadata, reference, revision):
         raise StepFailed("unexpected_dependency")
 
 
-def check_external(revision=None, timeout=300, cancel=None):
+def _target_installed(target, project, env, scratch, timeout, cancel):
+    libraries = _step("toolchain_query_failed",
+                      ["rustc", "--print", "target-libdir", "--target", target],
+                      project, env, scratch, timeout, cancel)
+    return any(Path(libraries.strip()).glob("libstd-*.rlib"))
+
+
+def _build_payload(project, target, env, scratch, timeout, cancel):
+    if not _target_installed(target, project, env, scratch, timeout, cancel):
+        # Never downloaded here: the developer or CI prepares the toolchain.
+        raise StepFailed("rust_target_unavailable", "unavailable", target)
+    _step("payload_build_failed",
+          ["cargo", "build", "--release", "--locked", "--offline", "--target", target,
+           "--bin", PROJECT], project, env, scratch, timeout, cancel)
+    path = project / "target/{}/release/{}".format(target, PROJECT)
+    problem = payload.payload_problem(path.read_bytes())
+    if problem:
+        raise StepFailed(problem)
+    return path
+
+
+def package(manifest, executable, output, env, scratch, timeout, cancel=None):
+    """Build an unsigned package with the real `nagi-pkg` and read it back."""
+    def tool(reason, *arguments):
+        return _step(reason, [str(validate.VALIDATOR), *map(str, arguments)], scratch, env,
+                     scratch, timeout, cancel)
+
+    tool("package_build_failed", "build", manifest, executable, output)
+    info = json.loads(tool("package_readback_failed", "info", "--json", output))
+    # Compares every byte with a second encoding of the same two inputs.
+    tool("package_readback_failed", "compare", manifest, executable, output)
+    source = json.loads(manifest.read_text(encoding="utf-8"))
+    expected = {"id": source["id"], "version": source["version"],
+                "entry": source["entrypoint"]["target"].rpartition("/")[2],
+                "payload_bytes": executable.stat().st_size,
+                "signature_bytes": 0, "grant_count": 0}
+    if any(info.get(name) != value for name, value in expected.items()):
+        raise StepFailed("package_readback_failed")
+    return {**expected, "package_bytes": output.stat().st_size}
+
+
+def check_external(revision=None, timeout=300, cancel=None, library_only=False):
     result = {"stage": 2, "check": "external_template_build", "scope": "host_build_only",
-              "sdk_source": "local_snapshot" if revision is None else "git", "built": False,
-              "manifest": "not_run", "package": "not_run",
-              "package_reason": "no_entrypoint_payload",
-              "target_acceptance": "not_run"}
+              "sdk_source": "local_snapshot" if revision is None else "git",
+              "profile": LIBRARY if library_only else EXECUTABLE, "built": False,
+              "tests": "not_run", "manifest": "not_run", "payload": "not_run",
+              "package": "not_run", "signed": False, "target_acceptance": "not_run"}
+    if library_only:
+        result["package_reason"] = "no_entrypoint_payload"
     if revision is not None and re.fullmatch("[0-9a-f]{40}", revision) is None:
         return {**result, "status": "failed", "reason": "full_sdk_commit_sha_required"}
     if not 0 < timeout <= 900:
@@ -103,11 +149,13 @@ def check_external(revision=None, timeout=300, cancel=None):
     if shutil.which("cargo") is None or shutil.which("git") is None:
         return {**result, "status": "unavailable", "reason": "cargo_or_git_unavailable"}
     generator = generated_check.load_generator()
-    reference = generator.contract_module.load_contract()["externalSdkReference"]
+    contract = generator.contract_module.load_contract()
+    reference = contract["externalSdkReference"]
     with tempfile.TemporaryDirectory(prefix="nagi-ndp-external-") as directory:
         scratch = Path(directory).resolve()
         if REPO in scratch.parents:
             return {**result, "status": "failed", "reason": "scratch_inside_repository"}
+        step = None
         try:
             env = _environment(scratch)
             projects = scratch / "projects"
@@ -120,7 +168,7 @@ def check_external(revision=None, timeout=300, cancel=None):
                            GIT_CONFIG_KEY_0="url.{}.insteadOf".format(snapshot.as_uri()),
                            GIT_CONFIG_VALUE_0=reference["git"])
             generator.generate(dict(generated_check.DEFAULT_INPUTS, output_dir=PROJECT,
-                                    sdk_rev=revision), projects)
+                                    sdk_rev=revision, profile=result["profile"]), projects)
             project = projects / PROJECT
             _step("build_failed", ["cargo", "build", "--lib"], project, env, scratch,
                   timeout, cancel)
@@ -128,18 +176,37 @@ def check_external(revision=None, timeout=300, cancel=None):
                              ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
                              project, env, scratch, timeout, cancel)
             _check_packages(metadata, reference, revision)
+            result["built"] = True
+            step = "tests"
+            _step("tests_failed", ["cargo", "test", "--lib", "--locked", "--offline"], project,
+                  env, scratch, timeout, cancel)
+            result["tests"] = "passed"
+            step = None
+            manifest = validate.validate(project, generated_check.MANIFEST_NAME, cancel=cancel)
+            result.update(status=manifest["status"], reason=manifest["reason"],
+                          manifest=manifest["status"])
+            # An unaccepted Manifest stops here: no executable and no package.
+            if library_only or manifest["status"] != "passed":
+                return result
+            step = "payload"
+            executable = _build_payload(project, contract["profiles"][EXECUTABLE]["rustTarget"],
+                                        env, scratch, timeout, cancel)
+            result["payload"] = "passed"
+            step = "package"
+            result["package_info"] = package(project / generated_check.MANIFEST_NAME, executable,
+                                             scratch / (PROJECT + ".xapp"), env, scratch,
+                                             timeout, cancel)
+            result.update(package="passed", reason="package_verified")
         except generator.GenerationError as error:
             return {**result, "status": "failed", "reason": "generation_failed",
                     "detail": error.code}
         except StepFailed as error:
-            return {**result, "status": error.status, "reason": error.reason,
-                    "detail": error.detail}
-        except OSError:
-            return {**result, "status": "failed", "reason": "io_error"}
-        result.update(built=True)
-        manifest = validate.validate(project, generated_check.MANIFEST_NAME, cancel=cancel)
-    return {**result, "status": manifest["status"], "reason": manifest["reason"],
-            "manifest": manifest["status"]}
+            return {**result, **({step: error.status} if step else {}), "status": error.status,
+                    "reason": error.reason, "detail": error.detail}
+        except (OSError, ValueError):
+            return {**result, **({step: "failed"} if step else {}), "status": "failed",
+                    "reason": "io_error"}
+    return result
 
 
 def main(argv=None):
@@ -148,9 +215,11 @@ def main(argv=None):
     parser.add_argument("--rev", metavar="SHA",
                         help="fetch the SDK from its Git repository at this full commit SHA")
     parser.add_argument("--timeout", type=float, default=300, help="seconds for each step")
+    parser.add_argument("--library-only", action="store_true",
+                        help="check the default library template and stop before packaging")
     args = parser.parse_args(argv)
     try:
-        result = check_external(args.rev, args.timeout)
+        result = check_external(args.rev, args.timeout, library_only=args.library_only)
     except KeyboardInterrupt:
         result = {"status": "cancelled", "reason": "cancelled"}
     print(json.dumps(result, sort_keys=True, ensure_ascii=False))

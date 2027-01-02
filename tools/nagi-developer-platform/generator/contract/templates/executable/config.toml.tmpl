@@ -1,0 +1,6 @@
+# Generated from the NDP-02 Level 0 contract.
+# These settings apply only to `--target x86_64-unknown-linux-musl`. Nagi accepts a
+# static, non-PIE x86-64 ELF; the linker ships with the Rust toolchain.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "relocation-model=static"]

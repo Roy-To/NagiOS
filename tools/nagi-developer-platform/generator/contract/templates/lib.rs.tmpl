@@ -6,3 +6,11 @@ use nagi_sdk::app_contract::{AppError, AppIdentity, AppOrigin};
 pub fn identity() -> Result<AppIdentity<'static>, AppError> {
     AppIdentity::new("${app_id}", "${app_version}", AppOrigin::ThirdParty, None)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn identity_is_accepted_by_the_sdk() {
+        assert!(super::identity().is_ok());
+    }
+}

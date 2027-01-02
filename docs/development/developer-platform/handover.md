@@ -87,7 +87,8 @@ PR番号の振られていない分の詳細は `git show` で確認する。
     skip件数との対応は未確認。
   - **実validatorが無い環境**: 上記4件はskipになる設計だが、その環境での件数は今回測っていない（未検証）。
   skipは合格ではない。今回の実validatorの受理はhost結果で、Nagi target受入ではない。
-- **生成物**: 雛形のcrate build・実行・署名・install・起動は未実施。
+- **生成物**: 雛形の実行・署名・install・起動は未実施。repo外でのbuild・testと未署名packageの作成は、
+  `validation/external_build.py` がhostで確認する。形式の候補と制約は [成果物形式](payload-formats.md)。
 - **API診断の入力**: NDP-04/05は主にPT-01の手書きfixtureで検証している。実scanner（`nagi port readiness`）の
   出力は、自作fixture 3件（Windows・Linux・混在）でだけ確認した。実アプリの出力では未試験。
 - **UI**: renderer、実event、IME、a11y service、GTK/Qtの実instance化は未実施。

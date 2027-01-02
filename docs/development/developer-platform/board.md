@@ -17,7 +17,7 @@
 | NDP-11 | PARTIAL | API・generator・Stage 2を各3回評価 | 手動・LLM比較とtarget未実施 |
 | NDP-12 | PARTIAL | 統合済み成果と未検証事項をhandoverに記録 | main等への反映順序をIntegration Ownerへ |
 
-SDKとtoolの読取結果・具体的な不足は[接続調査](contract-audit.md)。引渡しは[handover](handover.md)。PASSは上記の限定作業のみで、Nagi image受入ではない。
+SDKとtoolの読取結果・具体的な不足は[接続調査](contract-audit.md)。第三者アプリの実行物の候補は[成果物形式](payload-formats.md)。引渡しは[handover](handover.md)。PASSは上記の限定作業のみで、Nagi image受入ではない。
 
 確認結果: portable Cの警告エラー付きbuild・境界条件・繰返し一致・入力不変が成功。NDP-06は実際のNDP-10入力とCLIを含む18テストが成功。標準host全体のdoctor、SDK validator、VM/targetは未実施。
 

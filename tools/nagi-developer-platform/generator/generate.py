@@ -376,6 +376,8 @@ def main(argv=None):
     parser.add_argument("--app-version")
     parser.add_argument("--sdk-rev", metavar="SHA",
                         help="depend on the public SDK in Git at this full commit SHA")
+    parser.add_argument("--profile",
+                        help="linux-static-executable adds an executable that can be packaged")
     args = parser.parse_args(argv)
     inputs = {"app_id": args.app_id, "package_name": args.package_name,
               "display_name": {"en-US": args.name_en, "ja-JP": args.name_ja},
@@ -384,6 +386,8 @@ def main(argv=None):
         inputs["app_version"] = args.app_version
     if args.sdk_rev is not None:
         inputs["sdk_rev"] = args.sdk_rev
+    if args.profile is not None:
+        inputs["profile"] = args.profile
     try:
         result = (plan if args.action == "plan" else generate)(inputs, args.root)
     except GenerationError as error:

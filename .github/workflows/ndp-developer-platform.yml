@@ -98,7 +98,9 @@ jobs:
           PY
           clang --version | head -n 1
       - name: Install pinned host toolchain
-        run: rustup toolchain install nightly-2025-08-01 --profile minimal --component rustfmt --component clippy
+        run: |
+          rustup toolchain install nightly-2025-08-01 --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-linux-musl
       - name: Put pinned toolchain on PATH
         run: echo "$HOME/.rustup/toolchains/nightly-2025-08-01-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
       - name: Build the real Manifest validator (locked)
@@ -117,6 +119,9 @@ jobs:
             --target-dir out/ndp-host/target --all-targets -- -D warnings
       - name: Round-trip the SDK Hello Nagi sample without launching it
         run: python3 -B tools/nagi-pkg/check_hello.py
+      - name: Package the generated template outside the repository
+        # Exits non-zero when a tool is missing, so packaging is never just skipped.
+        run: python3 -B tools/nagi-developer-platform/validation/external_build.py
       - name: Run every NDP unittest directory
         run: |
           set -euo pipefail

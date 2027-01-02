@@ -130,6 +130,15 @@ class GenerationTests(GeneratorTestCase):
         self.assertEqual(self.reason(short, self.outside).code, "invalid_template_input:sdk_rev")
         self.assertFalse((self.outside / "other").exists())
 
+    def test_executable_profile_is_written_with_its_hidden_directory(self):
+        inputs = valid_inputs(profile="linux-static-executable")
+        result = gen.generate(inputs, self.root)
+        written = {path: data for path, data in tree(self.root / "samples/level-zero").items()
+                   if data is not None}
+        self.assertEqual({path: text.encode("utf-8") for path, text
+                          in gen.contract_module.preview(inputs).items()}, written)
+        self.assertIn("samples/level-zero/.cargo/config.toml", result["created"])
+
     def test_generated_manifest_satisfies_schema_root_requirements(self):
         gen.generate(valid_inputs(), self.root)
         manifest = json.loads((self.root / "samples/level-zero/manifest.json")
