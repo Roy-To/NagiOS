@@ -1006,7 +1006,8 @@ fn interrupt_body_publication(
 ) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    // PID 1 restarts both numbers on every boot, so a later boot reuses them.
+    // Only the form of the name matters here. Reuse of the same name by a later
+    // boot is covered next to the writer, which can be given a fixed name.
     let staging = persistence
         .path
         .join(format!(".package-blob-{}-1.tmp", std::process::id()));
