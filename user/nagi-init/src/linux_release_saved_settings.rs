@@ -24,7 +24,7 @@ pub(super) struct SessionSettings {
     watch: Option<ProfileSettingsWatch<AuthorizedProfileSnapshot>>,
     committed: Receiver<ConfirmedSettingsCommit>,
     publisher: SyncSender<ConfirmedSettingsCommit>,
-    #[cfg(feature = "linux-home-app")]
+    #[cfg(any(test, feature = "linux-home-app"))]
     home_settings: Option<Snapshot>,
 }
 
@@ -39,7 +39,7 @@ impl SessionSettings {
             watch: None,
             committed,
             publisher,
-            #[cfg(feature = "linux-home-app")]
+            #[cfg(any(test, feature = "linux-home-app"))]
             home_settings: None,
         }
     }
@@ -49,6 +49,14 @@ impl SessionSettings {
         self.watch
             .as_ref()
             .is_some_and(|watch| watch.observed_notification_focus() == Ok(false))
+    }
+
+    pub(super) fn publisher_for_new_owner(&mut self) -> SyncSender<ConfirmedSettingsCommit> {
+        #[cfg(any(test, feature = "linux-home-app"))]
+        clear_subscription(&mut self.watch, &mut self.home_settings);
+        #[cfg(not(any(test, feature = "linux-home-app")))]
+        clear_subscription(&mut self.watch);
+        self.publisher()
     }
 
     pub(super) fn publisher(&self) -> SyncSender<ConfirmedSettingsCommit> {
@@ -111,6 +119,17 @@ impl SessionSettings {
         let (watch, saved) = ProfileSettingsWatch::open(scope, stream, self.current.locale)?;
         self.watch = Some(watch);
         Ok(saved)
+    }
+}
+
+fn clear_subscription<S: crate::settings_store::preferences::SettingsSnapshotScope>(
+    watch: &mut Option<ProfileSettingsWatch<S>>,
+    #[cfg(any(test, feature = "linux-home-app"))] home_settings: &mut Option<Snapshot>,
+) {
+    *watch = None;
+    #[cfg(any(test, feature = "linux-home-app"))]
+    {
+        *home_settings = None;
     }
 }
 
@@ -262,17 +281,23 @@ mod tests {
 
     #[test]
     fn fresh_home_settings_owner_replaces_the_previous_subscriber_view() {
-        let (mut old_watch, _) = ProfileSettingsWatch::open(
+        let (old_watch, _) = ProfileSettingsWatch::open(
             Stored(Ok(Some(saved()))),
             NonZeroU64::new(1).unwrap(),
             CURRENT.locale,
         )
         .unwrap();
-        let old_view = refresh_subscriber(&mut old_watch, None).unwrap();
+        let mut old_watch = Some(old_watch);
+        let old_view = refresh_subscriber(old_watch.as_mut().unwrap(), None).unwrap();
         assert_eq!(
             old_view.settings.language,
             nagi_settings_watch_contract::Language::JaJp
         );
+
+        let mut old_cache = Some(old_view.clone());
+        clear_subscription(&mut old_watch, &mut old_cache);
+        assert!(old_watch.is_none());
+        assert!(old_cache.is_none());
 
         let (mut restarted, _) = ProfileSettingsWatch::open(
             Stored(Ok(None)),
@@ -280,7 +305,7 @@ mod tests {
             CURRENT.locale,
         )
         .unwrap();
-        let current_view = refresh_subscriber(&mut restarted, Some(old_view)).unwrap();
+        let current_view = refresh_subscriber(&mut restarted, old_cache).unwrap();
         assert_ne!(current_view.cursor, old_view.cursor);
         assert_eq!(current_view, restarted.snapshot().unwrap());
         assert_eq!(
