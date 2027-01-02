@@ -410,11 +410,7 @@ pub(super) fn run(
                         ))]
                         let allowed_notifications = None;
                         #[cfg(feature = "linux-settings-surface")]
-                        let settings_publisher = if requested.app == AppId::Settings {
-                            settings.publisher_for_new_owner()
-                        } else {
-                            settings.publisher()
-                        };
+                        let settings_publisher = settings.publisher_for_app(requested.app);
                         let chosen = match launch(
                             requested,
                             placement_id,
