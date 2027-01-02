@@ -710,7 +710,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(app.state.entries.len(), 1);
-        assert_eq!(app.state.entries[0].location, location);
+        assert_eq!(app.state.entries[0].child_location(), location);
         assert!(uncertain_saves.is_empty());
     }
 
