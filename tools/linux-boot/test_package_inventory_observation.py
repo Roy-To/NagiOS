@@ -123,12 +123,12 @@ class PackageInventoryObservationTests(unittest.TestCase):
                     with self.assertRaisesRegex(DataError, "exactly the fixed System packages"):
                         read_installed_inventory(data, system, public, tool, wrong, include_home=True)
                 index.write_bytes(b"another index")
-                with self.assertRaisesRegex(DataError, "must not be installed on Data"):
+                with self.assertRaisesRegex(DataError, "must not install the built-in packages"):
                     read_installed_inventory(data, system, public, tool, lines, include_home=True)
                 index.write_bytes(empty_index())
                 body = store / f"package-{'a' * 64}.xapp"
                 body.write_bytes(b"body")
-                with self.assertRaisesRegex(DataError, "must not be installed on Data"):
+                with self.assertRaisesRegex(DataError, "must not install the built-in packages"):
                     read_installed_inventory(data, system, public, tool, lines, include_home=True)
                 body.unlink()
 
