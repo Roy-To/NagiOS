@@ -28,6 +28,7 @@ import time
 from functools import partial
 from pathlib import Path
 from typing import Callable
+from uuid import UUID
 
 from home_focus_frames import HOME_CANVAS, has_focus_setting, has_home_title
 from main_image_evidence import (
@@ -206,12 +207,14 @@ class Guest:
     def launch_argv(self, bundle: Path) -> list[str]:
         return qemu_argv(bundle)
 
-    def boot_media(self, bundle: Path) -> list[str]:
-        """Compare QMP's inserted disks with the fixed System and copied Data."""
+    def boot_media(self, bundle: Path, *, model: Path | None = None) -> list[str]:
+        """Check the fixed System, copied Data, and optional read-only model."""
         expected = {
             "systemdisk": (bundle / "system.raw", True),
             "datadisk": (self.run / "data.raw", False),
         }
+        if model is not None:
+            expected["modeldisk"] = (model, True)
         devices = query_block_devices(self.socket)
         if not isinstance(devices, list):
             raise FlowError("QMP boot media response is not a device list")
@@ -232,11 +235,11 @@ class Guest:
                     or inserted.get("ro") is not readonly
                     or inserted.get("drv") != "raw"
                     or inserted.get("backing_file_depth") != 0):
-                raise FlowError("boot media differ from the fixed System and Data images")
+                raise FlowError(f"boot media differ from the fixed {name} image")
             observed.add(name)
         if observed != set(expected):
-            raise FlowError("missing fixed System or Data boot media")
-        return ["system", "data"]
+            raise FlowError("missing fixed boot media")
+        return [name.removesuffix("disk") for name in expected]
 
     def lines(self) -> list[str]:
         if not self.serial.exists():
@@ -523,9 +526,9 @@ def is_dark_settings_frame(frame: bytes) -> bool:
     )
 
 
-def saved_text(data: Path) -> dict[str, bool]:
+def saved_text(data: Path, *, expected_identity: os.stat_result | None = None) -> dict[str, bool]:
     """Check the Data image itself for the text typed during the run."""
-    view = read_data(data)
+    view = read_data(data, expected_identity=expected_identity)
     note = view.note(NOTE_TITLE)
     return {
         "notes": note is not None and note.body == NOTE_BODY and not note.deleted,
@@ -541,6 +544,16 @@ def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) 
     identical empty screens and still pass.
     """
     return after_reboot == before_sign_out and before_sign_out != before_input
+
+
+def settings_data_binding(filesystem_uuid: bytes) -> bytes:
+    # The development image builder uses release-profile PID 1, which binds
+    # the owner to the verified UUID independently of the device serial.
+    filesystem_id = str(UUID(bytes=filesystem_uuid)).encode("ascii")
+    digest = hashlib.sha256(b"nagi-notes-app-root-selected-release-data-v1\0")
+    digest.update(len(filesystem_id).to_bytes(8, "little"))
+    digest.update(filesystem_id)
+    return digest.hexdigest().encode("ascii")
 
 
 def profile_settings_receipt(
@@ -1042,9 +1055,11 @@ class Flow:
             text=True).strip()
         run = self.output / "run"
         run.mkdir(mode=0o700, parents=True)
+        boot_exit_codes = []
         result = {"scope": "development_guest", "passed": False,
                   "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
+                  "boot_exit_codes": boot_exit_codes,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         data_handle = None
         boot_media = {}
@@ -1071,19 +1086,16 @@ class Flow:
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
             focus_data = PinnedNotificationData(data, data_handle) if self.home_focus_cycle else None
-            data_identity = (
-                os.fstat(data_handle.fileno()) if self.inventory_inputs is not None or self.profile_settings
-                else None
-            )
+            data_identity = os.fstat(data_handle.fileno())
 
-            settings_uuid = (read_ext4_uuid(data_handle, "Settings readback")
-                             if self.profile_settings and focus_data is None else None)
+            settings_uuid = read_ext4_uuid(data_handle, "Settings readback") if self.profile_settings else None
+            owner_data_digest = settings_data_binding(settings_uuid) if settings_uuid is not None else None
 
             def verify_data() -> None:
                 if focus_data is not None:
                     focus_data.verify()
                     return
-                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                if not os.path.samestat(data_identity, data.lstat()):
                     raise DataError("the original Data copy was replaced")
                 if settings_uuid is not None and read_ext4_uuid(data_handle, "Settings readback") != settings_uuid:
                     raise DataError("Settings Data filesystem UUID changed")
@@ -1104,6 +1116,7 @@ class Flow:
                     if self.include_home:
                         label = "initial_boot" if boot == 1 else "same_data_reboot"
                         boot_media[label] = guest.boot_media(self.bundle)
+                        verify_data()
                     outcome = phase(guest)
                 except BaseException:
                     try:
@@ -1113,27 +1126,36 @@ class Flow:
                     raise
                 else:
                     guest.stop()
+                finally:
+                    exit_code = guest.process.returncode
+                    if exit_code is not None:
+                        boot_exit_codes.append(exit_code)
+                if exit_code != 0:
+                    raise FlowError(f"QEMU boot {boot} exited unsuccessfully")
+                verify_data()
+                if owner_data_digest is not None:
+                    observed = read_profile_settings(data)
                     verify_data()
-                    if self.profile_settings:
-                        settings_readbacks.append(read_profile_settings(data))
-                        verify_data()
-                    if focus_data is not None and boot == 1:
-                        if self.focus_notice is None:
-                            raise FlowError("missing Home Focus notice after first boot")
-                        settings_owner = settings_readbacks[0].owner_binding[1:4]
-                        require_focus_notices(focus_data, {settings_owner: self.focus_notice})
-                    if self.inventory_inputs is not None:
-                        public_key, tool = self.inventory_inputs
-                        inventory[label] = read_installed_inventory(
-                            data, self.bundle / "system.raw", public_key, tool,
-                            include_home=self.include_home,
-                            require_bootstrap_recovery=self.bootstrap_recovery and boot == 1,
-                        )
-                    serial = run / f"serial-boot{boot}.log"
-                    lifecycle[label] = (
-                        identity_lifecycle(serial.read_bytes().decode(errors="replace"))
-                        if serial.is_file() else None
+                    if observed.owner_binding[-1] != owner_data_digest:
+                        raise DataError("Settings owner binding does not match the selected Data")
+                    settings_readbacks.append(observed)
+                if focus_data is not None and boot == 1:
+                    if self.focus_notice is None:
+                        raise FlowError("missing Home Focus notice after first boot")
+                    settings_owner = settings_readbacks[0].owner_binding[1:4]
+                    require_focus_notices(focus_data, {settings_owner: self.focus_notice})
+                if self.inventory_inputs is not None:
+                    public_key, tool = self.inventory_inputs
+                    inventory[label] = read_installed_inventory(
+                        data, self.bundle / "system.raw", public_key, tool,
+                        include_home=self.include_home,
+                        require_bootstrap_recovery=self.bootstrap_recovery and boot == 1,
                     )
+                serial = run / f"serial-boot{boot}.log"
+                lifecycle[label] = (
+                    identity_lifecycle(serial.read_bytes().decode(errors="replace"))
+                    if serial.is_file() else None
+                )
             result["identity_lifecycle"] = lifecycle
             if self.inventory_inputs is not None:
                 require_inventory_readback(inventory, include_home=self.include_home)

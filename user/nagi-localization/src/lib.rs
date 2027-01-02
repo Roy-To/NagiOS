@@ -167,6 +167,15 @@ mod tests {
     }
 
     #[test]
+    fn japanese_new_password_label_distinguishes_the_new_value() {
+        assert_eq!(text(Locale::EnUs, "settings.password.new"), "New");
+        assert_eq!(
+            text(Locale::JaJp, "settings.password.new"),
+            "新しいパスワード"
+        );
+    }
+
+    #[test]
     fn first_party_catalogs_have_unique_matching_keys() {
         let mut english_lines = catalog_lines(EN_US);
         while let Some(line) = english_lines.next() {

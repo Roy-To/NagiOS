@@ -16,6 +16,18 @@ on:
         description: Measure host QEMU RSS and descriptors during one boot
         type: boolean
         default: false
+      sdk_mode:
+        description: Choose the stock bundle, SDK sample, or SDK sample with an optional child failure
+        type: choice
+        default: stock
+        options:
+          - stock
+          - sample
+          - optional-child-failure
+      build_only:
+        description: Build and verify the bundle without starting QEMU
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,14 +41,21 @@ jobs:
     name: Build main and use it for a long time
     runs-on: ubuntu-24.04
     timeout-minutes: 300
+    env:
+      SDK_MODE: ${{ inputs.sdk_mode }}
+      MEASURE_SAME_BOOT: ${{ inputs.measure_same_boot || inputs.sdk_mode == 'optional-child-failure' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Install QEMU
+      - name: Install development tools
+        env:
+          BUILD_ONLY: ${{ inputs.build_only }}
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl
+          packages=(e2fsprogs openssl)
+          if [[ "$BUILD_ONLY" != true ]]; then packages+=(qemu-system-x86); fi
+          sudo apt-get install --no-install-recommends -y "${packages[@]}"
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal \
@@ -59,35 +78,62 @@ jobs:
           SUMS
       - name: Build the boot bundle from this commit with a throwaway key
         run: |
+          args=()
+          case "$SDK_MODE" in
+            stock) ;;
+            sample) args+=(--sdk-sample) ;;
+            optional-child-failure) args+=(--sdk-sample --optional-child-failure) ;;
+            *) echo "Unsupported SDK mode" >&2; exit 2 ;;
+          esac
           python3 -B tools/linux-boot/build_main_image.py . "$RUNNER_TEMP/v011" \
-            "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle"
+            "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git diff --exit-code
           cat "$RUNNER_TEMP/bundle/build.json"
+          mkdir -p out/logs
+          PYTHONPATH=tools/linux-boot python3 -B - > "$RUNNER_TEMP/bundle-preflight.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from main_image_evidence import evidence
+
+          bundle = Path(os.environ["RUNNER_TEMP"]) / "bundle"
+          manifest = json.loads((bundle / "build.json").read_text())
+          sdk_mode = os.environ["SDK_MODE"]
+          if (manifest.get("sdk_sample") is True) != (sdk_mode != "stock"):
+              raise ValueError("bundle SDK sample does not match the selected mode")
+          identity = evidence(bundle, os.environ["GITHUB_SHA"])
+          if identity.get("optional_child_failure", False) != (sdk_mode == "optional-child-failure"):
+              raise ValueError("bundle optional child failure does not match the selected mode")
+          print(json.dumps({"sdk_mode": sdk_mode, **identity}, indent=2))
+          PY
+          mv "$RUNNER_TEMP/bundle-preflight.json" out/logs/bundle-preflight.json
       - name: Long use (English)
+        if: ${{ !inputs.build_only }}
         id: longrun_en
         continue-on-error: true
         env:
           CYCLES: ${{ inputs.cycles }}
-          MEASURE_SAME_BOOT: ${{ inputs.measure_same_boot }}
         run: |
-          mkdir -p out/logs
           args=()
           if [[ "$MEASURE_SAME_BOOT" == true ]]; then args+=(--measure-same-boot); fi
+          if [[ "$SDK_MODE" == optional-child-failure ]]; then args+=(--require-optional-child-failure); fi
           python3 -B tools/linux-boot/run_main_image_longrun.py "$RUNNER_TEMP/bundle" \
             out/logs/longrun-en --locale en --cycles "$CYCLES" "${args[@]}"
       - name: Long use (Japanese)
+        if: ${{ !inputs.build_only }}
         id: longrun_ja
         continue-on-error: true
         env:
           CYCLES: ${{ inputs.cycles }}
-          MEASURE_SAME_BOOT: ${{ inputs.measure_same_boot }}
         run: |
           args=()
           if [[ "$MEASURE_SAME_BOOT" == true ]]; then args+=(--measure-same-boot); fi
+          if [[ "$SDK_MODE" == optional-child-failure ]]; then args+=(--require-optional-child-failure); fi
           python3 -B tools/linux-boot/run_main_image_longrun.py "$RUNNER_TEMP/bundle" \
             out/logs/longrun-ja --locale ja --cycles "$CYCLES" "${args[@]}"
       - name: Fail if either language failed
-        if: steps.longrun_en.outcome != 'success' || steps.longrun_ja.outcome != 'success'
+        if: ${{ !inputs.build_only && (steps.longrun_en.outcome != 'success' || steps.longrun_ja.outcome != 'success') }}
         run: |
           cat out/logs/*/result.json || true
           exit 1
@@ -97,6 +143,7 @@ jobs:
         with:
           name: minagi-main-longrun-${{ github.run_attempt }}
           path: |
+            out/logs/bundle-preflight.json
             out/logs/longrun-en/
             out/logs/longrun-ja/
           retention-days: 14

@@ -861,6 +861,12 @@ pub struct JobRecord {
     retry_at: Option<TimestampMillis>,
     cancellation_requested_at: Option<TimestampMillis>,
     stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pre_execution_authorization_unavailable: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Deserialize)]
@@ -899,6 +905,8 @@ struct RawJobRecord {
     retry_at: Option<TimestampMillis>,
     cancellation_requested_at: Option<TimestampMillis>,
     stop_reason: Option<StopReason>,
+    #[serde(default)]
+    pre_execution_authorization_unavailable: bool,
 }
 
 impl TryFrom<RawJobRecord> for JobRecord {
@@ -941,6 +949,7 @@ impl TryFrom<RawJobRecord> for JobRecord {
             retry_at: raw.retry_at,
             cancellation_requested_at: raw.cancellation_requested_at,
             stop_reason: raw.stop_reason,
+            pre_execution_authorization_unavailable: raw.pre_execution_authorization_unavailable,
         })
     }
 }
@@ -1000,6 +1009,7 @@ impl JobRecord {
             retry_at: None,
             cancellation_requested_at: None,
             stop_reason: None,
+            pre_execution_authorization_unavailable: false,
         }
     }
 
@@ -1037,6 +1047,13 @@ impl JobRecord {
 
     pub const fn attempt_count(&self) -> u8 {
         self.attempt_count
+    }
+
+    /// True only when a handler authorization check failed before the provider
+    /// effect started. A marked `Interrupted` record is safe to reconsider on
+    /// reopen; an unmarked interruption remains an unresolved execution.
+    pub const fn pre_execution_authorization_unavailable(&self) -> bool {
+        self.pre_execution_authorization_unavailable
     }
 
     pub fn dependencies(&self) -> &[DependencyRef] {
@@ -1112,6 +1129,11 @@ impl JobRecord {
         if self.attempt_count > MAX_ATTEMPTS {
             return Err(ConstraintError::InvalidAttemptCount);
         }
+        if self.pre_execution_authorization_unavailable
+            && !matches!(&self.state, JobState::Interrupted)
+        {
+            return Err(ConstraintError::InvalidStateTransition);
+        }
         if self.dependencies.len() > MAX_DEPENDENCIES {
             return Err(ConstraintError::TooManyDependencies);
         }
@@ -1146,7 +1168,14 @@ impl JobRecord {
         }
         self.state = state;
         self.updated_at = now;
+        if !matches!(&self.state, JobState::Interrupted) {
+            self.pre_execution_authorization_unavailable = false;
+        }
         Ok(())
+    }
+
+    pub(crate) fn mark_pre_execution_authorization_unavailable(&mut self) {
+        self.pre_execution_authorization_unavailable = true;
     }
 
     pub(crate) fn set_progress(&mut self, progress: ProgressSummary, now: TimestampMillis) {
@@ -1268,6 +1297,101 @@ pub fn decode_job_record(bytes: &[u8]) -> Result<JobRecord, JobRecordCodecError>
     Ok(record)
 }
 
+/// Decodes a persisted development-store record, dropping only an invalid
+/// diagnostic progress field written by the older public Serde path.
+#[cfg(feature = "linux-development-runtime")]
+pub(crate) fn decode_persisted_job_record(
+    bytes: &[u8],
+) -> Result<(JobRecord, bool), JobRecordCodecError> {
+    match decode_job_record(bytes) {
+        Ok(record) => return Ok((record, false)),
+        Err(JobRecordCodecError::InvalidRecord(error)) => {
+            return Err(JobRecordCodecError::InvalidRecord(error));
+        }
+        Err(JobRecordCodecError::Malformed) => {}
+    }
+
+    let wire: PersistedJobRecordWire =
+        serde_json::from_slice(bytes).map_err(|_| JobRecordCodecError::Malformed)?;
+    if serde_json::to_vec(&wire)
+        .map_err(|_| JobRecordCodecError::Malformed)?
+        .as_slice()
+        != bytes
+        || !wire
+            .progress
+            .as_ref()
+            .is_some_and(PersistedProgressSummaryWire::has_invalid_range)
+    {
+        return Err(JobRecordCodecError::Malformed);
+    }
+
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| JobRecordCodecError::Malformed)?;
+    let Some(progress) = value
+        .as_object_mut()
+        .and_then(|object| object.get_mut("progress"))
+    else {
+        return Err(JobRecordCodecError::Malformed);
+    };
+    *progress = serde_json::Value::Null;
+    let record: JobRecord =
+        serde_json::from_value(value).map_err(|_| JobRecordCodecError::Malformed)?;
+    record
+        .validate()
+        .map_err(JobRecordCodecError::InvalidRecord)?;
+    Ok((record, true))
+}
+
+#[cfg(feature = "linux-development-runtime")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedProgressSummaryWire {
+    code: ProgressCode,
+    completed: u64,
+    total: Option<u64>,
+}
+
+#[cfg(feature = "linux-development-runtime")]
+impl PersistedProgressSummaryWire {
+    fn has_invalid_range(&self) -> bool {
+        self.total == Some(0) || self.total.is_some_and(|total| self.completed > total)
+    }
+}
+
+#[cfg(feature = "linux-development-runtime")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedJobRecordWire {
+    schema_version: u16,
+    revision: u64,
+    id: JobId,
+    owner: JobOwner,
+    handler: HandlerRef,
+    trigger: JobTrigger,
+    priority: JobPriority,
+    constraints: JobConstraints,
+    state: JobState,
+    retry_policy: RetryPolicy,
+    dependencies: Vec<DependencyRef>,
+    dependency_failure_policy: DependencyFailurePolicy,
+    idempotency_key: Option<IdempotencyKey>,
+    request_ref: Option<OpaqueRef>,
+    correlation_ref: Option<OpaqueRef>,
+    checkpoint_ref: Option<CheckpointRef>,
+    progress: Option<PersistedProgressSummaryWire>,
+    attempt_count: u8,
+    enqueue_sequence: u64,
+    created_at: TimestampMillis,
+    updated_at: TimestampMillis,
+    started_at: Option<TimestampMillis>,
+    finished_at: Option<TimestampMillis>,
+    retry_at: Option<TimestampMillis>,
+    cancellation_requested_at: Option<TimestampMillis>,
+    stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pre_execution_authorization_unavailable: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobRecordCodecError {
     Malformed,
@@ -1343,4 +1467,108 @@ fn validate_token(value: &str, max: usize, _label: &'static str) -> Result<(), C
         return Err(ConstraintError::InvalidIdentifier);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod progress_decode_tests {
+    use super::*;
+
+    #[test]
+    fn authorization_unavailable_marker_defaults_and_round_trips() {
+        let owner =
+            JobOwner::from_authenticated_adapter(PrincipalRef::new("user.alice").unwrap(), None);
+        let handler = HandlerRef::new(
+            OpaqueRef::new("test-provider").unwrap(),
+            OpaqueRef::new("index").unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut record = JobRecord::new(
+            JobId::new("job-auth-marker").unwrap(),
+            owner,
+            JobRequest::new(handler),
+            TimestampMillis(0),
+        );
+
+        let legacy_bytes = encode_job_record(&record).unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert!(legacy_json
+            .get("pre_execution_authorization_unavailable")
+            .is_none());
+        let legacy_decoded = decode_job_record(&legacy_bytes).unwrap();
+        assert!(!legacy_decoded.pre_execution_authorization_unavailable());
+
+        record.state = JobState::Interrupted;
+        record.pre_execution_authorization_unavailable = true;
+        let marked_bytes = encode_job_record(&record).unwrap();
+        let marked_json: serde_json::Value = serde_json::from_slice(&marked_bytes).unwrap();
+        assert_eq!(marked_json["pre_execution_authorization_unavailable"], true);
+        let marked_decoded = decode_job_record(&marked_bytes).unwrap();
+        assert_eq!(marked_decoded, record);
+        assert!(marked_decoded.pre_execution_authorization_unavailable());
+    }
+
+    #[test]
+    fn persisted_job_record_rejects_invalid_progress_ranges() {
+        let owner =
+            JobOwner::from_authenticated_adapter(PrincipalRef::new("user.alice").unwrap(), None);
+        let handler = HandlerRef::new(
+            OpaqueRef::new("test-provider").unwrap(),
+            OpaqueRef::new("index").unwrap(),
+            1,
+        )
+        .unwrap();
+        let progress =
+            ProgressSummary::new(ProgressCode::new("phase").unwrap(), 1, Some(2)).unwrap();
+        let mut record = JobRecord::new(
+            JobId::new("job-progress").unwrap(),
+            owner,
+            JobRequest::new(handler),
+            TimestampMillis(0),
+        );
+        record.set_progress(progress, TimestampMillis(1));
+
+        let encoded = encode_job_record(&record).unwrap();
+        assert_eq!(decode_job_record(&encoded).unwrap(), record);
+
+        let valid_progress = "\"progress\":{\"code\":\"phase\",\"completed\":1,\"total\":2}";
+        for invalid_progress in [
+            "\"progress\":{\"code\":\"phase\",\"completed\":0,\"total\":0}",
+            "\"progress\":{\"code\":\"phase\",\"completed\":11,\"total\":10}",
+        ] {
+            let encoded_text = std::str::from_utf8(&encoded).unwrap();
+            let malformed = encoded_text.replace(valid_progress, invalid_progress);
+            assert_ne!(malformed, encoded_text);
+            assert_eq!(
+                decode_job_record(malformed.as_bytes()),
+                Err(JobRecordCodecError::Malformed),
+            );
+            #[cfg(feature = "linux-development-runtime")]
+            {
+                let (migrated, dropped_legacy_progress) =
+                    decode_persisted_job_record(malformed.as_bytes()).unwrap();
+                assert!(dropped_legacy_progress);
+                assert_eq!(migrated.progress(), None);
+            }
+        }
+
+        #[cfg(feature = "linux-development-runtime")]
+        {
+            let malformed_with_unknown_field = format!(
+                "{},\"unexpected\":true}}",
+                std::str::from_utf8(&encoded)
+                    .unwrap()
+                    .strip_suffix('}')
+                    .unwrap()
+                    .replace(
+                        valid_progress,
+                        "\"progress\":{\"code\":\"phase\",\"completed\":11,\"total\":10}"
+                    )
+            );
+            assert_eq!(
+                decode_persisted_job_record(malformed_with_unknown_field.as_bytes()),
+                Err(JobRecordCodecError::Malformed),
+            );
+        }
+    }
 }

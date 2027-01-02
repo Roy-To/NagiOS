@@ -411,8 +411,25 @@ impl ActivityDraft {
         })
     }
 
+    /// Validate a draft before accepting it as a newly appended Activity record.
+    ///
+    /// This write-boundary check is separate from [`ActivityDraft::into_event`],
+    /// which also materializes previously persisted records during readback.
+    /// It returns the only draft type accepted by [`ActivitySink::append`].
+    pub fn validate_for_append(self) -> Result<ValidatedActivityDraft, ActivityError> {
+        let draft = self.validate()?;
+        if draft.action == ActionKind::RestoreApplied
+            && draft.result != EventResult::Succeeded
+            && draft.targets.length as usize > MAX_ACTIVITY_OBJECTS
+        {
+            return Err(ActivityError::TooManyObjects);
+        }
+        Ok(ValidatedActivityDraft(draft))
+    }
+
     pub fn with_target(mut self, object: ObjectId) -> Result<Self, ActivityError> {
-        // A completed restore represents every object in the same restore plan.
+        // The result may be set after targets, so new-record validation enforces
+        // the completed-restore limit after the full draft is assembled.
         let limit = match self.action {
             ActionKind::RestoreApplied => MAX_RESTORE_ITEMS,
             _ => MAX_ACTIVITY_OBJECTS,
@@ -653,6 +670,19 @@ impl ActivityEvent {
     }
 }
 
+/// A new Activity record that has passed the write-boundary validation.
+///
+/// The private field prevents adapters from constructing this type from an
+/// unchecked draft. Sinks can materialize it as an event for persistence.
+#[derive(Debug)]
+pub struct ValidatedActivityDraft(ActivityDraft);
+
+impl ValidatedActivityDraft {
+    pub fn into_event(self, id: EventId) -> Result<ActivityEvent, ActivityError> {
+        self.0.into_event(id)
+    }
+}
+
 /// Resolve the most useful Wayback destination from a semantic event. A
 /// before-checkpoint wins; reversible events can otherwise link to their
 /// declared inverse revision. No path or guessed resource identifier is used.
@@ -700,7 +730,11 @@ pub trait ActivitySink {
         count == 0 || (count == 1 && self.can_append())
     }
 
-    fn append(&mut self, draft: ActivityDraft) -> Result<EventId, ActivityError>;
+    /// Append a draft that has already passed `ActivityDraft::validate_for_append`.
+    ///
+    /// The validated wrapper prevents implementations from accepting an
+    /// unchecked ActivityDraft and persisting it directly.
+    fn append(&mut self, draft: ValidatedActivityDraft) -> Result<EventId, ActivityError>;
 }
 
 pub struct ActivityLedger {
@@ -758,6 +792,16 @@ impl ActivityLedger {
         if !self.can_append() {
             return Err(ActivityError::Capacity);
         }
+        self.append_validated(draft.validate_for_append()?)
+    }
+
+    pub(crate) fn append_validated(
+        &mut self,
+        draft: ValidatedActivityDraft,
+    ) -> Result<EventId, ActivityError> {
+        if !self.can_append() {
+            return Err(ActivityError::Capacity);
+        }
         let id = EventId(self.next_event_id);
         let event = draft.into_event(id)?;
         self.events[self.length] = Some(event);
@@ -811,8 +855,8 @@ impl ActivitySink for ActivityLedger {
             && (count as u64) <= u64::MAX.saturating_sub(self.next_event_id)
     }
 
-    fn append(&mut self, draft: ActivityDraft) -> Result<EventId, ActivityError> {
-        ActivityLedger::append(self, draft)
+    fn append(&mut self, draft: ValidatedActivityDraft) -> Result<EventId, ActivityError> {
+        ActivityLedger::append_validated(self, draft)
     }
 }
 
@@ -1297,6 +1341,90 @@ mod tests {
                 Err(ActivityError::TooManyObjects)
             );
         }
+    }
+
+    #[test]
+    fn incomplete_restore_with_extended_targets_is_rejected_before_append() {
+        for target_count in [MAX_ACTIVITY_OBJECTS + 1, MAX_RESTORE_ITEMS] {
+            for result in [
+                EventResult::Pending,
+                EventResult::Failed(FailureCode::Other(1)),
+                EventResult::Partial {
+                    succeeded: (target_count - 1) as u8,
+                    failed: 1,
+                },
+            ] {
+                let mut candidate =
+                    ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::RestoreApplied)
+                        .with_result(result);
+                for id in 1..=target_count as u64 {
+                    candidate = candidate.with_target(ObjectId(id)).unwrap();
+                }
+
+                // Existing durable rows must remain readable even when they predate
+                // the new-record append rule.
+                let decoded = candidate.into_event(EventId::new(77).unwrap()).unwrap();
+                assert_eq!(decoded.result(), result);
+                assert_eq!(decoded.targets().count(), target_count);
+
+                let mut ledger = ActivityLedger::new();
+                assert_eq!(
+                    ledger.append(candidate),
+                    Err(ActivityError::TooManyObjects),
+                    "{result:?} with {target_count} restore targets",
+                );
+                assert_eq!(
+                    ledger.len(),
+                    0,
+                    "rejected restore must not mutate the ledger"
+                );
+                let next = ledger
+                    .append(draft(2, USER, ActionKind::ObjectChanged))
+                    .unwrap();
+                assert_eq!(next.get(), 1, "rejection must not consume an event ID");
+            }
+        }
+    }
+
+    #[test]
+    fn activity_sink_only_accepts_append_validated_drafts() {
+        struct MaterializingSink {
+            appended: usize,
+        }
+
+        impl ActivitySink for MaterializingSink {
+            fn can_append(&self) -> bool {
+                true
+            }
+
+            fn append(&mut self, draft: ValidatedActivityDraft) -> Result<EventId, ActivityError> {
+                let id = EventId::new((self.appended + 1) as u64)?;
+                let _event = draft.into_event(id)?;
+                self.appended += 1;
+                Ok(id)
+            }
+        }
+
+        let mut incomplete = ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::RestoreApplied);
+        for id in 1..=MAX_ACTIVITY_OBJECTS as u64 + 1 {
+            incomplete = incomplete.with_target(ObjectId(id)).unwrap();
+        }
+        let mut sink = MaterializingSink { appended: 0 };
+        assert!(matches!(
+            incomplete.validate_for_append(),
+            Err(ActivityError::TooManyObjects)
+        ));
+        assert_eq!(sink.appended, 0);
+
+        let mut completed = draft(2, USER, ActionKind::RestoreApplied);
+        for id in 1..=MAX_ACTIVITY_OBJECTS as u64 + 1 {
+            completed = completed.with_target(ObjectId(id)).unwrap();
+        }
+        let event_id = sink
+            .append(completed.validate_for_append().unwrap())
+            .unwrap();
+        assert_eq!(event_id.get(), 1);
+        assert_eq!(sink.appended, 1);
     }
 
     #[test]
