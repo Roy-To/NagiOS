@@ -282,20 +282,13 @@ mod tests {
 
     #[test]
     fn fresh_home_settings_owner_replaces_the_previous_subscriber_view() {
-        let (mut old_watch, _) = ProfileSettingsWatch::open(
-            Stored(Ok(Some(saved()))),
-            NonZeroU64::new(1).unwrap(),
-            CURRENT.locale,
-        )
-        .unwrap();
-        let old_view = refresh_subscriber(&mut old_watch, None).unwrap();
+        let mut settings = SessionSettings::<Stored>::new(CURRENT.locale);
+        settings.refresh(|| Some(Stored(Ok(Some(saved())))), || None, |_| Ok(()));
+        let old_view = refresh_subscriber(settings.watch.as_mut().unwrap(), None).unwrap();
         assert_eq!(
             old_view.settings.language,
             nagi_settings_watch_contract::Language::JaJp
         );
-
-        let mut settings = SessionSettings::<Stored>::new(CURRENT.locale);
-        settings.watch = Some(old_watch);
         settings.home_settings = Some(old_view.clone());
 
         let _ = settings.publisher_for_app(AppId::Notes);
