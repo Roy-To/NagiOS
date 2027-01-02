@@ -188,6 +188,9 @@ fn home_search_choices_are_independent_and_start_denied_each_session() {
 
     assert!(!next_session.allows(SearchTarget::Files));
     assert!(!next_session.allows(SearchTarget::Notes));
+
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+    denials::tests::check_all();
 }
 
 #[test]

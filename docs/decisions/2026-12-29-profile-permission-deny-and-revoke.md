@@ -41,3 +41,26 @@ one-shot grant because it cannot durably consume the grant.
 Acceptance also requires a fixed Linux image to demonstrate an allowed
 control request, explicit denial and revocation, continued refusal after a
 restart on the same Data, and isolation from a different Profile.
+
+## First enforced operations (2027-01-02)
+
+Home's searches of Files and of Notes are the first operations that read the
+saved policy. The policy is read last, after the signed declaration, the
+Supervisor, this Session's consent, and the live Session. It can only refuse:
+
+- an explicit denial refuses the search and the opening of its results;
+- no saved record leaves the result of the other checks unchanged;
+- a policy that cannot be opened, confirmed, or decoded refuses.
+
+`with_allowed_effect` is not used here, because no product path saves an allow
+and requiring one would refuse operations that the user never denied.
+
+The saved identity reuses existing product identifiers. The principal is
+`org.nagi.home`, and the capability is `home.resources.search`. The scope is
+`Opaque`, with that capability as its namespace and the application that owns
+the searched resources, `org.nagi.files` or `org.nagi.notes`, as its resource.
+
+A denial is saved without an expiry. Setting the clock back to before it was
+saved does not lift it. The Desktop confirmation screen that saves a denial,
+and the one that lets the user lift it, are a separate change. Until then no
+product path writes a denial.

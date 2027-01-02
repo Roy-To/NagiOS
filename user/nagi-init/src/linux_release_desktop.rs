@@ -800,6 +800,11 @@ fn launch(
     let mut home_notes = None;
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
     let mut home_files = None;
+    #[cfg(all(
+        feature = "linux-home-app",
+        any(feature = "linux-notes-app", feature = "linux-files-app")
+    ))]
+    let mut home_policy = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
     #[cfg(feature = "linux-settings-surface")]
@@ -954,6 +959,12 @@ fn launch(
         }
         #[cfg(feature = "linux-home-app")]
         AppId::Home => {
+            #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+            {
+                home_policy = authority
+                    .request_permission_policy(login_lease, storage)
+                    .ok();
+            }
             #[cfg(feature = "linux-files-app")]
             if home_search_consent.allows(nagi_home_owner_channel::SearchTarget::Files) {
                 home_files = authority.request_files_root(login_lease, storage).ok();
@@ -1352,6 +1363,8 @@ fn launch(
                 home_files,
                 #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
                 Arc::clone(&home_search_consent),
+                #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+                Arc::new(home_owner::denials::SavedDenials::new(home_policy)),
             ) {
                 Ok(broker) => (Some(broker), None),
                 Err(owner) => {
