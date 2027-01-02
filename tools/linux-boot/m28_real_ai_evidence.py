@@ -65,11 +65,19 @@ def stage_model_disk(model, destination, pin):
     return sha256_file(destination)
 
 
+class MeasurementRejected(ValueError):
+    """Serial evidence that cannot be assessed, with a fixed reason for the receipt."""
+
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason = reason
+
+
 def window(lines, ready, stopped):
     start = [i for i, line in enumerate(lines) if line == ready]
     stop = [i for i, line in enumerate(lines) if line == stopped]
     if len(start) != 1 or len(stop) != 1 or start[0] >= stop[0]:
-        raise ValueError("expected one ordered measurement window")
+        raise MeasurementRejected("measurement-window", "expected one ordered measurement window")
     return start[0], stop[0]
 
 
@@ -88,7 +96,7 @@ def app_measurements(app_samples, samples):
 def assess_control(lines, app_samples, stored, desktop_continued):
     """Verify the control window without claiming generation."""
     if any(line.startswith("nagi-m28-ai: ") for line in lines):
-        raise ValueError("AI evidence appeared in the no-model control")
+        raise MeasurementRejected("control-has-ai-evidence", "AI evidence appeared in the no-model control")
     start, stop = window(lines, CONTROL_READY, CONTROL_STOPPED)
     samples = {}
     for index, line in enumerate(lines):
@@ -96,10 +104,10 @@ def assess_control(lines, app_samples, stored, desktop_continued):
             continue
         match = CONTROL_SAMPLE.fullmatch(line)
         if match is None or not start < index < stop:
-            raise ValueError("invalid control memory sample or measurement window")
+            raise MeasurementRejected("sample-record", "invalid control memory sample or measurement window")
         available = int(match[1])
         if available > GUEST_MEMORY_MIB * 1024:
-            raise ValueError("control memory sample exceeds the machine allocation")
+            raise MeasurementRejected("sample-range", "control memory sample exceeds the machine allocation")
         samples[index] = available
     valid_apps, _, valid = app_measurements(app_samples, samples)
     no_oom = not any(OOM.search(line) for line in lines)
@@ -131,17 +139,18 @@ def assess(lines, app_samples, stored, desktop_continued):
         if line.startswith("nagi-m28-ai: memory "):
             phase = MEMORY_PHASE.fullmatch(line)
             if phase is None:
-                raise ValueError("invalid guest memory phase")
+                raise MeasurementRejected("memory-phase-record", "invalid guest memory phase")
             phases.append((i, *phase.groups()))
     phase_names = [name for _, name, _ in phases]
     if (phase_names not in (["before-load", "after-reap"],
                             ["before-load", "pre-output-minimum", "after-reap"])
             or not phases[-2][0] < start < stop < phases[-1][0]):
-        raise ValueError("expected ordered memory phases before generation and after exact reap")
+        raise MeasurementRejected(
+            "memory-phase-order", "expected ordered memory phases before generation and after exact reap")
 
     phase_values = {name: int(value) for _, name, value in phases}
     if max(phase_values.values()) > GUEST_MEMORY_MIB * 1024:
-        raise ValueError("guest memory phase exceeds the machine allocation")
+        raise MeasurementRejected("memory-phase-range", "guest memory phase exceeds the machine allocation")
     samples = {}
     previous_output = 0
     for i, line in enumerate(lines):
@@ -149,12 +158,13 @@ def assess(lines, app_samples, stored, desktop_continued):
             continue
         match = SAMPLE.fullmatch(line)
         if match is None or not start < i < stop:
-            raise ValueError("invalid guest memory sample or generation window")
+            raise MeasurementRejected("sample-record", "invalid guest memory sample or generation window")
         available, rss, emitted = map(int, match.groups())
         if max(available, rss) > GUEST_MEMORY_MIB * 1024:
-            raise ValueError("guest memory sample exceeds the machine allocation")
+            raise MeasurementRejected("sample-range", "guest memory sample exceeds the machine allocation")
         if emitted < previous_output:
-            raise ValueError("engine output count decreased during the generation window")
+            raise MeasurementRejected(
+                "output-decreased", "engine output count decreased during the generation window")
         previous_output = emitted
         samples[i] = {"available_kib": available, "engine_rss_kib": rss,
                       "output_bytes": emitted}
@@ -194,7 +204,7 @@ def matches_settings(observed, expected):
 
 
 FAILURE_DIAGNOSTICS = frozenset({
-    "error", "error_type", "failure_stage", "failure_progress", "guest_cleanup_error_type",
+    "error", "error_type", "failure_stage", "failure_progress", "rejection", "guest_cleanup_error_type",
     "media_cleanup_error_types", "evidence_scrub_error_type", "evidence_secret_scrubbed",
 })
 

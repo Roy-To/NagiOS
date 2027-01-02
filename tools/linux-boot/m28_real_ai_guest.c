@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "m28_real_ai_serial.h"
+
 enum { LOAD_LIMIT_SEC = 600, SAMPLE_WINDOW_SEC = 360, TEST_UID = 65534 };
 
 static long now_seconds(void) {
@@ -25,7 +27,7 @@ static long now_seconds(void) {
 }
 
 static void fail(int serial, const char *stage) {
-    dprintf(serial, "nagi-m28-ai: failed stage=%s errno=%d\n", stage, errno);
+    serial_record(serial, "nagi-m28-ai: failed stage=%s errno=%d\n", stage, errno);
     _exit(1);
 }
 
@@ -65,14 +67,14 @@ static int no_model_control(const char *path) {
 
 static void measure_control(int serial) {
     const long deadline = now_seconds() + SAMPLE_WINDOW_SEC;
-    dprintf(serial, "nagi-m28-control: sample-window=started\n");
+    serial_record(serial, "nagi-m28-control: sample-window=started\n");
     while (now_seconds() < deadline) {
         unsigned long available = kib("/proc/meminfo", "MemAvailable:");
         if (!available) fail(serial, "control-memory");
-        dprintf(serial, "nagi-m28-control: sample mem_available_kib=%lu\n", available);
+        serial_record(serial, "nagi-m28-control: sample mem_available_kib=%lu\n", available);
         sleep(1);
     }
-    dprintf(serial, "nagi-m28-control: sample-window=stopped\n");
+    serial_record(serial, "nagi-m28-control: sample-window=stopped\n");
     _exit(0);
 }
 
@@ -127,7 +129,7 @@ static void measure(void) {
     if (pipe2(output, O_CLOEXEC) < 0) fail(serial, "pipe");
     unsigned long before_load = kib("/proc/meminfo", "MemAvailable:");
     if (!before_load) fail(serial, "before-load-memory");
-    dprintf(serial, "nagi-m28-ai: memory phase=before-load mem_available_kib=%lu\n", before_load);
+    serial_record(serial, "nagi-m28-ai: memory phase=before-load mem_available_kib=%lu\n", before_load);
     pid_t child = fork();
     if (child < 0) fail(serial, "fork");
     if (child == 0) start_engine(output[1]);
@@ -182,15 +184,15 @@ static void measure(void) {
         }
         if (!live_window) {
             if (pre_output_minimum) {
-                dprintf(serial, "nagi-m28-ai: memory phase=pre-output-minimum "
-                        "mem_available_kib=%lu\n", pre_output_minimum);
+                serial_record(serial, "nagi-m28-ai: memory phase=pre-output-minimum "
+                              "mem_available_kib=%lu\n", pre_output_minimum);
             }
             live_window = true;
             deadline = now_seconds() + SAMPLE_WINDOW_SEC;
-            dprintf(serial, "nagi-m28-ai: generation=started\n");
+            serial_record(serial, "nagi-m28-ai: generation=started\n");
         }
-        dprintf(serial, "nagi-m28-ai: sample mem_available_kib=%lu engine_rss_kib=%lu "
-                "output_bytes=%lu\n", available, rss, emitted);
+        serial_record(serial, "nagi-m28-ai: sample mem_available_kib=%lu engine_rss_kib=%lu "
+                      "output_bytes=%lu\n", available, rss, emitted);
         sample_after = now_seconds() + 1;
     }
     int status = 0;
@@ -204,8 +206,8 @@ static void measure(void) {
     if (failure || !live_window) fail(serial, failure ? failure : "generation-deadline");
     unsigned long after_reap = kib("/proc/meminfo", "MemAvailable:");
     if (!after_reap) fail(serial, "after-reap-memory");
-    dprintf(serial, "nagi-m28-ai: generation=stopped\n"
-            "nagi-m28-ai: memory phase=after-reap mem_available_kib=%lu\n", after_reap);
+    serial_record(serial, "nagi-m28-ai: generation=stopped\n"
+                  "nagi-m28-ai: memory phase=after-reap mem_available_kib=%lu\n", after_reap);
     _exit(0);
 }
 
