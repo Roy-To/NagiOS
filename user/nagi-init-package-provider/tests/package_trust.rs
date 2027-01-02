@@ -1125,7 +1125,7 @@ fn each_system_runs_its_own_built_in_packages_across_update_and_rollback() {
     // `legacy` is Data on which an earlier System installed its own built-ins.
     for legacy in [false, true] {
         let data = TestPackagePersistence::new();
-        data.open_adapter().initialize_empty_index().unwrap();
+        data.open_adapter().replace_snapshot(&[]).unwrap();
         let restore = || {
             PackageServiceSessionOwner::restore_from_persistent_storage(
                 Some(&trusted),
