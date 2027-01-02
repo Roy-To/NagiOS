@@ -291,13 +291,15 @@ pub(super) fn start(
         session,
     };
     NotesBroker::start(owner, channel, move |owner, channel, stopped| {
-        let mut context = logical_sessions
-            .as_mut()
-            .and_then(|snapshot| restore_launch_context(snapshot, record, &child, stopped));
-        let _ = serve(owner, channel, &child, stopped, record, activity.as_mut());
-        if let Some((execution, context)) = context.as_mut() {
-            let _ = context.detach(*execution);
-        }
+        super::serve_app_saves(|| {
+            let mut context = logical_sessions
+                .as_mut()
+                .and_then(|snapshot| restore_launch_context(snapshot, record, &child, stopped));
+            let _ = serve(owner, channel, &child, stopped, record, activity.as_mut());
+            if let Some((execution, context)) = context.as_mut() {
+                let _ = context.detach(*execution);
+            }
+        });
     })
 }
 

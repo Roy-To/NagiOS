@@ -71,7 +71,9 @@ pub fn error_message(locale: Locale, error: &FilesError) -> String {
         FilesErrorKind::ActivityUnavailable | FilesErrorKind::ActivityFailure => {
             "files.error.activity_unavailable"
         }
-        FilesErrorKind::ProviderFailure => "files.error.operation_failed",
+        FilesErrorKind::ProviderFailure | FilesErrorKind::StorageFull => {
+            "files.error.operation_failed"
+        }
         FilesErrorKind::CorruptMetadata => "files.error.corrupt_metadata",
         FilesErrorKind::ReadOnly => "files.error.read_only",
         FilesErrorKind::WorkspaceUnavailable => "files.error.workspace_unavailable",
@@ -159,6 +161,7 @@ mod tests {
                 FilesErrorKind::ProviderFailure,
                 "files.error.operation_failed",
             ),
+            (FilesErrorKind::StorageFull, "files.error.operation_failed"),
             (
                 FilesErrorKind::CorruptMetadata,
                 "files.error.corrupt_metadata",
