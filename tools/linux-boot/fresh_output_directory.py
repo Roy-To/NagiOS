@@ -99,14 +99,12 @@ def _parent_namespace_is_protected(parent_fd: int) -> bool:
     parent = os.fstat(parent_fd)
     if not stat.S_ISDIR(parent.st_mode):
         return False
+    get_effective_uid = getattr(os, "geteuid", None)
+    if get_effective_uid is None or parent.st_uid != get_effective_uid():
+        return False
     if parent.st_mode & stat.S_ISVTX:
         return True
-    get_effective_uid = getattr(os, "geteuid", None)
-    return (
-        get_effective_uid is not None
-        and parent.st_uid == get_effective_uid()
-        and not (parent.st_mode & 0o022)
-    )
+    return not (parent.st_mode & 0o022)
 
 
 def _record_cleanup_diagnostic(error: BaseException, diagnostic: str) -> None:
@@ -146,6 +144,7 @@ def _restore_after_cleanup(
                 src_dir_fd=parent_fd,
                 dst_dir_fd=parent_fd,
             )
+            _record_cleanup_diagnostic(error, "partial output remains at the requested destination")
         except OSError as restore_error:
             _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
             error.add_note(f"could not restore output entry from quarantine: {restore_error}")

@@ -9,11 +9,13 @@ import io
 import json
 import os
 import shutil
+import stat
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from unittest import mock
 
 import build_development_ai_media as builder
@@ -41,6 +43,23 @@ class E4MediaOutputTests(unittest.TestCase):
         )
         self.archive = self.root / "workers.zip"
         self.archive.write_bytes(b"not the reviewed worker archive")
+
+    def test_sticky_parent_owned_by_another_uid_is_not_safe_for_cleanup(self) -> None:
+        parent = SimpleNamespace(
+            st_mode=stat.S_IFDIR | stat.S_ISVTX | 0o777,
+            st_uid=1000,
+        )
+        with (
+            mock.patch.object(output_directory.os, "fstat", return_value=parent),
+            mock.patch.object(output_directory.os, "geteuid", return_value=2000, create=True),
+        ):
+            self.assertFalse(output_directory._parent_namespace_is_protected(123))
+
+        with (
+            mock.patch.object(output_directory.os, "fstat", return_value=parent),
+            mock.patch.object(output_directory.os, "geteuid", return_value=1000, create=True),
+        ):
+            self.assertTrue(output_directory._parent_namespace_is_protected(123))
 
     def _invoke_builder(self, output: Path) -> str:
         argv = [
@@ -313,6 +332,52 @@ class E4MediaOutputTests(unittest.TestCase):
         self.assertIn("partial output remains at the requested destination", message)
         self.assertNotIn(str(self.root), message)
         self.assertTrue(destination.is_dir())
+
+    def test_both_clis_report_the_destination_after_cleanup_restore(self) -> None:
+        def fail_cleanup(_directory_fd):
+            raise OSError("synthetic cleanup failure")
+
+        builder_output = self.root / "builder-restored-output"
+        with mock.patch.object(output_directory, "_remove_open_directory_contents", side_effect=fail_cleanup):
+            builder_message = self._invoke_builder(builder_output)
+        self.assertIn("archive differs", builder_message)
+        self.assertIn("partial output remains at the requested destination", builder_message)
+        self.assertNotIn(".nagi-output-cleanup-", builder_message)
+        self.assertTrue(builder_output.is_dir())
+
+        archive, archive_sha, receipt_sha = self._write_artifact()
+        extract_output = self.root / "extract-restored-output"
+        argv = [
+            "extract_development_ai_artifact.py",
+            str(archive),
+            str(extract_output),
+            "--archive-sha256",
+            archive_sha,
+            "--receipt-sha256",
+            receipt_sha,
+        ]
+
+        def fail_after_partial_copy(source, output, length):
+            output.write(source.read(1))
+            raise OSError("synthetic copy failure")
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(output_directory, "_remove_open_directory_contents", side_effect=fail_cleanup),
+            mock.patch.object(extractor.shutil, "copyfileobj", side_effect=fail_after_partial_copy),
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stderr(stderr),
+        ):
+            with self.assertRaises(SystemExit) as result:
+                extractor.main()
+
+        extract_message = stderr.getvalue()
+        self.assertEqual(result.exception.code, 2)
+        self.assertIn("synthetic copy failure", extract_message)
+        self.assertIn("partial output remains at the requested destination", extract_message)
+        self.assertNotIn(".nagi-output-cleanup-", extract_message)
+        self.assertNotIn(str(self.root), extract_message)
+        self.assertTrue(extract_output.is_dir())
 
     def test_output_error_diagnostic_omits_os_path(self) -> None:
         error = PermissionError(13, "permission denied", str(self.root / "private-output"))
