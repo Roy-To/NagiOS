@@ -856,7 +856,6 @@ const PATTERNS: &[(&str, &[&str])] = &[
             "_WIN32",
             "std::env::var",
             "rustc-link-lib",
-            "#[link(",
         ],
     ),
 ];
@@ -873,6 +872,7 @@ const API_PATTERNS: &[(&str, &[&str])] = &[
     (
         "os-contract",
         &[
+            "#[link(",
             "windows.h",
             "inotify_init(",
             "inotify_init1(",
@@ -884,6 +884,7 @@ const API_PATTERNS: &[(&str, &[&str])] = &[
 ];
 
 fn scan_source(contents: &str, path: &str, scan: &mut Scan) {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     for (index, raw_line) in contents.lines().enumerate() {
         let lower = raw_line.to_ascii_lowercase();
         for (category, patterns) in PATTERNS {
