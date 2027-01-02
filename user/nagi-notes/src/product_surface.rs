@@ -22,7 +22,7 @@ use libnagi::{keyboard::key_alphanumeric, login::INPUT_KEY_BACKSPACE};
 const INPUT_KEY_BACKSPACE: u16 = 14;
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{
-    SurfaceInputEvent, SurfaceInputKind, VerticalWheel, MAX_FRAME_BYTES,
+    SurfaceInputContext, SurfaceInputEvent, SurfaceInputKind, VerticalWheel, MAX_FRAME_BYTES,
 };
 use nagi_ui::text::caret_window_by_advance;
 use nagi_ui::{
@@ -86,16 +86,32 @@ const MAX_KEYS_PER_FRAME: usize = 32;
 
 struct ReceivedInput {
     event: SurfaceInputEvent,
-    // Must be stamped when the reader finishes receiving the event, before
-    // it can wait in the bounded queue behind a later frame presentation.
-    received_at: Instant,
+    input_monotonic_ns: Option<u64>,
+    displayed_frame_id: Option<u64>,
+    displayed_monotonic_ns: Option<u64>,
+}
+
+fn received_input_without_context(event: SurfaceInputEvent) -> ReceivedInput {
+    ReceivedInput {
+        event,
+        input_monotonic_ns: None,
+        displayed_frame_id: None,
+        displayed_monotonic_ns: None,
+    }
 }
 
 #[cfg(test)]
-fn received_input_at_send(event: SurfaceInputEvent) -> ReceivedInput {
+fn received_input_context(
+    event: SurfaceInputEvent,
+    input_monotonic_ns: u64,
+    displayed_frame_id: u64,
+    displayed_monotonic_ns: u64,
+) -> ReceivedInput {
     ReceivedInput {
         event,
-        received_at: Instant::now(),
+        input_monotonic_ns: Some(input_monotonic_ns),
+        displayed_frame_id: Some(displayed_frame_id),
+        displayed_monotonic_ns: Some(displayed_monotonic_ns),
     }
 }
 
@@ -170,6 +186,9 @@ fn run_surface_session(
             .negotiate_launched_pointer_wheel()
             .map_err(surface_error)?;
     }
+    let input_context_supported = adapter
+        .negotiate_launched_input_context()
+        .map_err(surface_error)?;
     let mut canvas = NotesProductCanvas::for_assignment(ready.max_width, ready.max_height)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty Notes surface bounds"))?;
     let (mut presenter, mut input, cancel) = adapter.into_split().map_err(surface_error)?;
@@ -184,17 +203,16 @@ fn run_surface_session(
     let reader = thread::Builder::new()
         .name("nagi-notes-surface-input".to_owned())
         .spawn(move || loop {
-            let message = match input.receive_input_event() {
-                Ok(Some(event)) => {
-                    // Stamp at the read completion before the bounded queue
-                    // can hold this event behind a later frame presentation.
-                    Ok(Some(ReceivedInput {
-                        event,
-                        received_at: Instant::now(),
-                    }))
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(surface_error(error)),
+            let message = if input_context_supported {
+                input
+                    .receive_input_context()
+                    .map(|context| context.map(received_input_from_context))
+                    .map_err(surface_error)
+            } else {
+                input
+                    .receive_input_event()
+                    .map(|event| event.map(received_input_without_context))
+                    .map_err(surface_error)
             };
             let terminal = !matches!(message, Ok(Some(_)));
             if sender.send(message).is_err() || terminal {
@@ -240,15 +258,15 @@ fn drive_surface(
     view: &mut NotesProductView,
     events: &Receiver<InputMessage>,
     now: impl Fn() -> Instant,
-    mut present: impl FnMut(&mut NotesProductView) -> io::Result<()>,
+    mut present: impl FnMut(&mut NotesProductView) -> io::Result<u64>,
 ) -> io::Result<()> {
     let mut draw = |view: &mut NotesProductView| -> io::Result<()> {
-        present(view)?;
+        let frame_id = present(view)?;
         if let Some(restore) = &mut view.revision_restore {
             if restore.shown {
-                restore.presented_at.get_or_insert_with(&now);
+                restore.presented_frame_id = Some(frame_id);
             } else {
-                restore.presented_at = None;
+                restore.presented_frame_id = None;
             }
         }
         Ok(())
@@ -286,11 +304,18 @@ fn drive_surface(
                 Err(TryRecvError::Disconnected) => None,
             }
         };
-        let Some(ReceivedInput { event, received_at }) = message.transpose()?.flatten() else {
+        let Some(ReceivedInput {
+            event,
+            input_monotonic_ns,
+            displayed_frame_id,
+            displayed_monotonic_ns,
+        }) = message.transpose()?.flatten()
+        else {
             return Ok(());
         };
-        // Queued confirmation must not authorize a question that was not
-        // yet presented when the input reader received it.
+        // A queued event is accepted only when its kernel-origin timestamp is
+        // later than the Desktop's successful commit of the frame containing
+        // this question. Socket receive/queue time cannot establish that.
         if let Some(restore) = &view.revision_restore {
             let may_confirm = matches!(
                 event.kind,
@@ -303,11 +328,13 @@ fn drive_surface(
                     ..
                 }
             );
-            if may_confirm
-                && !restore
-                    .presented_at
-                    .is_some_and(|shown| received_at > shown)
-            {
+            let follows_visible_question = restore.presented_frame_id.is_some_and(|prompt_frame| {
+                displayed_frame_id.is_some_and(|visible_frame| visible_frame >= prompt_frame)
+                    && input_monotonic_ns.is_some_and(|input_at| {
+                        displayed_monotonic_ns.is_some_and(|shown_at| input_at > shown_at)
+                    })
+            });
+            if may_confirm && !follows_visible_question {
                 continue;
             }
         }
@@ -327,6 +354,15 @@ fn drive_surface(
             }
             ProductInputOutcome::Unchanged => {}
         }
+    }
+}
+
+fn received_input_from_context(context: SurfaceInputContext) -> ReceivedInput {
+    ReceivedInput {
+        event: context.event,
+        input_monotonic_ns: context.input_monotonic_ns,
+        displayed_frame_id: context.displayed_frame_id,
+        displayed_monotonic_ns: context.displayed_monotonic_ns,
     }
 }
 
@@ -431,7 +467,7 @@ struct RevisionRestore {
     preview: NoteDocument,
     expected_revision: u64,
     shown: bool,
-    presented_at: Option<Instant>,
+    presented_frame_id: Option<u64>,
 }
 
 struct NotesProductView {
@@ -1085,7 +1121,7 @@ impl NotesProductView {
                     preview,
                     expected_revision: current.revision,
                     shown: false,
-                    presented_at: None,
+                    presented_frame_id: None,
                 });
                 ProductInputOutcome::Refresh
             }
@@ -1809,7 +1845,7 @@ impl NotesProductView {
         &mut self,
         canvas: &mut NotesProductCanvas,
         presenter: &mut crate::surface::NotesSurfaceFrameWriter,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         self.draw(canvas);
         presenter
             .present_frame(NotesRgbaFrame {
@@ -1817,7 +1853,6 @@ impl NotesProductView {
                 height: canvas.height,
                 pixels: &canvas.pixels,
             })
-            .map(|_| ())
             .map_err(surface_error)
     }
 }
@@ -3471,6 +3506,48 @@ mod tests {
     }
 
     #[test]
+    fn restore_confirmation_without_trusted_input_context_fails_closed() {
+        use super::{received_input_without_context, RevisionRestore, INPUT_KEY_ENTER};
+
+        let store = Arc::new(InMemoryNoteStore::new());
+        let id = ObjectId(0x7a);
+        let previous = store
+            .commit(&NoteDocument::new(id, "Previous", Timestamp(1)), 0)
+            .unwrap();
+        let mut current = previous.clone();
+        current.title = "Current".to_owned();
+        let current = store.commit(&current, previous.revision).unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.revision_restore = Some(RevisionRestore {
+            preview: previous,
+            expected_revision: current.revision,
+            shown: false,
+            presented_frame_id: None,
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Ok(Some(received_input_without_context(key(
+                INPUT_KEY_ENTER,
+                true,
+            )))))
+            .unwrap();
+        drop(sender);
+        let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+        super::drive_surface(&mut view, &receiver, std::time::Instant::now, |view| {
+            view.draw(&mut canvas);
+            Ok(1)
+        })
+        .unwrap();
+
+        assert!(view
+            .revision_restore
+            .as_ref()
+            .is_some_and(|restore| restore.shown));
+        assert_eq!(store.load(id).unwrap().unwrap().revision, current.revision);
+    }
+
+    #[test]
     fn previous_revision_preview_keeps_paging_controls_and_question() {
         use super::{RevisionRestore, INPUT_KEY_PAGE_DOWN, INPUT_KEY_PAGE_UP};
 
@@ -3496,7 +3573,7 @@ mod tests {
             preview: previous,
             expected_revision: 2,
             shown: false,
-            presented_at: None,
+            presented_frame_id: None,
         });
         let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
         view.draw(&mut canvas);
@@ -3607,7 +3684,7 @@ mod tests {
             preview: previous,
             expected_revision: current.revision.saturating_add(1),
             shown: false,
-            presented_at: None,
+            presented_frame_id: None,
         });
 
         let cancel_width = (super::text_advance(view.localizer.text("product.pointer_cancel")) + 6)
@@ -3737,20 +3814,25 @@ mod tests {
         let outcome = if queued {
             let clock = std::time::Instant::now();
             let (sender, receiver) = std::sync::mpsc::channel();
-            for (code, received_at) in [
-                (
-                    INPUT_KEY_PREVIOUS_REVISION,
-                    clock - std::time::Duration::from_millis(2),
-                ),
-                (INPUT_KEY_ENTER, clock - std::time::Duration::from_millis(1)),
-            ] {
-                sender
-                    .send(Ok(Some(super::ReceivedInput {
-                        event: key(code, true),
-                        received_at,
-                    })))
-                    .unwrap();
-            }
+            // The second key was already in the kernel queue before the
+            // confirmation frame was committed. Its socket dispatch can run
+            // later, so only the evdev origin timestamp proves it is stale.
+            sender
+                .send(Ok(Some(super::received_input_context(
+                    key(INPUT_KEY_PREVIOUS_REVISION, true),
+                    120,
+                    1,
+                    100,
+                ))))
+                .unwrap();
+            sender
+                .send(Ok(Some(super::received_input_context(
+                    key(INPUT_KEY_ENTER, true),
+                    150,
+                    2,
+                    200,
+                ))))
+                .unwrap();
             drop(sender);
             let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
             let mut frames = 0;
@@ -3761,7 +3843,7 @@ mod tests {
                 |view| {
                     frames += 1;
                     view.draw(&mut canvas);
-                    Ok(())
+                    Ok(frames)
                 },
             )
             .unwrap();
@@ -3771,10 +3853,12 @@ mod tests {
 
             let (sender, receiver) = std::sync::mpsc::channel();
             sender
-                .send(Ok(Some(super::ReceivedInput {
-                    event: key(INPUT_KEY_ENTER, true),
-                    received_at: clock + std::time::Duration::from_millis(1),
-                })))
+                .send(Ok(Some(super::received_input_context(
+                    key(INPUT_KEY_ENTER, true),
+                    400,
+                    3,
+                    300,
+                ))))
                 .unwrap();
             drop(sender);
             super::drive_surface(
@@ -3783,7 +3867,7 @@ mod tests {
                 || clock,
                 |view| {
                     view.draw(&mut canvas);
-                    Ok(())
+                    Ok(3)
                 },
             )
             .unwrap();
@@ -4335,13 +4419,15 @@ mod tests {
         let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
         sender
-            .send(Ok(Some(super::received_input_at_send(key(
+            .send(Ok(Some(super::received_input_without_context(key(
                 INPUT_KEY_TAB,
                 true,
             )))))
             .unwrap();
         sender
-            .send(Ok(Some(super::received_input_at_send(key(30, true)))))
+            .send(Ok(Some(super::received_input_without_context(key(
+                30, true,
+            )))))
             .unwrap();
         let mut sender = Some(sender);
         let start = std::time::Instant::now();
@@ -4357,7 +4443,7 @@ mod tests {
             } else {
                 assert!(start.elapsed() < std::time::Duration::from_secs(5));
             }
-            Ok(())
+            Ok(1)
         })
         .unwrap();
         assert_eq!(
@@ -4408,13 +4494,15 @@ mod tests {
         let mut view = NotesProductView::with_store(Locale::EnUs, channel.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
         sender
-            .send(Ok(Some(super::received_input_at_send(key(
+            .send(Ok(Some(super::received_input_without_context(key(
                 INPUT_KEY_TAB,
                 true,
             )))))
             .unwrap();
         sender
-            .send(Ok(Some(super::received_input_at_send(key(30, true)))))
+            .send(Ok(Some(super::received_input_without_context(key(
+                30, true,
+            )))))
             .unwrap();
         // Close the input even when a regression leaves drive_surface waiting
         // for a key with no autosave deadline.
@@ -4436,7 +4524,7 @@ mod tests {
                 } else if let Some(deadline) = view.autosave.deadline() {
                     autosave_at.set(deadline);
                 }
-                Ok(())
+                Ok(1)
             },
         );
         drop(finished);

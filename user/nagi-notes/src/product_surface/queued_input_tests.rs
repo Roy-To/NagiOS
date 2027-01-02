@@ -292,17 +292,19 @@ fn queued(view: &mut NotesProductView, codes: &[u16]) -> Vec<Option<String>> {
                 kind,
             };
             sender
-                .send(Ok(Some(super::received_input_at_send(event))))
+                .send(Ok(Some(super::received_input_without_context(event))))
                 .unwrap();
         }
     }
     sender.send(Ok(None)).unwrap();
     let mut frames = Vec::new();
+    let mut frame_id = 0;
     drive_surface(view, &events, Instant::now, |view| {
+        frame_id += 1;
         show(view, SIZE);
         let body = view.body_draft.as_ref().map(|(_, text)| text.clone());
         frames.push(view.title_draft.clone().or(body));
-        Ok(())
+        Ok(frame_id)
     })
     .unwrap();
     frames
