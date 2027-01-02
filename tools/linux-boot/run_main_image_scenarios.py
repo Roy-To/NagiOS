@@ -26,13 +26,15 @@ Scenarios:
              blocks, then the user's own saves take it below that line and
              the last blocks are used up from outside; each start must reach
              the Desktop, nothing saved before may be lost, and saving must
-             work again once space is freed. (The start at 0 free blocks and
-             after it fail today: #1119.)
+             work again once space is freed. (The start at 0 free blocks
+             does not reach the Desktop today: #1119. It must then show the
+             Data full screen.)
   data-full-start
              Data is filled from outside right after the first session; the
              next start must work, must work again once space is freed, and
-             the earlier note and item must stay on Data. Whether an error is
-             shown on screen is judged from the PNG. (Fails today: #1119.)
+             the earlier note and item must stay on Data. (The start with
+             Data full does not reach the Desktop today: #1119. It must then
+             show the Data full screen.)
   fast-typing
              with 11 notes saved, a note title and body, an event title and a
              Files name are typed at about 14 keys a second, then, after a
@@ -75,6 +77,8 @@ import run_main_image_flow as flow
 from run_qemu_child import qmp_command
 
 LOGIN_DENIED = "nagi-init: release Login authentication denied"
+# PID 1 logs this only after the screen with the reason was drawn.
+DATA_FULL_SHOWN = "nagi-init: startup stop shown reason=data_full"
 
 
 def guard_guest_input(
@@ -1394,6 +1398,11 @@ def sign_out(s: Scenario, guest: Guest, tabs: int, name: str) -> None:
     s.shot(guest, name, "signed out")
 
 
+def says_data_is_full(guest: Guest) -> bool:
+    """True when this boot stopped and put the Data full reason on screen."""
+    return any(line.endswith(DATA_FULL_SHOWN) for line in guest.lines())
+
+
 def data_full(s: Scenario) -> dict[str, bool]:
     """Data is filled from outside to just above ext4's reserved blocks, then the
     user saves a note and a few Files items, which takes it below that line."""
@@ -1477,8 +1486,9 @@ def data_full(s: Scenario) -> dict[str, bool]:
     s.steps.append({"step": "last free blocks of Data used up from outside", "screen": None})
     guest = s.boot()
     try:
-        checks["starts with Data completely full"] = s.try_start(
-            guest, "unlock-completely-full", "with Data completely full")
+        started = s.try_start(guest, "unlock-completely-full", "with Data completely full")
+        checks["starts with Data completely full"] = started
+        checks["starts or says that Data is full"] = started or says_data_is_full(guest)
     finally:
         guest.stop()
 
@@ -1581,6 +1591,8 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
                 if attempt == 2:
                     s.note(guest, "after cleanup", "saved again")
                     s.shot(guest, "notes-saved-again", "note saved after space was freed")
+            if attempt == 1:
+                checks["starts or says that Data is full"] = started or says_data_is_full(guest)
         finally:
             guest.stop()
         checks[check] = started
@@ -2475,9 +2487,10 @@ def pointer_sign_out(s: Scenario) -> dict[str, bool]:
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
 KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
-    "data-full-start": ("#1119", {"starts with Data full", "starts again after space is freed"}),
-    "data-full": ("#1119", {"starts with Data completely full", "starts again after space is freed",
-                            "saving works again after space is freed"}),
+    # Only the start at 0 free blocks itself. Saying why it stopped, starting
+    # again once space is freed and saving after that must all pass.
+    "data-full-start": ("#1119", {"starts with Data full"}),
+    "data-full": ("#1119", {"starts with Data completely full"}),
     # Only whether the text matches is known to fail; that each item is saved
     # at all, and that the keys went at the speed without piling up in QEMU,
     # must still pass.
