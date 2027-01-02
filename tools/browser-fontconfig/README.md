@@ -14,6 +14,10 @@ The harness creates a temporary home and supplies absolute `FONTCONFIG_FILE`
 and `FONTCONFIG_PATH` values to the child processes. The configuration reads
 only `$XDG_DATA_HOME/fonts` and places the cache in
 `$XDG_CACHE_HOME/fontconfig`. It omits system and user configuration includes.
+Fontconfig 2.15 also reads `fonts` under every `XDG_DATA_DIRS` entry for a
+`<dir prefix="xdg">` element, and uses `/usr/local/share:/usr/share` when the
+variable is unset, so the harness points `XDG_DATA_DIRS` at an empty private
+directory. A launcher has to do the same, or the system fonts are discovered.
 The test plants a separate font in the temporary home's `.fonts` directory
 to detect accidental discovery. These settings control discovery. A
 production launcher would still need to enforce filesystem access and give
