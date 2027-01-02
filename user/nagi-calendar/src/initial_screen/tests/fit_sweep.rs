@@ -1,7 +1,7 @@
 //! M07.03 and M07.05 on every width and height the Desktop can assign, in
-//! English and Japanese, with long titles: no text is cut at the edge of the
-//! surface, a line that is left out is left out whole, and the buttons under
-//! the screen keep their whole names.
+//! English and Japanese, with long titles: no text is cut at any edge of the
+//! surface, a line that is left out is left out whole, the buttons under the
+//! screen keep their whole names, and the selected row keeps its focus frame.
 
 use super::*;
 use crate::initial_screen::{
@@ -50,10 +50,16 @@ fn is_text(pixel: Option<[u8; 4]>) -> bool {
     .any(|role| pixel == Some(rgba(role)))
 }
 
-/// Text is kept 8 pixels from the left and right edges, so a text pixel there
-/// is a line that ran past the surface and was cut. `skip` are columns of a
-/// scroll bar, which is not text.
+/// No glyph pixel of any line fell outside the frame, at the top, bottom,
+/// left or right: every drawn line is whole. Text is also kept 8 pixels from
+/// the left and right edges, so a text pixel there is a line that ran past
+/// where it should end. `skip` are columns of a scroll bar, which is not text.
 fn assert_no_text_at_the_edges(frame: &InitialFrame, skip: &[i32], context: &str) {
+    assert_eq!(
+        take_text_off_canvas(),
+        0,
+        "glyph pixels cut at an edge: {context}"
+    );
     let (width, height) = (i32::from(frame.width), i32::from(frame.height));
     for y in 0..height {
         for x in (0..8.min(width)).chain((width - 8).max(0)..width) {
@@ -334,6 +340,7 @@ fn pointer_buttons_keep_their_whole_names() {
                     rgba8: vec![0; usize::from(width) * 180 * 4],
                 };
                 let targets = pointer_bar(&mut frame, locale, labels);
+                assert_eq!(take_text_off_canvas(), 0, "a cut button name: {context}");
                 let wanted = if width >= POINTER_FULL_WIDTH {
                     names.len()
                 } else {
@@ -357,6 +364,46 @@ fn pointer_buttons_keep_their_whole_names() {
                         })
                     });
                     assert!(readable, "a button name is cut: {context}");
+                }
+            }
+        }
+    }
+}
+
+/// M07.05: wherever the agenda says the selected event is on screen, its row
+/// has the focus frame.
+#[test]
+fn the_selected_row_keeps_its_focus_frame_at_every_size() {
+    let events = long_events();
+    let policy = DisplayPolicy::tokyo().unwrap();
+    let focus = rgba(ColorRole::Focus);
+    for locale in LOCALES {
+        for clock_missing in [false, true] {
+            for selected in [0, 4] {
+                for (width, height) in sizes() {
+                    let view = agenda(
+                        ready(width, height),
+                        locale,
+                        day(),
+                        clock_missing,
+                        &events,
+                        Some(&events[selected].id),
+                        &policy,
+                    );
+                    take_text_off_canvas();
+                    if view.shows_selection {
+                        let framed = view
+                            .frame
+                            .rgba8
+                            .chunks_exact(4)
+                            .filter(|pixel| *pixel == focus)
+                            .count();
+                        assert!(
+                            framed >= 4,
+                            "no focus frame on the selected row: {locale:?} \
+                             clock missing {clock_missing} row {selected} {width}x{height}"
+                        );
+                    }
                 }
             }
         }

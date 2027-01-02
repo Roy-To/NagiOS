@@ -303,7 +303,8 @@ pub(super) fn agenda_with_selected_index(
     .flat_map(|line| wrap_text(line, hint_width))
     .collect();
     // A key name cut at the edge would name another key: all of it or none.
-    if hint.iter().any(|line| text_width(line) > hint_width) {
+    let hint_top = i32::from(height) - 14 - (hint.len() as i32 - 1) * (GLYPH_HEIGHT + 2);
+    if hint_top < 0 || hint.iter().any(|line| text_width(line) > hint_width) {
         hint.clear();
     }
     // The heading names the day. Where it is too long, the date alone does.
@@ -1449,9 +1450,16 @@ impl Canvas {
         });
     }
 
+    /// Draws one line of text. A line with no room for its whole height is
+    /// left out, so no line shows only its top or bottom.
     fn text(&mut self, mut x: i32, y: i32, value: &str, color: [u8; 4]) {
+        if y < 0 || y + GLYPH_HEIGHT > i32::from(self.height) {
+            return;
+        }
         for character in value.chars() {
             if x >= i32::from(self.width) {
+                #[cfg(test)]
+                tests::note_text_off_canvas();
                 break;
             }
             let glyph = glyph(character);
@@ -1463,7 +1471,16 @@ impl Canvas {
             {
                 for column in 0..glyph.width {
                     if bits & (1_u16 << (glyph.width - 1 - column)) != 0 {
-                        self.pixel(x + i32::from(column), y + row as i32, color);
+                        let (x, y) = (x + i32::from(column), y + row as i32);
+                        #[cfg(test)]
+                        if x < 0
+                            || y < 0
+                            || x >= i32::from(self.width)
+                            || y >= i32::from(self.height)
+                        {
+                            tests::note_text_off_canvas();
+                        }
+                        self.pixel(x, y, color);
                     }
                 }
             }
