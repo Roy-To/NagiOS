@@ -3,8 +3,9 @@ use crate::{
     Revision, SnapshotStorage,
 };
 use nagi_capability::{
-    AccessRequest, CapabilityRegistry, Decision, EvaluationContext, GrantId, GrantLifetime,
-    GrantSource, InMemoryPolicyStore, PermissionEvaluator, PolicyStore, UnixTimestamp,
+    AccessRequest, CapabilityRegistry, Decision, EvaluationContext, GrantEffect, GrantId,
+    GrantLifetime, GrantSource, InMemoryPolicyStore, PermissionEvaluator, PolicyStore,
+    PolicyStoreError, UnixTimestamp,
 };
 use nagi_model::ObjectId;
 
@@ -12,6 +13,10 @@ use nagi_model::ObjectId;
 pub enum PermissionPolicyChange {
     Deny,
     Revoke(GrantId),
+    /// Revoke the user's own denials of exactly this request. This loosens the
+    /// policy, so the owner must have the user's confirmation for it. It adds
+    /// no allow, and a denial from another source stays in force.
+    LiftUserDenial,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,8 +29,8 @@ pub enum PermissionPolicyOutcome {
 }
 
 impl ProfileSnapshotStorage {
-    /// Apply a denial or revoke an exact existing allow using the reserved
-    /// policy object. The caller supplies an already-authorized request.
+    /// Apply a denial, revoke an exact existing allow, or lift the user's own
+    /// exact denial using the reserved policy object. The caller supplies an already-authorized request.
     /// A visible snapshot after an unknown write does not establish durability.
     /// The caller must keep authorization fenced until it can establish safe
     /// readback; this adapter never retries an uncertain write.
@@ -137,6 +142,7 @@ fn apply_restriction<S: SnapshotStorage + ?Sized>(
             )
             .map(|_| true),
         PermissionPolicyChange::Revoke(id) => evaluator.revoke_exact_allow(request, id, now),
+        PermissionPolicyChange::LiftUserDenial => lift_user_denial(&mut evaluator, request, now),
     };
     match result {
         Ok(true) => {}
@@ -152,6 +158,28 @@ fn apply_restriction<S: SnapshotStorage + ?Sized>(
         ConditionalWriteOutcome::NotApplied { .. } => Unavailable,
         ConditionalWriteOutcome::OutcomeUnknown { .. } => OutcomeUnknown,
     }
+}
+
+/// Whether any denial was lifted. The caller publishes all of them at once.
+fn lift_user_denial(
+    evaluator: &mut PermissionEvaluator<InMemoryPolicyStore>,
+    request: &AccessRequest,
+    now: UnixTimestamp,
+) -> Result<bool, PolicyStoreError> {
+    let document = evaluator.store().snapshot()?;
+    let mut lifted = false;
+    for grant in document.grants().iter().filter(|grant| {
+        grant.effect == GrantEffect::Deny
+            && grant.source == GrantSource::User
+            && grant.revoked_at.is_none()
+            && grant.principal == request.principal
+            && grant.capability == request.capability
+            && grant.scope == request.scope
+    }) {
+        // The clock may have been set back since the denial was saved.
+        lifted |= evaluator.revoke(grant.id, now.max(grant.granted_at))?;
+    }
+    Ok(lifted)
 }
 
 #[cfg(test)]
@@ -415,6 +443,82 @@ mod tests {
             Err(ProfileVolumeNotesOwnerError::Revoked)
         );
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn lifting_a_denial_removes_only_the_users_own_exact_denial() {
+        let (request, registry, now) = permission_fixture();
+        let scoped = |scope| {
+            AccessRequest::new(request.principal.clone(), request.capability.clone(), scope)
+        };
+        let folder = |path: &str| scoped(CapabilityScope::Filesystem { path: path.into() });
+        let other_principal = AccessRequest::new(
+            PrincipalId::new("app:example.other").unwrap(),
+            request.capability.clone(),
+            CapabilityScope::Unscoped,
+        );
+        let mut evaluator = PermissionEvaluator::new(registry.clone(), InMemoryPolicyStore::new());
+        let mut deny = |request: &AccessRequest, source| {
+            evaluator
+                .deny(request, GrantLifetime::Persistent, source, None, now, None)
+                .unwrap();
+        };
+        // Saved twice: one confirmation lifts both.
+        deny(&request, GrantSource::User);
+        deny(&request, GrantSource::User);
+        deny(&other_principal, GrantSource::User);
+        deny(&folder("/data"), GrantSource::User);
+        deny(&folder("/data/system"), GrantSource::System);
+        let next = |revision| Revision::new(revision).unwrap();
+        let mut provider = Provider {
+            snapshot: Snapshot::new(
+                next(1),
+                evaluator.into_store().to_json().unwrap().into_bytes(),
+            ),
+            outcome: ConditionalWriteOutcome::Applied { revision: next(2) },
+            writes: 0,
+        };
+        let reason = |provider: &Provider, request: &AccessRequest| {
+            let store = InMemoryPolicyStore::from_json(&provider.snapshot.bytes).unwrap();
+            PermissionEvaluator::new(registry.clone(), store)
+                .explain(request, &EvaluationContext::new(now, None))
+                .reason()
+        };
+        let lift = |provider: &mut Provider, request: &AccessRequest| {
+            restrict_snapshot(
+                provider,
+                ObjectId(42),
+                registry.clone(),
+                request,
+                PermissionPolicyChange::LiftUserDenial,
+                // Before the denials were saved.
+                UnixTimestamp::from_unix_seconds(0),
+            )
+        };
+
+        assert_eq!(
+            reason(&provider, &request),
+            DecisionReason::ExplicitlyDenied
+        );
+        assert_eq!(
+            lift(&mut provider, &request),
+            PermissionPolicyOutcome::Applied(next(2))
+        );
+        // Nothing is allowed by it, and nothing else was lifted.
+        assert_eq!(reason(&provider, &request), DecisionReason::NoGrant);
+        for kept in [&other_principal, &folder("/data"), &folder("/data/system")] {
+            assert_eq!(reason(&provider, kept), DecisionReason::ExplicitlyDenied);
+        }
+
+        // Neither a denial that covers the request from a parent, nor one that
+        // the user did not save, is lifted. A repeated request writes nothing.
+        for kept in [&request, &folder("/data/system"), &folder("/data/child")] {
+            assert_eq!(
+                lift(&mut provider, kept),
+                PermissionPolicyOutcome::Unchanged
+            );
+        }
+        assert_eq!(provider.writes, 1);
     }
 
     #[test]

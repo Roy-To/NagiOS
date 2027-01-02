@@ -2,6 +2,7 @@
 //! Linux `nagi-init` backend. Trust and inventory are supplied by the caller;
 //! this module does not provision a product key, invent consent, or fake READY.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -106,6 +107,51 @@ pub trait InstalledPackageBlobStore: durable_storage_sealed::PackageBlobs {
         sha256: &[u8; 32],
         output: &mut [u8],
     ) -> Result<InstalledPackageBlobReadback, InstalledPackageBlobError>;
+}
+
+type ReadSystemPackage = dyn Fn(usize) -> Option<Vec<u8>>;
+
+/// Read-only package bodies in this boot's verified System image. Each read
+/// goes back to System and returns only the exact bytes this boot admitted.
+pub struct SystemPackageStore {
+    admitted: Vec<[u8; 32]>,
+    read: Box<ReadSystemPackage>,
+}
+
+impl durable_storage_sealed::PackageBlobs for SystemPackageStore {}
+
+impl InstalledPackageBlobStore for SystemPackageStore {
+    fn insert_immutable(
+        &mut self,
+        _: &[u8; 32],
+        _: &[u8],
+    ) -> Result<InstalledPackageBlobCommit, InstalledPackageBlobError> {
+        Err(InstalledPackageBlobError::Unavailable)
+    }
+
+    fn read_immutable(
+        &self,
+        digest: &[u8; 32],
+        output: &mut [u8],
+    ) -> Result<InstalledPackageBlobReadback, InstalledPackageBlobError> {
+        let index = self
+            .admitted
+            .iter()
+            .position(|admitted| admitted == digest)
+            .ok_or(InstalledPackageBlobError::Unavailable)?;
+        let bytes = (self.read)(index).ok_or(InstalledPackageBlobError::Unavailable)?;
+        if sha256(&bytes) != *digest {
+            return Err(InstalledPackageBlobError::Failed);
+        }
+        output
+            .get_mut(..bytes.len())
+            .ok_or(InstalledPackageBlobError::Failed)?
+            .copy_from_slice(&bytes);
+        Ok(InstalledPackageBlobReadback::after_durable_read(
+            *digest,
+            bytes.len(),
+        ))
+    }
 }
 
 /// Evidence returned only after a concrete provider-owned adapter has
@@ -546,6 +592,8 @@ pub struct PackageServiceSessionOwner<'key> {
     quarantined: Arc<AtomicBool>,
     package_digests: [Option<InstalledPackageDigest>; MAX_SLOTS],
     digest_index_verified: bool,
+    /// The packages are fixed by the System image, so nothing may change them.
+    system_image: bool,
 }
 
 fn next_session_owner_incarnation() -> Option<u64> {
@@ -567,7 +615,89 @@ impl<'key> PackageServiceSessionOwner<'key> {
             quarantined: Arc::new(AtomicBool::new(false)),
             package_digests: [None; MAX_SLOTS],
             digest_index_verified: false,
+            system_image: false,
         }
+    }
+
+    /// Admit the built-in packages of this boot from its verified System
+    /// image. `read` returns the package at an index below `count`.
+    ///
+    /// Every package must be signed by the product key. Nothing is written to
+    /// Data, and a record there never selects or replaces a built-in package,
+    /// so each System runs its own packages after an update or a rollback.
+    /// Generations are valid for this boot only. They start above those in
+    /// `installed` and leave the next one free, so that the two sets stay apart
+    /// even if this boot then installs one package. Install it only after this
+    /// succeeded: a refused System must not have changed Data.
+    pub fn from_system_packages(
+        trusted_key: &'key [u8; 32],
+        installed: &PackageServiceSessionOwner<'_>,
+        count: usize,
+        read: Box<ReadSystemPackage>,
+    ) -> Result<(Self, SystemPackageStore), PackageServiceSessionOwnerError> {
+        if count > MAX_SLOTS {
+            return Err(PackageServiceSessionOwnerError::DigestInventoryFull);
+        }
+        let highest = installed
+            .package_digests
+            .iter()
+            .flatten()
+            .map(|record| record.generation)
+            .max()
+            .unwrap_or(0);
+        let mut packages = Vec::with_capacity(count);
+        for index in 0..count {
+            let bytes =
+                read(index).ok_or(PackageServiceSessionOwnerError::PackageBlobUnavailable)?;
+            let generation = highest
+                .checked_add(index as u64 + 2)
+                .ok_or(PackageServiceSessionOwnerError::GenerationSaturated)?;
+            packages.push((bytes, generation));
+        }
+        let entries = packages
+            .iter()
+            .map(|(bytes, generation)| (bytes.as_slice(), *generation))
+            .collect::<Vec<_>>();
+        let policy = InstallPolicy {
+            developer_mode: false,
+            require_signature: true,
+        };
+        let inventory = PackageService::restore_with_trusted_key(&entries, policy, trusted_key)
+            .map_err(PackageServiceSessionOwnerError::Package)?;
+
+        let mut admitted = Vec::with_capacity(count);
+        let mut records = Vec::with_capacity(count);
+        for (bytes, generation) in &entries {
+            let package =
+                PackageView::parse(bytes).map_err(PackageServiceSessionOwnerError::Package)?;
+            let length = |bytes: &[u8]| {
+                u32::try_from(bytes.len())
+                    .map_err(|_| PackageServiceSessionOwnerError::DigestIndexCorrupt)
+            };
+            let digest = sha256(bytes);
+            admitted.push(digest);
+            records.push(Some(InstalledPackageDigestRecord {
+                app_id: package.manifest().app_id(),
+                generation: *generation,
+                signed_package_sha256: digest,
+                executable_sha256: sha256(package.executable()),
+                signed_package_bytes_len: length(bytes)?,
+                executable_bytes_len: length(package.executable())?,
+            }));
+        }
+        records.sort_by_key(|record| record.map(|record| record.app_id));
+        let mut owner = Self::new(Some(trusted_key), inventory);
+        owner.load_digest_records(&records, count)?;
+        owner.system_image = true;
+        Ok((owner, SystemPackageStore { admitted, read }))
+    }
+
+    fn ensure_mutable(&self) -> Result<(), PackageServiceSessionOwnerError> {
+        self.ensure_not_quarantined()?;
+        if self.system_image {
+            return Err(PackageServiceSessionOwnerError::Unavailable);
+        }
+        Ok(())
     }
 
     fn ensure_not_quarantined(&self) -> Result<(), PackageServiceSessionOwnerError> {
@@ -592,7 +722,7 @@ impl<'key> PackageServiceSessionOwner<'key> {
         bytes: &[u8],
         policy: InstallPolicy,
     ) -> Result<nagi_package::InstallReport, PackageServiceSessionOwnerError> {
-        self.ensure_not_quarantined()?;
+        self.ensure_mutable()?;
         let trusted_key = self
             .trusted_key
             .ok_or(PackageServiceSessionOwnerError::TrustUnavailable)?;
@@ -664,7 +794,7 @@ impl<'key> PackageServiceSessionOwner<'key> {
     ) -> Result<nagi_package::InstallReport, SdkManifestInstallError> {
         use SdkManifestInstallError as Error;
 
-        self.ensure_not_quarantined().map_err(Error::Package)?;
+        self.ensure_mutable().map_err(Error::Package)?;
         let trusted_key = self.trusted_key.ok_or(Error::Package(
             PackageServiceSessionOwnerError::TrustUnavailable,
         ))?;
@@ -719,7 +849,7 @@ impl<'key> PackageServiceSessionOwner<'key> {
         blobs: &mut dyn InstalledPackageBlobStore,
         index: &mut dyn InstalledPackageDigestIndex,
     ) -> Result<nagi_package::InstallReport, PackageServiceSessionOwnerError> {
-        self.ensure_not_quarantined()?;
+        self.ensure_mutable()?;
         let trusted_key = self
             .trusted_key
             .ok_or(PackageServiceSessionOwnerError::TrustUnavailable)?;
@@ -845,7 +975,7 @@ impl<'key> PackageServiceSessionOwner<'key> {
     /// Uninstall through the same retained service. Safe Rust's exclusive
     /// borrow rules prevent this while a generation lease is live.
     pub fn remove(&mut self, app_id: AppId) -> Result<(), PackageServiceSessionOwnerError> {
-        self.ensure_not_quarantined()?;
+        self.ensure_mutable()?;
         self.inventory
             .remove(app_id)
             .map_err(PackageServiceSessionOwnerError::Package)?;
@@ -877,7 +1007,7 @@ impl<'key> PackageServiceSessionOwner<'key> {
         &mut self,
         index: &dyn InstalledPackageDigestIndex,
     ) -> Result<(), PackageServiceSessionOwnerError> {
-        self.ensure_not_quarantined()?;
+        self.ensure_mutable()?;
         self.digest_index_verified = false;
         let mut records = [None; MAX_SLOTS];
         let readback = index
