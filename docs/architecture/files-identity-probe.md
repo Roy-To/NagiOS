@@ -41,6 +41,14 @@ uses to end an app, so it is not counted as a crash. The judge needs eight
 starts with consecutive numbers and the exits of the first seven, the last three
 `crashed`.
 
+The kernel writes to the same serial console and can cut a PID 1 line in two.
+PID 1 therefore writes each line with its end in one call, which makes a cut
+less likely but does not exclude it. The judge does not skip a line that holds
+only part of a launch or exit record, or has other text joined to it: the run
+fails, because that line could be a relaunch. The same holds for the lifecycle
+lines of Identity. A launch line cut more than once may not be recognized, but
+then its number is missing from the sequence and the run fails as well.
+
 The quiet time is all that is observed. A relaunch that comes later, just as the
 runner presses the key, cannot be told from the launch that the key asks for.
 

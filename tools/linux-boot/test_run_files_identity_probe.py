@@ -34,6 +34,13 @@ def identity(*events):
 
 
 SERIAL = [*identity("starting", "ready"), *app_launches()]
+PRINTK = "[   42.000001] random: crng reseeded"
+
+
+def interrupted(line):
+    """The line with a kernel line written into it, at every position."""
+    for cut in range(1, len(line) + 1):
+        yield cut, [line[:cut] + PRINTK, line[cut:]]
 
 
 def failed(inside, elsewhere=()):
@@ -126,6 +133,36 @@ class CrashTests(unittest.TestCase):
                          {self.NO_RELAUNCH})
         self.assertEqual(self.failed(lines=()), set(subject.CRASH_CHECKS))
 
+    def test_a_relaunch_line_cut_by_the_kernel_fails(self):
+        for cut, parts in interrupted("nagi-init: release app launch=10 start"):
+            with self.subTest(cut=cut):
+                self.assertEqual(self.failed(lines=[*SERIAL, *parts]), {self.NO_RELAUNCH})
+        # Joined to the output of another process, or not finished.
+        for line in ("worker: nagi-init: release app launch=10 start",
+                     "nagi-init: release app launch=10 sta"):
+            with self.subTest(line=line):
+                self.assertEqual(self.failed(lines=[*SERIAL, line]), {self.NO_RELAUNCH})
+
+    def test_a_relaunch_line_cut_twice_leaves_a_gap(self):
+        lines = [*identity("starting", "ready"), *app_launches(still_open=False)]
+        cut = ["nagi-init: release " + PRINTK, "app laun" + PRINTK, "ch=9 start"]
+        self.assertFalse(subject.damaged(cut, subject.APP_PART, subject.APP_LINE))
+        self.assertEqual(self.failed(lines=[*lines, *cut, "nagi-init: release app launch=10 start"]),
+                         {self.NO_RELAUNCH})
+
+    def test_an_identity_line_cut_by_the_kernel_fails(self):
+        for cut, parts in interrupted(identity("crashed")[0]):
+            with self.subTest(cut=cut):
+                self.assertEqual(self.failed(lines=[*SERIAL, *parts]), {self.IDENTITY})
+
+    def test_other_pid1_and_kernel_lines_are_not_damage(self):
+        self.assertEqual(self.failed(lines=[
+            *SERIAL, PRINTK, "nagi-init: release app keyboard sync losses=0",
+            "nagi-init: release app worker still draining after cancellation",
+            "nagi-init: service-lifecycle service=nagi.notes catalog_generation=1 "
+            "launch_generation=1 event=retired",
+            "NAGI_DEV_EXAMPLE service=nagi.identity catalog_generation=1 launch_instance_id=1"]), set())
+
     def test_files_and_identity_must_outlive_the_crashes(self):
         self.assertEqual(self.failed(PASSING - {"idprobe-finished"}), {self.REOPENED})
         for events in ((), ("starting",), ("starting", "ready", "crashed"),
@@ -138,6 +175,8 @@ class CrashTests(unittest.TestCase):
         self.assertIn('"nagi-init: release app launch={} {}"', source)
         for end in ("stopped", "killed", "crashed", "exit_unknown"):
             self.assertIn(f'"exit={end}"', source)
+        for event in re.search(r"event=\(\?:([a-z_|]+)\)", subject.SERVICE_LINE.pattern)[1].split("|"):
+            self.assertIn(f'=> "{event}"', source)
         desktop = (REPO / "user/nagi-init/src/linux_release_desktop.rs").read_text()
         # The start line comes before the only call that launches an app.
         self.assertEqual(desktop.count("let chosen = match launch("), 1)
@@ -224,8 +263,8 @@ class LaunchTests(unittest.TestCase):
         def lines():
             ended = min(len(names), 7)
             found = app_launches(ENDS[:ended], still_open=len(names) > ended)
-            if relaunch and ended == 7 and len(names) == 7:
-                found.append("nagi-init: release app launch=9 start")
+            if ended == 7 and len(names) == 7:
+                found.extend(relaunch)
             return found
 
         def sleep(seconds):
@@ -237,8 +276,12 @@ class LaunchTests(unittest.TestCase):
             return subject.launch_probes(guest, Path("data"), timeout=0, quiet=5)
 
     def test_unreadable_data_does_not_hide_a_relaunch_after_the_last_crash(self):
-        self.assertIs(self.quiet_time(relaunch=False), False)
-        self.assertIs(self.quiet_time(relaunch=True), True)
+        start = "nagi-init: release app launch=9 start"
+        self.assertIs(self.quiet_time(relaunch=()), False)
+        self.assertIs(self.quiet_time(relaunch=[start]), True)
+        for cut, parts in interrupted(start):
+            with self.subTest(cut=cut):
+                self.assertIs(self.quiet_time(relaunch=parts), True)
 
     def test_a_launch_without_an_exit_line_stops_the_run(self):
         guest = mock.Mock()

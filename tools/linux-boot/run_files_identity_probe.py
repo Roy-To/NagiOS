@@ -39,7 +39,16 @@ CRASH = re.compile(rf"{PREFIX}crash-([0-9]+)")
 QUIET_SECONDS = 15
 # app_start_line() and app_exit_line() in
 # user/nagi-init/src/linux_service_lifecycle_log.rs.
-APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) (?:(start)|exit=([a-z_]+))")
+APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) "
+                      r"(?:(start)|exit=(stopped|crashed|killed|exit_unknown))")
+# Observation::line() in the same file, for any service.
+SERVICE_LINE = re.compile(
+    r"nagi-init: service-lifecycle service=\S+ catalog_generation=[0-9]+ launch_generation=[0-9]+ "
+    r"event=(?:starting|ready|stopped|crashed|exit_unknown|quarantined|retired|retirement_unresolved)")
+# The kernel can write its own line into the middle of one of these. Wherever
+# the line is cut once, one of its two parts matches here.
+APP_PART = re.compile(r"release app l|(?<![a-z_])launch=")
+SERVICE_PART = re.compile(r"service-lifecycle|^[-a-z: ]*service=nagi\.identity ")
 # Order of FORGED_CALLER_FIELDS and refused_requests() in
 # apps/nagi-files/dev/identity_probe.rs.
 FORGED_CALLER_FIELDS = ("app_id", "user", "profile", "session")
@@ -114,6 +123,12 @@ def judge(inside: set[str], elsewhere: set[str]) -> dict[str, bool]:
     return checks
 
 
+def damaged(lines: list[str], part: re.Pattern, whole: re.Pattern) -> bool:
+    """Whether a line holds part of a PID 1 record but is not that record alone.
+    What it said is unknown, so the caller must not read it as "no event"."""
+    return any(part.search(line) and not whole.fullmatch(line) for line in map(str.strip, lines))
+
+
 def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
     """PID 1's own record: every launch it attempted, and how the ended ones ended."""
     events = [match.groups() for line in lines if (match := APP_LINE.fullmatch(line.strip()))]
@@ -123,7 +138,9 @@ def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
 
 def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[str, bool]:
     """`lines` is the serial log of the whole boot, `unprompted` whether PID 1
-    started an app in a quiet time. The last launch is still open at the end."""
+    started an app in a quiet time. The last launch is still open at the end.
+    A damaged record fails the checks that rest on it. A record cut too often to
+    be recognized leaves a gap in the launch numbers."""
     starts, exits = app_launches(lines)
     ends = [end for _, end in exits]
     ended = len(FORGED_CALLER_FIELDS) + CRASHES
@@ -135,9 +152,10 @@ def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[
     identity = identity_lifecycle("".join(f"{line}\n" for line in lines))
     return dict(zip(CRASH_CHECKS, (
         crashed,
-        in_turn and not unprompted,
+        in_turn and not unprompted and not damaged(lines, APP_PART, APP_LINE),
         crashed and FINISHED in inside,
-        crashed and identity == {"ready": True, "terminal": None},
+        crashed and identity == {"ready": True, "terminal": None}
+        and not damaged(lines, SERVICE_PART, SERVICE_LINE),
     ), strict=True))
 
 
@@ -177,6 +195,7 @@ def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float
     """Open Files until every launch has left its record. True if PID 1 started
     an app in the `quiet` seconds after it reaped a crash, with no key pressed.
     PID 1's start lines decide this, so an unreadable Data copy cannot hide one.
+    A damaged line may be a start line and counts as one.
 
     Return pressed while the previous window is still open does nothing there:
     the list in that window is empty.
@@ -201,7 +220,9 @@ def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float
         wait_for_exit(guest, launch + 1, timeout)
         if launch >= forged:
             time.sleep(quiet)
-            if len(app_launches(guest.lines())[0]) != launch + 1:
+            lines = guest.lines()
+            if (len(app_launches(lines)[0]) != launch + 1
+                    or damaged(lines, APP_PART, APP_LINE)):
                 return True
         guest.pause()
     return False
