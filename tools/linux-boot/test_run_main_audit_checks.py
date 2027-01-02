@@ -208,6 +208,24 @@ integrity body
         self.assertEqual(notes[0][1].title, 'quote "here" \\ path')
         self.assertEqual(notes[0][1].body, body)
 
+    def test_legacy_notes_preserve_unicode_line_separator_in_quoted_metadata(self) -> None:
+        title = "first\u2028second"
+        tag = "tag\u2028value"
+        records = (
+            ("v1", legacy_v1(1, EDITED_BODY, title=title)),
+            ("v2", legacy_v2(1, EDITED_BODY, title=title)),
+            ("v3", revision(1, EDITED_BODY, title=title)),
+        )
+        for version, original in records:
+            stored = replace_legacy_metadata(
+                original, b"tags", f'["{tag}"]'.encode("utf-8"),
+            )
+            with self.subTest(version=version):
+                notes = parse_notes(stored)
+                self.assertEqual(len(notes), 1)
+                self.assertEqual(notes[0][1].title, title)
+                self.assertEqual(notes[0][1].body, EDITED_BODY)
+
     def test_legacy_notes_reject_a_truncated_declared_body(self) -> None:
         with self.assertRaisesRegex(DataError, "truncated legacy Notes body"):
             parse_notes(revision(1, NOTE_BODY)[:-2])

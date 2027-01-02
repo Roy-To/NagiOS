@@ -404,7 +404,9 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
         if version not in {"1", "2", "3"}:
             raise DataError("unsupported legacy Notes version")
         fields: dict[str, str] = {"nagi-notes-version": version}
-        for line in metadata.splitlines():
+        # Notes metadata uses LF-delimited records; keep Unicode separators
+        # inside quoted values, as the Rust decoder's str::lines() does.
+        for line in metadata.split("\n"):
             key, separator, value = line.partition(": ")
             if not separator:
                 raise DataError("invalid legacy Notes metadata line")
