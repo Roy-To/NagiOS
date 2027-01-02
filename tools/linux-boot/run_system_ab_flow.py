@@ -92,17 +92,20 @@ def write_failure(path: Path, sources: list[str], boots: list[dict], phase: str,
         reason = "readiness-timeout"
     else:
         reason = default_reason
+    failure = {
+        "phase": phase,
+        "reason": reason,
+        "last_pid1_checkpoint": getattr(error, "last_pid1_checkpoint", "none-observed"),
+    }
+    if isinstance(error, GuestStartupFailure) and error.identity_recovery_kind is not None:
+        failure["identity_recovery_kind"] = error.identity_recovery_kind
     receipt = {
         "scope": "development_system_ab",
         **assessment,
         "release_accepted": False,
         "sources": sources,
         "boots": boots,
-        "failure": {
-            "phase": phase,
-            "reason": reason,
-            "last_pid1_checkpoint": getattr(error, "last_pid1_checkpoint", "none-observed"),
-        },
+        "failure": failure,
     }
     publish_receipt(path, receipt)
 

@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -6,9 +7,10 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from run_system_ab_flow import write_failure
 from run_system_ab_guest import (
     DESKTOP_READY, GuestExitedBeforeReady, GuestReadinessTimeout, GuestStartupFailure,
-    guest_argv, observe_guest, wait_for_ready,
+    guest_argv, observe_guest, reject_startup_failure, wait_for_ready,
 )
 from system_ab_selection import Bundle
 from system_ab_trial_boot import ProjectedTrialBoot
@@ -28,6 +30,37 @@ class SystemABGuestTest(unittest.TestCase):
         self.plan = BootPlan(
             self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4(), "5" * 64
         )
+
+    def test_public_receipt_preserves_only_fixed_identity_recovery_kind(self):
+        checkpoint = "nagi-init: boot service package verified generation=7\n"
+        prefix = "nagi-init: release Identity recovery rejected ("
+        for diagnostic, kind in (
+            ('Principal(Custom { error: "private fixture detail" })', "principal"),
+            ('Data(Custom { error: "private fixture detail" })', "data"),
+            ("Recovery(CatalogMismatch)", "identity-recovery"),
+            ('LiveEffect(Custom { error: "private fixture detail" })', "live-effect"),
+            ('Unexpected(Custom { error: "private fixture detail" })', None),
+            ('PrincipalForged("private fixture detail")', None),
+            ('Principal "private fixture detail"', None),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                serial = checkpoint + prefix + diagnostic + ")\r\n"
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    reject_startup_failure(serial)
+                output = self.root / "failure.json"
+                write_failure(output, [], [], "unconfirmed-b", caught.exception, "fallback", {})
+                public = output.read_text()
+                expected = {
+                    "phase": "unconfirmed-b",
+                    "reason": "pid1:identity-recovery",
+                    "last_pid1_checkpoint": "boot-service-verified",
+                }
+                if kind is not None:
+                    expected["identity_recovery_kind"] = kind
+                self.assertEqual(json.loads(public)["failure"], expected)
+                for text in ("private fixture detail", "CatalogMismatch", "PrincipalForged"):
+                    self.assertNotIn(text, public)
+                    self.assertNotIn(text, str(caught.exception))
 
     def test_uses_selected_read_only_system_and_same_writable_data(self):
         argv = guest_argv(self.plan)
