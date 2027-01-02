@@ -78,7 +78,9 @@ impl<'de> Deserialize<'de> for PrincipalRef {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
+        let value = BoundedReference::deserialize(deserializer)?
+            .into_string()
+            .ok_or_else(|| de::Error::custom(AuthorizationError::invalid_reference()))?;
         Self::new(value).map_err(de::Error::custom)
     }
 }
@@ -105,7 +107,9 @@ impl<'de> Deserialize<'de> for OwnerProfileRef {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
+        let value = BoundedReference::deserialize(deserializer)?
+            .into_string()
+            .ok_or_else(|| de::Error::custom(AuthorizationError::invalid_reference()))?;
         Self::new(value).map_err(de::Error::custom)
     }
 }
@@ -214,6 +218,68 @@ fn validate_reference(value: &str, _label: &'static str) -> Result<(), Authoriza
         return Err(AuthorizationError::invalid_reference());
     }
     Ok(())
+}
+
+pub(crate) enum BoundedReference {
+    Valid(String),
+    TooLong,
+}
+
+impl BoundedReference {
+    pub(crate) fn into_string(self) -> Option<String> {
+        match self {
+            Self::Valid(value) => Some(value),
+            Self::TooLong => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BoundedReference {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ReferenceVisitor;
+
+        impl<'de> de::Visitor<'de> for ReferenceVisitor {
+            type Value = BoundedReference;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a principal or profile reference")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value.len() > 128 {
+                    Ok(BoundedReference::TooLong)
+                } else {
+                    Ok(BoundedReference::Valid(value.to_owned()))
+                }
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                self.visit_str(value)
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value.len() > 128 {
+                    Ok(BoundedReference::TooLong)
+                } else {
+                    Ok(BoundedReference::Valid(value))
+                }
+            }
+        }
+
+        deserializer.deserialize_str(ReferenceVisitor)
+    }
 }
 
 #[cfg(test)]
