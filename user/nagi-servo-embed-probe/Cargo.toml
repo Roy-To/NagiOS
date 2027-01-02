@@ -11,3 +11,13 @@ servo = { workspace = true, default-features = false, features = ["bundled"] }
 url = { workspace = true }
 nagi-network-broker-contract = { path = "../crates/nagi-network-broker-contract" }
 nagi-servo-broker-fixture = { path = "../nagi-servo-broker-fixture" }
+nagi-desktop-surface-contract = { path = "../crates/nagi-desktop-surface-contract", optional = true }
+libc = { version = "=0.2.189", optional = true }
+rustix = { version = "1.1", features = ["net"], optional = true }
+
+[features]
+desktop-page = ["dep:nagi-desktop-surface-contract", "dep:libc", "dep:rustix"]
+
+[[bin]]
+name = "nagi-servo-desktop-page"
+required-features = ["desktop-page"]

@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_development_servo_media as media
+from test_prepare import synthetic_static_elf
 
 
 class ServoDevelopmentMediumTest(unittest.TestCase):
@@ -19,7 +20,7 @@ class ServoDevelopmentMediumTest(unittest.TestCase):
         root = Path(temporary.name)
         self.worker = root / "worker"
         self.output = root / "servo-media"
-        self.data = b"fixed synthetic worker"
+        self.data = synthetic_static_elf()
         self.worker.write_bytes(self.data)
         self.digest = hashlib.sha256(self.data).hexdigest()
 
@@ -31,6 +32,23 @@ class ServoDevelopmentMediumTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             self.build()
         self.assertFalse(self.output.exists())
+
+    def test_rejects_pinned_workers_that_need_an_unsupported_loader(self):
+        pie = bytearray(self.data)
+        pie[16:18] = (3).to_bytes(2, "little")
+        for data, diagnostic in [
+            (pie, "ET_EXEC"),
+            (synthetic_static_elf(interp=True), "PT_INTERP"),
+            (synthetic_static_elf(dynamic=True), "PT_DYNAMIC"),
+            (synthetic_static_elf("aarch64"), "ELF machine"),
+        ]:
+            with self.subTest(diagnostic=diagnostic):
+                self.worker.write_bytes(data)
+                output = self.output.with_name(diagnostic.replace(" ", "-"))
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    media.build(self.worker, hashlib.sha256(data).hexdigest(),
+                                len(data), 4096, output)
+                self.assertFalse(output.exists())
 
     def test_rejects_symlink_input(self):
         original = self.worker.rename(self.worker.with_name("original"))
