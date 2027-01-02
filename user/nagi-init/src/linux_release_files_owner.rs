@@ -23,7 +23,7 @@ use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_profile_volume_notes_owner::FilesRootScope;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
-use super::super::linux_data_start_reserve::with_reserve_for_deleting;
+use super::super::linux_data_start_reserve::DeletionAccess;
 use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
@@ -219,17 +219,18 @@ pub(super) fn start(
     #[cfg(feature = "linux-home-app")] home_selection: Option<HomeSelection>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
-        super::confine_app_saves();
-        let _ = serve(
-            root,
-            channel,
-            &child,
-            stopped,
-            &consent,
-            &delete_prompts,
-            #[cfg(feature = "linux-home-app")]
-            home_selection,
-        );
+        super::serve_app_saves(|| {
+            let _ = serve(
+                root,
+                channel,
+                &child,
+                stopped,
+                &consent,
+                &delete_prompts,
+                #[cfg(feature = "linux-home-app")]
+                home_selection,
+            );
+        });
     })
 }
 
@@ -261,7 +262,9 @@ fn serve(
         }
         child_is_live(child)
     };
+    let mut deletion = DeletionAccess::new();
     loop {
+        deletion.check_limited()?;
         check_child()?;
         session
             .as_app_session()
@@ -348,7 +351,7 @@ fn serve(
                     .map_err(|_| revoked())
                 };
                 let mut admission = crate::supervisor::FilesDeleteAdmission::new(consent.record);
-                let reply = with_reserve_for_deleting(|| {
+                let reply = deletion.with(|| {
                     confirm_delete(
                         &mut service,
                         &authorizer,
@@ -401,7 +404,7 @@ fn serve(
                     )
                 };
                 if trash {
-                    with_reserve_for_deleting(dispatch)
+                    deletion.with(dispatch)
                 } else {
                     dispatch()
                 }

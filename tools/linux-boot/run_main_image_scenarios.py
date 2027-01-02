@@ -22,9 +22,9 @@ Scenarios:
              once a saved note is on screen; the next boot must unlock and
              keep what was saved before. Whether the first cut came before
              or after the item reached Data is recorded in the steps.
-  data-full  Data is filled from outside to just above the blocks that app
-             saves may use, then the user saves; those saves must leave ext4's
-             reserved blocks for the next start. Then the last blocks are
+  data-full  Data is filled from outside up to the blocks that app saves may
+             not use, then the user tries to save; a save must be refused and
+             ext4's reserved blocks must be left for the next start. Then the last blocks are
              used up from outside; each start must reach
              the Desktop, nothing saved before may be lost, and saving must
              work again once space is freed. (The start at 0 free blocks
@@ -1417,8 +1417,8 @@ def says_data_is_full(guest: Guest) -> bool:
 
 
 def data_full(s: Scenario) -> dict[str, bool]:
-    """Data is filled from outside to just above the blocks that app saves may
-    use, then the user saves a note and a few Files items."""
+    """Data is filled from outside up to the blocks that app saves may not use,
+    then the user tries to save a note and a few Files items."""
     checks: dict[str, bool] = {}
     repaired: list[str] = []
     guest = s.boot()
@@ -1445,7 +1445,7 @@ def data_full(s: Scenario) -> dict[str, bool]:
         guest.stop()
     reserved = reserved_blocks(s.data)
     fillers, fixed = fill_data(
-        s.data, keep_free=reserved + ext4_internal_reserve(s.data) + 64)
+        s.data, keep_free=reserved + ext4_internal_reserve(s.data))
     repaired += fixed
     s.info["Data blocks reserved by ext4"] = reserved
     s.info["Data free blocks after filling"] = free_blocks(s.data)
@@ -1485,6 +1485,10 @@ def data_full(s: Scenario) -> dict[str, bool]:
     # Before the start reserve, saves could use these blocks too, and the next
     # start then had none (#1119).
     checks["the user's saves leave the reserved blocks"] = used_up >= reserved
+    # That proves nothing unless a save was turned away at the limit. Saving as
+    # such is checked before Data fills up and after space is freed.
+    checks["a save was refused at the limit"] = started and any(
+        f"full-item-{number}" not in saved_files for number in range(1, 5))
 
     guest = s.boot()
     try:

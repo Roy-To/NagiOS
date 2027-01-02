@@ -227,24 +227,55 @@ fn set_reserve_access(allowed: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Keep this thread's writes out of the blocks that starts need. Call at the
-/// beginning of a thread that only carries out one app's saves.
-pub(super) fn confine_app_saves() -> io::Result<()> {
-    set_reserve_access(false)
+/// Carry out one app's saves on this thread without access to the blocks that
+/// starts need. `serve` does not run if that access cannot be given up.
+pub(super) fn serve_app_saves(serve: impl FnOnce()) -> io::Result<()> {
+    serve_limited(set_reserve_access, serve)
 }
 
-/// Let one deletion on a confined thread use the kept blocks: moving an item
-/// to the trash and removing it both rewrite a small index first.
-pub(super) fn with_reserve_for_deleting<T>(delete: impl FnOnce() -> T) -> T {
-    struct Confine;
-    impl Drop for Confine {
-        fn drop(&mut self) {
-            let _ = confine_app_saves();
+fn serve_limited(
+    mut set_access: impl FnMut(bool) -> io::Result<()>,
+    serve: impl FnOnce(),
+) -> io::Result<()> {
+    set_access(false)?;
+    serve();
+    Ok(())
+}
+
+/// Lets single deletions on a limited thread use the kept blocks: moving an
+/// item to the trash and removing it both rewrite a small index first.
+pub(super) struct DeletionAccess<S = fn(bool) -> io::Result<()>> {
+    set_access: S,
+    limited: bool,
+}
+
+impl DeletionAccess {
+    pub(super) fn new() -> Self {
+        Self {
+            set_access: set_reserve_access,
+            limited: true,
         }
     }
-    // If this fails, the deletion still works while there is ordinary space.
-    let _confine = set_reserve_access(true).ok().map(|()| Confine);
-    delete()
+}
+
+impl<S: FnMut(bool) -> io::Result<()>> DeletionAccess<S> {
+    pub(super) fn with<T>(&mut self, delete: impl FnOnce() -> T) -> T {
+        // If this fails, the deletion still works while there is ordinary space.
+        let _ = (self.set_access)(true);
+        let result = delete();
+        self.limited &= (self.set_access)(false).is_ok();
+        result
+    }
+
+    /// Check before every request. Once the limit could not be put back, this
+    /// thread must not save anything more.
+    pub(super) fn check_limited(&self) -> io::Result<()> {
+        if self.limited {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
 }
 
 #[cfg(test)]

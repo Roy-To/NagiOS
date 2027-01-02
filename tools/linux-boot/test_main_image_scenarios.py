@@ -1356,8 +1356,26 @@ class ScenarioEvidenceTests(unittest.TestCase):
                       patch.object(scenarios, "free_space", return_value=[]),
                       patch.object(scenarios, "read_data", return_value=DataView())):
                     checks = scenarios.data_full(scenario)
-                self.assertEqual(fill.call_args_list[0], call(scenario.data, keep_free=664))
+                self.assertEqual(fill.call_args_list[0], call(scenario.data, keep_free=600))
                 self.assertIs(checks["the user's saves leave the reserved blocks"], kept)
+
+    def test_the_reserved_blocks_are_not_tested_unless_a_save_was_refused(self):
+        every = {f"full-item-{number}" for number in range(1, 5)}
+        for started, files, refused in ((True, every, False), (True, every - {"full-item-4"}, True),
+                                        (True, set(), True), (False, set(), False)):
+            with self.subTest(started=started, files=files):
+                scenario = Mock(steps=[], info={})
+                scenario.try_start.return_value = started
+                scenario.boot.return_value.lines.return_value = []
+                with (patch.object(scenarios, "reserved_blocks", return_value=400),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=200),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=600),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", return_value=DataView(files=files))):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(checks["a save was refused at the limit"], refused)
 
     def test_making_room_in_minagi_needs_the_deletion_both_saves_and_both_starts(self):
         path = "/profile-files-v1/profile_a/root/large-archive-01"

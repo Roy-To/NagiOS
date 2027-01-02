@@ -66,17 +66,18 @@ impl ApplicationLaunch {
     }
 }
 
-/// Called first on the thread that carries out one app's saves.
+/// Runs the thread that carries out one app's saves. If the thread cannot be
+/// kept out of the Data start reserve, it ends and the app's channel closes.
 #[cfg(any(
     feature = "linux-files-app",
     feature = "linux-notes-app",
     feature = "linux-calendar-app",
     feature = "linux-settings-surface"
 ))]
-fn confine_app_saves() {
-    if let Err(error) = super::linux_data_start_reserve::confine_app_saves() {
+fn serve_app_saves(serve: impl FnOnce()) {
+    if let Err(error) = super::linux_data_start_reserve::serve_app_saves(serve) {
         super::log_pid1_stderr(format_args!(
-            "nagi-init: app saves may use the Data start reserve ({error})"
+            "nagi-init: app saves are off; could not protect the Data start reserve ({error})"
         ));
     }
 }

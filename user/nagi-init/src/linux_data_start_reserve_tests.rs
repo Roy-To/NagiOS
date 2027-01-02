@@ -78,6 +78,69 @@ fn a_file_that_is_not_the_reserve_is_left_alone() {
 }
 
 #[test]
+fn saves_do_not_run_when_the_limit_cannot_be_set() {
+    let mut served = false;
+    let result = serve_limited(
+        |allowed| {
+            assert!(!allowed);
+            Err(io::ErrorKind::PermissionDenied.into())
+        },
+        || served = true,
+    );
+    assert!(result.is_err());
+    assert!(!served);
+
+    assert!(serve_limited(|_| Ok(()), || served = true).is_ok());
+    assert!(served);
+}
+
+#[test]
+fn no_request_follows_a_deletion_that_could_not_restore_the_limit() {
+    // Serve a deletion between two saves, as the Files owner does.
+    let serve = |restores: bool| {
+        let mut deletion = DeletionAccess {
+            set_access: |allowed: bool| match allowed || restores {
+                true => Ok(()),
+                false => Err(io::ErrorKind::PermissionDenied.into()),
+            },
+            limited: true,
+        };
+        let mut done = Vec::new();
+        for request in ["save", "delete", "save", "delete"] {
+            if deletion.check_limited().is_err() {
+                break;
+            }
+            if request == "delete" {
+                deletion.with(|| done.push(request));
+            } else {
+                done.push(request);
+            }
+        }
+        done
+    };
+    assert_eq!(serve(true), ["save", "delete", "save", "delete"]);
+    assert_eq!(serve(false), ["save", "delete"]);
+}
+
+#[test]
+fn a_deletion_runs_without_the_reserve_and_stays_limited() {
+    let mut calls = Vec::new();
+    let mut deletion = DeletionAccess {
+        set_access: |allowed: bool| {
+            calls.push(allowed);
+            match allowed {
+                true => Err(io::ErrorKind::PermissionDenied.into()),
+                false => Ok(()),
+            }
+        },
+        limited: true,
+    };
+    assert_eq!(deletion.with(|| 7), 7);
+    assert!(deletion.check_limited().is_ok());
+    assert_eq!(calls, [true, false]);
+}
+
+#[test]
 #[ignore = "needs root, a loop device and ext4"]
 fn a_full_ext4_volume_keeps_room_for_starts_and_deletions_but_not_saves() {
     let directory = TestDirectory::new("ext4");
@@ -93,7 +156,7 @@ fn a_full_ext4_volume_keeps_room_for_starts_and_deletions_but_not_saves() {
     let saves = file("saves");
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            confine_app_saves().unwrap();
+            set_reserve_access(false).unwrap();
             write_until_full(&saves);
         });
     });
@@ -116,9 +179,11 @@ fn a_full_ext4_volume_keeps_room_for_starts_and_deletions_but_not_saves() {
     // Saves cannot use what was given back. A deletion can, and only then.
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            confine_app_saves().unwrap();
+            set_reserve_access(false).unwrap();
             assert!(write_blocks(&file("save"), 1).is_err());
-            with_reserve_for_deleting(|| write_blocks(&file("index"), 1)).unwrap();
+            DeletionAccess::new()
+                .with(|| write_blocks(&file("index"), 1))
+                .unwrap();
             assert!(write_blocks(&file("save"), 1).is_err());
         });
     });
@@ -130,7 +195,7 @@ fn a_full_ext4_volume_keeps_room_for_starts_and_deletions_but_not_saves() {
     root = volume.root();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            confine_app_saves().unwrap();
+            set_reserve_access(false).unwrap();
             write_blocks(&file("save"), 1).unwrap();
         });
     });
