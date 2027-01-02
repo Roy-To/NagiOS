@@ -1171,6 +1171,7 @@ fn a_full_key_queue_does_not_delay_the_answer() {
     let key = |code| AppKey {
         code,
         pressed: true,
+        monotonic_ns: None,
     };
     let (keys, queued) = sync_channel(16);
     for code in 0..16 {
