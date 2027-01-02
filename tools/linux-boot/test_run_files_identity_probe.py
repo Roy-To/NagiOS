@@ -22,8 +22,10 @@ PASSING = set(IN_ORDER)
 ENDS = ("stopped", "killed", "stopped", "stopped", "crashed", "crashed", "crashed")
 
 
-def app_exits(ends=ENDS, first=2):
-    return [f"nagi-init: release app launch={number} exit={end}" for number, end in enumerate(ends, first)]
+def app_launches(ends=ENDS, first=2, still_open=True):
+    lines = [f"nagi-init: release app launch={number} {event}" for number, end in enumerate(ends, first)
+             for event in ("start", f"exit={end}")]
+    return lines + [f"nagi-init: release app launch={first + len(ends)} start"] * still_open
 
 
 def identity(*events):
@@ -31,7 +33,7 @@ def identity(*events):
             f"launch_generation=1 event={event}" for event in events]
 
 
-SERIAL = [*identity("starting", "ready"), *app_exits()]
+SERIAL = [*identity("starting", "ready"), *app_launches()]
 
 
 def failed(inside, elsewhere=()):
@@ -106,19 +108,22 @@ class CrashTests(unittest.TestCase):
             for position in range(4, 7):
                 ends = [*ENDS[:position], end, *ENDS[position + 1:]]
                 with self.subTest(end=end, position=position):
-                    self.assertEqual(self.failed(lines=[*identity("starting", "ready"), *app_exits(ends)]),
+                    self.assertEqual(self.failed(lines=[*identity("starting", "ready"), *app_launches(ends)]),
                                      every_crash)
         self.assertEqual(self.failed(lines=[
-            *identity("starting", "ready"), *app_exits(["crashed", *ENDS[1:]])]), every_crash)
+            *identity("starting", "ready"), *app_launches(["crashed", *ENDS[1:]])]), every_crash)
         self.assertEqual(self.failed(PASSING - {"idprobe-crash-1"}), every_crash)
 
     def test_a_relaunch_without_a_key_fails(self):
         self.assertEqual(self.failed(unprompted=True), {self.NO_RELAUNCH})
         self.assertIn(self.NO_RELAUNCH, self.failed(lines=[
-            *identity("starting", "ready"), *app_exits([*ENDS, "crashed"])]))
+            *identity("starting", "ready"), *app_launches([*ENDS, "crashed"])]))
         # A launch attempt that left no exit line still used a number.
-        gap = app_exits(ENDS[:5]) + app_exits(ENDS[5:], first=8)
+        gap = app_launches(ENDS[:5]) + app_launches(ENDS[5:], first=8)
         self.assertEqual(self.failed(lines=[*identity("starting", "ready"), *gap]), {self.NO_RELAUNCH})
+        # A relaunch that is still open has a start line and no exit line.
+        self.assertEqual(self.failed(lines=[*SERIAL, "nagi-init: release app launch=10 start"]),
+                         {self.NO_RELAUNCH})
         self.assertEqual(self.failed(lines=()), set(subject.CRASH_CHECKS))
 
     def test_files_and_identity_must_outlive_the_crashes(self):
@@ -126,12 +131,18 @@ class CrashTests(unittest.TestCase):
         for events in ((), ("starting",), ("starting", "ready", "crashed"),
                        ("starting", "ready", "starting", "ready")):
             with self.subTest(events=events):
-                self.assertEqual(self.failed(lines=[*identity(*events), *app_exits()]), {self.IDENTITY})
+                self.assertEqual(self.failed(lines=[*identity(*events), *app_launches()]), {self.IDENTITY})
 
     def test_the_exit_line_matches_pid1(self):
         source = (REPO / "user/nagi-init/src/linux_service_lifecycle_log.rs").read_text()
-        self.assertIn('"nagi-init: release app launch={} exit={}"', source)
-        self.assertIn("app_exit_line(", (REPO / "user/nagi-init/src/linux_release_desktop.rs").read_text())
+        self.assertIn('"nagi-init: release app launch={} {}"', source)
+        for end in ("stopped", "killed", "crashed", "exit_unknown"):
+            self.assertIn(f'"exit={end}"', source)
+        desktop = (REPO / "user/nagi-init/src/linux_release_desktop.rs").read_text()
+        # The start line comes before the only call that launches an app.
+        self.assertEqual(desktop.count("let chosen = match launch("), 1)
+        self.assertLess(desktop.index("app_start_line("), desktop.index("let chosen = match launch("))
+        self.assertIn("app_exit_line(", desktop)
 
 
 class DataTests(unittest.TestCase):
@@ -155,8 +166,13 @@ class DataTests(unittest.TestCase):
 
 class LaunchTests(unittest.TestCase):
     def drive(self, respond):
-        """respond(names, press) is the guest: it may add names to Data."""
+        """respond(names, press) is the guest: it may add names to Data. Each name
+        is one launch, and every launch but the last one ends."""
         names, presses = set(), []
+
+        def lines():
+            ended = min(len(names), 7)
+            return app_launches(ENDS[:ended], still_open=len(names) > ended)
 
         def keys(key):
             self.assertEqual(key, "ret")
@@ -165,8 +181,9 @@ class LaunchTests(unittest.TestCase):
 
         guest = mock.Mock()
         guest.keys.side_effect = keys
+        guest.lines.side_effect = lines
         with mock.patch.object(subject, "probe_paths", lambda _: (set(names), set(), [])):
-            unprompted = subject.launch_probes(guest, Path("data"), timeout=0, leave=0, quiet=0)
+            unprompted = subject.launch_probes(guest, Path("data"), timeout=0, quiet=0)
         return names, len(presses), unprompted
 
     @staticmethod
@@ -189,6 +206,45 @@ class LaunchTests(unittest.TestCase):
             with self.subTest(crash=crash):
                 names, presses, unprompted = self.drive(respond)
                 self.assertEqual((len(names), presses, unprompted), (6 + crash, 5 + crash, True))
+
+    def quiet_time(self, relaunch):
+        """Crash launches against a guest whose Data is unreadable while quiet."""
+        names, readable = set(), [True]
+        guest = mock.Mock()
+
+        def keys(_):
+            readable[0] = True
+            self.next_record(names)
+
+        def paths(_):
+            if not readable[0]:
+                raise subject.DataError("torn copy")
+            return set(names), set(), []
+
+        def lines():
+            ended = min(len(names), 7)
+            found = app_launches(ENDS[:ended], still_open=len(names) > ended)
+            if relaunch and ended == 7 and len(names) == 7:
+                found.append("nagi-init: release app launch=9 start")
+            return found
+
+        def sleep(seconds):
+            readable[0] = seconds != 5
+
+        guest.keys.side_effect, guest.lines.side_effect = keys, lines
+        with mock.patch.object(subject, "probe_paths", paths), \
+             mock.patch.object(subject.time, "sleep", sleep):
+            return subject.launch_probes(guest, Path("data"), timeout=0, quiet=5)
+
+    def test_unreadable_data_does_not_hide_a_relaunch_after_the_last_crash(self):
+        self.assertIs(self.quiet_time(relaunch=False), False)
+        self.assertIs(self.quiet_time(relaunch=True), True)
+
+    def test_a_launch_without_an_exit_line_stops_the_run(self):
+        guest = mock.Mock()
+        guest.lines.return_value = app_launches(ENDS[:1])
+        with self.assertRaisesRegex(subject.FlowError, "end of Files launch 2"):
+            subject.wait_for_exit(guest, 2, 0)
 
     def test_a_window_that_stays_open_stops_the_run(self):
         with self.assertRaisesRegex(subject.FlowError, "launch 2"):

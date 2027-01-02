@@ -22,8 +22,13 @@ impl Observation {
         }
     }
 
-    const fn event(self) -> &'static str {
-        match self {
+    pub(super) fn line(
+        self,
+        service: &str,
+        catalog_generation: u64,
+        launch_generation: u64,
+    ) -> impl fmt::Display + '_ {
+        let event = match self {
             Self::Starting => "starting",
             Self::Ready => "ready",
             Self::Stopped => "stopped",
@@ -32,21 +37,21 @@ impl Observation {
             Self::Quarantined => "quarantined",
             Self::Retired => "retired",
             Self::RetirementUnresolved => "retirement_unresolved",
-        }
-    }
-
-    pub(super) fn line(
-        self,
-        service: &str,
-        catalog_generation: u64,
-        launch_generation: u64,
-    ) -> impl fmt::Display + '_ {
+        };
         Line {
             service,
             catalog_generation,
             launch_generation,
-            event: self.event(),
+            event,
         }
+    }
+}
+
+/// Written before every attempt to launch a desktop app, even one that fails.
+pub(super) fn app_start_line(launch: u64) -> impl fmt::Display {
+    AppLine {
+        launch,
+        event: "start",
     }
 }
 
@@ -59,22 +64,26 @@ pub(super) fn app_exit_line(
 ) -> impl fmt::Display {
     const SIGKILL: i32 = 9;
     let event = match (code, signal) {
-        (None, Some(SIGKILL)) => "killed",
-        _ => Observation::from_exit(code, signal).event(),
+        (None, Some(SIGKILL)) => "exit=killed",
+        _ => match Observation::from_exit(code, signal) {
+            Observation::Stopped => "exit=stopped",
+            Observation::Crashed => "exit=crashed",
+            _ => "exit=exit_unknown",
+        },
     };
-    AppExitLine { launch, event }
+    AppLine { launch, event }
 }
 
-struct AppExitLine {
+struct AppLine {
     launch: u64,
     event: &'static str,
 }
 
-impl fmt::Display for AppExitLine {
+impl fmt::Display for AppLine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "nagi-init: release app launch={} exit={}",
+            "nagi-init: release app launch={} {}",
             self.launch, self.event
         )
     }
@@ -124,6 +133,10 @@ mod tests {
 
     #[test]
     fn an_app_ended_by_pid1_is_not_called_a_crash() {
+        assert_eq!(
+            super::app_start_line(7).to_string(),
+            "nagi-init: release app launch=7 start"
+        );
         for (code, signal, label) in [
             (Some(0), None, "stopped"),
             (Some(127), None, "crashed"),

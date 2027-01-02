@@ -29,17 +29,20 @@ its window, and only then can the runner open Files again. A record of the next
 launch is therefore evidence that the channel ended.
 
 The next three launches crash one after another. Each creates
-`idprobe-crash-N` and aborts two seconds later. After each crash the runner
-presses nothing for 15 seconds: a further record in that time means that
-something opened Files again by itself, and the run fails. An eighth launch
-creates `idprobe-finished` and stays open.
+`idprobe-crash-N` and aborts two seconds later. Once PID 1 has reported the
+crash, the runner presses nothing for 15 seconds. An app launch in that time
+fails the run. An eighth launch creates `idprobe-finished` and stays open.
 
-PID 1 writes one line for each desktop app launch that it has reaped:
-`nagi-init: release app launch=N exit=stopped|crashed|killed|exit_unknown`. It
-names no app. `killed` is SIGKILL, which PID 1 also uses to end an app, so it is
-not counted as a crash. The judge needs seven lines with consecutive numbers,
-the last three `crashed`. PID 1 numbers every launch attempt, so a hidden one
-would leave a gap.
+PID 1 writes `nagi-init: release app launch=N start` before each attempt to
+launch a desktop app, and
+`nagi-init: release app launch=N exit=stopped|crashed|killed|exit_unknown` once
+it has reaped it. The lines name no app. `killed` is SIGKILL, which PID 1 also
+uses to end an app, so it is not counted as a crash. The judge needs eight
+starts with consecutive numbers and the exits of the first seven, the last three
+`crashed`.
+
+The quiet time is all that is observed. A relaunch that comes later, just as the
+runner presses the key, cannot be told from the launch that the key asks for.
 
 An ended channel does not say why it ended. Three things narrow it down: step 3
 was answered on the same channel just before, no item from the forged request
@@ -73,7 +76,7 @@ check uses.
 | M08.01 | A Files process cannot name a location outside its own Profile's root | Reading with a second Profile present: the product creates only one |
 | M10.06 | Real service calls from an installed app, accepted and refused | Services other than Files |
 | M13.01 | An app crash is told apart from a normal stop in the record of the same launch | The stop and crash of a system service |
-| M13.02 | An app that crashes three times in a row is not started again by itself, and opens when the user asks | A service that PID 1 restarts: the product has none, so the restart budget stays test-only |
+| M13.02 | An app that crashes three times in a row is not started again in the 15 seconds after each crash, and opens when the user asks | A service that PID 1 restarts: the product has none, so the restart budget stays test-only |
 | M28.07 | Identity and the Files storage keep working after three app crashes | A crash and restart of a system service |
 
 The client reports the refusals itself. The judge checks the outcomes that Data

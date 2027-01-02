@@ -12,9 +12,9 @@ See [release image composition](architecture/release-image-composition-0.2.md).
 The product restarts nothing by itself, so there is no service to connect the
 restart budget to. What can be shown now is that a crashing app does not loop.
 The Files identity probe has three more launches that crash in a row; its runner
-checks that none of them leads to a launch without a key press, that Files opens
-again when asked, and that Identity stays ready. PID 1 now writes how each
-desktop app launch ended, without naming the app. Host tests only; no guest has
+checks that PID 1 launches no app in the 15 seconds after each crash, that Files
+opens again when asked, and that Identity stays ready. PID 1 now writes when it
+launches a desktop app and how the app ended, without naming it. Host tests only; no guest has
 run the crash part. M13.02 stays PARTIAL.
 See [Files identity probe](architecture/files-identity-probe.md).
 

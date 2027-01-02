@@ -36,8 +36,10 @@ FINISHED = f"{PREFIX}finished"
 RECORD = re.compile(rf"{PREFIX}([0-3])-refused-([0-9a-f]{{3}})")
 CRASHES = 3  # CRASHES in apps/nagi-files/dev/identity_probe.rs.
 CRASH = re.compile(rf"{PREFIX}crash-([0-9]+)")
-# app_exit_line() in user/nagi-init/src/linux_service_lifecycle_log.rs.
-APP_EXIT = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) exit=([a-z_]+)")
+QUIET_SECONDS = 15
+# app_start_line() and app_exit_line() in
+# user/nagi-init/src/linux_service_lifecycle_log.rs.
+APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) (?:(start)|exit=([a-z_]+))")
 # Order of FORGED_CALLER_FIELDS and refused_requests() in
 # apps/nagi-files/dev/identity_probe.rs.
 FORGED_CALLER_FIELDS = ("app_id", "user", "profile", "session")
@@ -56,7 +58,7 @@ REFUSED_REQUESTS = (
 
 CRASH_CHECKS = (
     "PID 1 saw each of the crashes in a row as an abnormal exit",
-    "no app launch without a key press",
+    f"no app launch in the {QUIET_SECONDS} seconds after each crash",
     "Files opened and saved again after the crashes",
     "Identity stayed ready through the crashes",
 )
@@ -112,17 +114,22 @@ def judge(inside: set[str], elsewhere: set[str]) -> dict[str, bool]:
     return checks
 
 
+def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
+    """PID 1's own record: every launch it attempted, and how the ended ones ended."""
+    events = [match.groups() for line in lines if (match := APP_LINE.fullmatch(line.strip()))]
+    return ([int(number) for number, start, _ in events if start],
+            [(int(number), end) for number, _, end in events if end])
+
+
 def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[str, bool]:
-    """`lines` is the serial log of the whole boot, `unprompted` whether a record
-    appeared while no key was pressed. The last launch is still open at the end,
-    so it has no exit line."""
-    exits = [match.groups() for line in lines if (match := APP_EXIT.fullmatch(line.strip()))]
-    numbers = [int(number) for number, _ in exits]
+    """`lines` is the serial log of the whole boot, `unprompted` whether PID 1
+    started an app in a quiet time. The last launch is still open at the end."""
+    starts, exits = app_launches(lines)
     ends = [end for _, end in exits]
     ended = len(FORGED_CALLER_FIELDS) + CRASHES
     recorded = {int(match[1]) for name in inside if (match := CRASH.fullmatch(name))}
-    # PID 1 numbers every launch attempt, so one that failed leaves a gap.
-    in_turn = len(numbers) == ended and numbers == list(range(numbers[0], numbers[0] + ended))
+    in_turn = (len(starts) == ended + 1 and starts == list(range(starts[0], starts[0] + ended + 1))
+               and [number for number, _ in exits] == starts[:-1])
     crashed = (recorded == set(range(CRASHES)) and len(ends) == ended
                and ends[-CRASHES:] == ["crashed"] * CRASHES and "crashed" not in ends[:-CRASHES])
     identity = identity_lifecycle("".join(f"{line}\n" for line in lines))
@@ -157,10 +164,19 @@ def wait_for_name(data: Path, wanted, timeout: float) -> bool:
         time.sleep(1.0)
 
 
+def wait_for_exit(guest: Guest, ended: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while len(app_launches(guest.lines())[1]) < ended:
+        if time.monotonic() >= deadline:
+            raise FlowError(f"PID 1 did not report the end of Files launch {ended}")
+        time.sleep(0.2)
+
+
 def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float = 30.0,
-                  leave: float = 4.0, quiet: float = 15.0) -> bool:
-    """Open Files until every launch has left its record. True if a launch after
-    a crash left one although no key was pressed for `quiet` seconds.
+                  quiet: float = QUIET_SECONDS) -> bool:
+    """Open Files until every launch has left its record. True if PID 1 started
+    an app in the `quiet` seconds after it reaped a crash, with no key pressed.
+    PID 1's start lines decide this, so an unreadable Data copy cannot hide one.
 
     Return pressed while the previous window is still open does nothing there:
     the list in that window is empty.
@@ -174,16 +190,19 @@ def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float
                 return forged + int(crash[1]) >= launch
             return name == FINISHED
 
-        if launch > forged and wait_for_name(data, recorded, quiet):
-            return True
-
         for _ in range(attempts):
             guest.keys("ret")
             if wait_for_name(data, recorded, timeout):
                 break
         else:
             raise FlowError(f"Files launch {launch + 1} left no probe record")
-        time.sleep(leave)  # The probe keeps its window for two seconds.
+        if launch == forged + CRASHES:
+            break  # This one stays open.
+        wait_for_exit(guest, launch + 1, timeout)
+        if launch >= forged:
+            time.sleep(quiet)
+            if len(app_launches(guest.lines())[0]) != launch + 1:
+                return True
         guest.pause()
     return False
 

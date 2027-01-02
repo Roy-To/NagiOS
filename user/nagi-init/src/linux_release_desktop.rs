@@ -369,6 +369,10 @@ pub(super) fn run(
                         placement_id = placement_id
                             .checked_add(1)
                             .ok_or(BackendError::Unavailable)?;
+                        super::log_pid1_stderr(format_args!(
+                            "{}",
+                            super::linux_service_lifecycle_log::app_start_line(placement_id)
+                        ));
                         #[cfg(all(
                             feature = "linux-home-app",
                             feature = "linux-notification-owner",
