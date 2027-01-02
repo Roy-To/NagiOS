@@ -566,10 +566,13 @@ class FilesPublicResultTests(unittest.TestCase):
                 self.assertTrue(public["passed"])
                 self.assertEqual(public["checks"], raw["checks"])
                 self.assertNotIn("private-fixture", json.dumps(public))
+                open_items = list(saved_work.NOT_COVERED) if scenario == "saved-work" else None
+                self.assertEqual(public.get("not_covered"), open_items)
                 raw["checks"]["unexpected"] = True
                 rejected = scenarios.files_public_result(scenario, SOURCE, raw)
                 self.assertFalse(rejected["passed"])
                 self.assertEqual(rejected["checks"], dict.fromkeys(names, False))
+                self.assertEqual(rejected.get("not_covered"), open_items)
 
     def test_search_completion_only_publishes_fixed_transition_flags(self):
         raw = {"source": SOURCE, "recorded": {

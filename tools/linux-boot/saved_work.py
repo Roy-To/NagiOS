@@ -1,7 +1,11 @@
-"""Check saved Files identity, private search replies and a refused Notes save.
+"""Check saved Files identity, search replies and a refused Notes save.
 
 One synthetic Data copy is used for four boots. The stopped image is read and
 prepared with the e2fsprogs tools only; the guest gets no extra permission.
+
+The product registers its first owner and has no way to add a second Profile.
+The directory laid beside the real one is therefore not a Profile, and its
+check counts for neither M19.02 nor M23.06.
 """
 
 from __future__ import annotations
@@ -30,15 +34,18 @@ PHASES = ("create", "change", "no_space", "space_freed")
 MEDIA = ["system", "data"]
 CHECKS = FILES_PUBLIC_CHECKS["saved-work"]
 FRAMES = (
-    "created-match", "change-prompt", "moved-match", "old-name", "other-profile-name",
+    "created-match", "change-prompt", "moved-match", "old-name", "neighbour-name",
     "unknown-name", "save-refused",
 )
 
-SPACE = ("Notes store bytes", "free bytes before the save", "free bytes after the save")
+SPACE = ("Notes store bytes", "free bytes before the save", "free bytes after the refused save")
+
+# Published with the result, whatever it is.
+NOT_COVERED = ("M19.02 M23.06 no leak from a second registered Profile",)
 
 PARENT, TWIN, SOURCE, MOVED = "a-dest", "b-twin", "z-source", "z-kept"
 HIDDEN, UNKNOWN = "m23-hidden", "m23-absent"
-NEIGHBOUR = "profile_neighbour"
+NEIGHBOUR = "profile_neighbour"  # A directory only; no such Profile is registered.
 TITLE, BODY, TYPED, AFTER = "kept note", "kept body", " then more", " saved later"
 
 # A save writes the whole Notes history to a new file before it replaces the
@@ -150,25 +157,25 @@ def require_sound(image: Path, when: str) -> None:
 
 
 def add_neighbour(image: Path) -> None:
-    """Lay another Profile's Files directory, holding one file, next to the real one."""
-    require_sound(image, "before the other Profile was added")
+    """Lay an unregistered directory, holding one file, next to the real Profile."""
+    require_sound(image, "before the neighbour was added")
     directory = f"/profile-files-v1/{NEIGHBOUR}"
     with tempfile.TemporaryDirectory(prefix="minagi-neighbour-") as scratch:
         body = Path(scratch) / "body"
-        body.write_bytes(b"another Profile\n")
+        body.write_bytes(b"neighbour\n")
         debugfs(image, f"mkdir {directory}", f"sif {directory} mode 040700",
                 f"mkdir {directory}/root", f"sif {directory}/root mode 040700",
                 f'write "{body}" {directory}/root/{HIDDEN}',
                 f"sif {directory}/root/{HIDDEN} mode 0100600", write=True)
-    require_sound(image, "after the other Profile was added")
+    require_sound(image, "after the neighbour was added")
     if not neighbour_holds_hidden_name(image):
-        raise DataError("the other Profile's file did not persist")
+        raise DataError("the neighbour's file did not persist")
 
 
 def neighbour_holds_hidden_name(image: Path) -> bool:
     with read_data_tree(image) as (tree, _, _):
         file = tree / "profile-files-v1" / NEIGHBOUR / "root" / HIDDEN
-        return file.is_file() and file.read_bytes() == b"another Profile\n"
+        return file.is_file() and file.read_bytes() == b"neighbour\n"
 
 
 def longer_history(snapshot: bytes, size: int) -> bytes:
@@ -381,7 +388,7 @@ def saved_work(s: Scenario) -> dict[str, bool]:
         allow(guest, MOVED, "change-prompt")
         search(guest, MOVED, "moved-match", f"{PARENT}/{MOVED}")
         search(guest, SOURCE, "old-name")
-        search(guest, HIDDEN, "other-profile-name")
+        search(guest, HIDDEN, "neighbour-name")
         search(guest, UNKNOWN, "unknown-name")
 
     def edit_body(guest: Guest, text: str) -> None:
@@ -417,7 +424,7 @@ def saved_work(s: Scenario) -> dict[str, bool]:
         relocated = not (root / SOURCE).exists() and not (root / MOVED).exists()
     same_volume = read_files_volume_id(s.data) == volume
     if not neighbour_holds_hidden_name(s.data):
-        raise DataError("the other Profile's file was lost")
+        raise DataError("the neighbour's file was lost")
     if not all(before.values()):
         raise DataError("a Files fixture has no durable ID")
 
@@ -450,7 +457,7 @@ def saved_work(s: Scenario) -> dict[str, bool]:
         True,
         True,
         # The whole screen is the same, so no count or message tells them apart.
-        frames["other-profile-name"] == frames["unknown-name"],
+        frames["neighbour-name"] == frames["unknown-name"],
         True,
         digests(after_refusal) == digests(revisions) and revisions[-1].body == BODY,
         digests(final)[:len(revisions)] == digests(revisions) and len(final) > len(revisions)

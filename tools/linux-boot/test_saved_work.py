@@ -139,7 +139,7 @@ class SavedWorkImageTests(unittest.TestCase):
             "change-prompt": search_prompt_frame(), "change-prompt-allow": search_prompt_frame(156),
             "change-prompt-closed": empty,
             "moved-match": matched(f"{work.PARENT}/{work.MOVED}"),
-            "old-name": empty, "other-profile-name": empty, "unknown-name": empty,
+            "old-name": empty, "neighbour-name": empty, "unknown-name": empty,
             "save-refused": notes_frame(work.BODY + work.TYPED), **dict(frames),
         }
         s = Mock(locale=locale, data=self.data, info={}, bundle=Path("bundle"))
@@ -211,7 +211,7 @@ class SavedWorkImageTests(unittest.TestCase):
             ("Saved work boot media", {**media, "no_space": ["system"]}),
             ("Saved work frames", {**frames, "save-refused": "/tmp/fixture.raw"}),
             ("Saved work frames", {key: frames[key] for key in work.FRAMES[1:]}),
-            ("Notes save space", {**space, "free bytes after the save": space["Notes store bytes"]}),
+            ("Notes save space", {**space, "free bytes after the refused save": space["Notes store bytes"]}),
             ("Notes save space", None),
         ):
             with self.subTest(name=name, invalid=invalid):
@@ -236,12 +236,12 @@ class SavedWorkImageTests(unittest.TestCase):
         empty = search_reply_frame((166, "No matching files or folders"))
         changed = bytearray(empty)
         changed[15 + 3 * (320 * 5 + 5)] ^= 1
-        s, _ = self.run_scenario(frames={"other-profile-name": bytes(changed)})
+        s, _ = self.run_scenario(frames={"neighbour-name": bytes(changed)})
         self.assertEqual(self.failed(s), [work.CHECKS[4]])
 
     def test_a_shown_hidden_name_or_a_missing_warning_stops_the_run(self):
         for stage, frame in (
-            ("other-profile-name", matched(work.HIDDEN)),
+            ("neighbour-name", matched(work.HIDDEN)),
             ("old-name", matched(work.SOURCE)),
             ("change-prompt", matched(work.MOVED)),
             ("save-refused", notes_frame(work.BODY + work.TYPED, ())),

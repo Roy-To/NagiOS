@@ -2680,7 +2680,7 @@ FILES_PUBLIC_CHECKS = {
         "M23.03 a duplicate gets its own durable Files ID",
         "M23.06 the next boot asks again before it searches",
         "M19.03 search follows the rename and move, and drops the old name",
-        "M19.02 M23.06 a name only another Profile holds gets the reply of an unknown name",
+        "a name held only by an unregistered directory beside the Profile gets the reply of an unknown name",
         "M24.02 a refused save shows the warning and keeps the typed text",
         "M24.02 a refused save leaves every saved revision unchanged",
         "M24.02 the same note saves again after space is freed",
@@ -2765,8 +2765,9 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
                 public["boot_media"] = media
                 public["frame_sha256"] = frame_digests
     if scenario == "saved-work":
-        from saved_work import public_evidence
+        from saved_work import NOT_COVERED, public_evidence
 
+        public["not_covered"] = list(NOT_COVERED)
         evidence_fields = public_evidence(result.get("recorded"))
         public["passed"] = public["passed"] and evidence_fields is not None
         if public["passed"]:
