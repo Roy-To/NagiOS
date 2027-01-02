@@ -6,8 +6,9 @@ stable English message IDs and resolved through `nagi-i18n`; English
 
 ## Calling the runtime
 
-System language and regional formatting are separate inputs. Settings may
-therefore select English presentation with Japanese date and number formats.
+System language and regional formatting are separate inputs, so a
+`LocaleContext` can combine English presentation with Japanese date and number
+formats. The Settings app does not offer a separate region choice yet.
 Keyboard/input language and Albert's conversation language remain independent
 settings and are not fields in `LocaleContext`.
 

@@ -25,13 +25,9 @@ fn main() {
             process::exit(1);
         }
     };
-    use nagi_notes::product_surface::{
-        run_product_surface_session_opening_note, run_product_surface_session_with_store,
-    };
-    let result = match note {
-        Some(note) => run_product_surface_session_opening_note(surface, locale, store, note),
-        None => run_product_surface_session_with_store(surface, locale, Some(store)),
-    };
+    let result = nagi_notes::product_surface::run_product_surface_session_with_owner(
+        surface, locale, store, note,
+    );
     if let Err(error) = result {
         eprintln!("nagi-notes: Desktop surface session: {error}");
         process::exit(1);

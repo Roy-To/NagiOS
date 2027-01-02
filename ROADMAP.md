@@ -35,7 +35,7 @@ They cover the tested workflows only.
 We published the Linux 0.1 Developer Preview as
 [v0.1.0](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.0) on 2026-12-14
 and [v0.1.1](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1) on
-2026-12-16, both as GitHub pre-releases. The v0.1.1 release notes list the
+2026-12-16 (UTC dates), both as GitHub pre-releases. The v0.1.1 release notes list the
 fixes, the QEMU checks, the measured startup and response times, and the
 limits carried over from 0.1. A sign-out issue seen once during 0.1 testing
 did not recur in the 0.1.1 checks. Its cause is still unknown.
@@ -67,11 +67,15 @@ includes:
   [Terminal app](docs/product-decisions/DEC-130-terminal-0.2-scope.md).
 - Local AI with a model runtime and a Granite model, and search across apps.
 - Updated Files and Notes, Activity and Wayback, and Home and Search.
-- Installing apps, recovering an interrupted install, and rolling back a
-  failed switch to a new app version.
+- Built-in apps only, updated together with the OS, with recovery from an
+  interrupted update and rollback of a failed switch to a new System version.
 
 Voice is outside the 0.2 scope
 ([DEC-133](docs/product-decisions/DEC-133-audio-0.2-scope.md)).
+Minagi 0.2 has one user, with no way to create a second user. Installing,
+updating and removing apps other than the built-in ones is planned for 0.3
+([DEC-134](docs/product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).
+SDK tests continue as development checks.
 Notifications, the SDK, and the Writer, Sheets and Slides apps are conditional
 candidates that will be decided after the earlier stages. The
 [Linux acceptance crosswalk](docs/Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md)
@@ -82,11 +86,13 @@ lists the acceptance items for each milestone.
 0.3 is planned as the Agentic System release: an agent runtime, personal
 memory and a personal profile, actions that span several apps,
 natural-language automation, and agent actions that can be undone with
-Wayback. See §28 and §40 of the
+Wayback. Installing, updating and removing apps other than the built-in
+ones also moves to 0.3. See §28 and §40 of the
 [0.2 specification](docs/Nagi_OS_0.2_Codex_Implementation_Spec.md#28-03-boundary)
 and the [0.3 architecture roadmap](docs/product-decisions/roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md).
-None of these are 0.2 features. For them, 0.2 provides stable public contracts
-so that 0.3 can call the same actions that people and apps use.
+None of these are 0.2 features. For them, 0.2 is planned to provide stable
+public contracts so that 0.3 can call the same actions that people and apps
+use. Those contracts have not passed 0.2 release acceptance.
 
 ### 0.4 and later
 

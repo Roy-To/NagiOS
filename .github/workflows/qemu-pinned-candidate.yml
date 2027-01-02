@@ -107,6 +107,10 @@ on:
         description: Run the native SDK sample on a dedicated development image
         default: false
         type: boolean
+      files_identity_probe:
+        description: Run the one-boot Files identity probe on a dedicated development image
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -142,6 +146,7 @@ jobs:
       NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
       NOTIFICATION_DISMISSAL_REBOOT: ${{ inputs.notification_dismissal_reboot }}
       SDK_SAMPLE: ${{ inputs.sdk_sample }}
+      FILES_IDENTITY_PROBE: ${{ inputs.files_identity_probe }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
       HOME_FOCUS_CYCLE: ${{ inputs.home_focus_cycle }}
       HOME_FOCUS_LOCALE: ${{ inputs.home_focus_locale || 'both' }}
@@ -158,6 +163,18 @@ jobs:
           set -euo pipefail
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$POINTER_SIGN_OUT" != true || "$NOTES_ACTIVITY_REBOOT_ONLY" != true ]] || exit 1
+          if [[ "$FILES_IDENTITY_PROBE" == true ]]; then
+            [[ "$HOME_SEARCH" == none && "$HOME_FOCUS_LOCALE" == both ]] || exit 1
+            for mode in "$POINTER_SIGN_OUT" "$FIVE_APP_INPUT" "$NOTES_ACTIVITY" "$NOTES_ACTIVITY_REBOOT" \
+                        "$NOTES_ACTIVITY_REBOOT_ONLY" "$NOTES_LOGICAL_REBOOT" "$FILES_MOVE" \
+                        "$FILES_SEARCH_CONSENT" "$FILES_SEARCH_CONSENT_REBOOT" "$FILES_DELETE_CONFIRMATION" \
+                        "$PACKAGE_INVENTORY" "$PACKAGE_BOOTSTRAP_RECOVERY" "$PACKAGE_BOOTSTRAP_INTERRUPT" \
+                        "$PROFILE_SETTINGS" "$NOTIFICATION_REBOOT" "$NOTIFICATION_DISMISSAL_REBOOT" \
+                        "$SDK_SAMPLE" "$HOME_NOTIFICATION_DISPLAY" "$HOME_FOCUS_CYCLE" \
+                        "$HOME_REGISTRY_OPEN" "$TERMINAL_INPUT"; do
+              [[ "$mode" != true ]] || exit 1
+            done
+          fi
           if [[ "$NOTES_ACTIVITY_REBOOT_ONLY" == true || "$POINTER_SIGN_OUT" == true ]]; then
             [[ "$HOME_SEARCH" == none && "$HOME_FOCUS_LOCALE" == both ]] || exit 1
             for mode in "$FIVE_APP_INPUT" "$NOTES_ACTIVITY" "$NOTES_ACTIVITY_REBOOT" "$NOTES_LOGICAL_REBOOT" \
@@ -254,6 +271,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
+          if [[ "$FILES_IDENTITY_PROBE" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_run_files_identity_probe.py
+          fi
           if [[ "$FILES_MOVE" == true || "$FILES_SEARCH_CONSENT" == true ||
                 "$FILES_SEARCH_CONSENT_REBOOT" == true ||
                 "$FILES_DELETE_CONFIRMATION" == true || "$NOTES_ACTIVITY" == true ]]; then
@@ -313,10 +333,13 @@ jobs:
           if [[ "$HOME_FOCUS_CYCLE" == true ]]; then args+=(--home-focus-witness); fi
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
+          if [[ "$FILES_IDENTITY_PROBE" == true ]]; then args+=(--files-identity-probe); fi
           if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--include-terminal); fi
           builder=tools/linux-boot/build_main_image.py
-          if [[ "$HOME_SEARCH" != none ]]; then
+          if [[ "$HOME_SEARCH" != none || "$FILES_IDENTITY_PROBE" == true ]]; then
             builder="$RUNNER_TEMP/candidate/$builder"
+          fi
+          if [[ "$HOME_SEARCH" != none ]]; then
             args+=(--include-home)
             if [[ "$HOME_SEARCH" == search ]]; then args+=(--home-search-acceptance); fi
           fi
@@ -325,8 +348,10 @@ jobs:
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
           verify_args=(verify "$RUNNER_TEMP/bundle" "$CANDIDATE")
           if [[ "$HOME_FOCUS_CYCLE" == true ]]; then verify_args+=(--home-focus-cycle); fi
+          if [[ "$FILES_IDENTITY_PROBE" == true ]]; then verify_args+=(--files-identity-probe); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py "${verify_args[@]}"
-          if [[ "$PACKAGE_INVENTORY" == true || "$PACKAGE_BOOTSTRAP_INTERRUPT" == true || "$SDK_SAMPLE" == true ]]; then
+          if [[ "$PACKAGE_INVENTORY" == true || "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ||
+                "$SDK_SAMPLE" == true || "$FILES_IDENTITY_PROBE" == true ]]; then
             cargo +nightly-2025-08-01 build --locked \
               --manifest-path "$RUNNER_TEMP/candidate/user/nagi-init-package-provider/Cargo.toml" \
               --example installed_package_receipt --target-dir "$RUNNER_TEMP/inventory-tool"
@@ -364,6 +389,16 @@ jobs:
             "$RUNNER_TEMP/flows/sdk-sample/result.json" --source "$CANDIDATE" \
             --public-key "$RUNNER_TEMP/work/test-public.raw" \
             --receipt-tool "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt"
+      - name: Run the one-boot Files identity development probe
+        id: files_identity_probe
+        if: inputs.files_identity_probe
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flows/files-identity-probe"
+          python3 -B "$RUNNER_TEMP/candidate/tools/linux-boot/run_files_identity_probe.py" \
+            "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/files-identity-probe/result.json" \
+            --source "$CANDIDATE" --public-key "$RUNNER_TEMP/work/test-public.raw" \
+            --receipt-tool "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt"
       - name: Verify Terminal input on the development guest
         id: terminal
         if: inputs.terminal_input
@@ -383,7 +418,7 @@ jobs:
             --source "$CANDIDATE" --home-public-result
       - name: Run the English development guest flow
         id: en
-        if: '!inputs.notes_activity_reboot_only && inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && inputs.home_focus_locale != ''ja'''
+        if: '!inputs.notes_activity_reboot_only && inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.files_identity_probe && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && inputs.home_focus_locale != ''ja'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -408,7 +443,7 @@ jobs:
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
-        if: '!cancelled() && !inputs.notes_activity_reboot_only && inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'' && inputs.home_focus_locale != ''en'''
+        if: '!cancelled() && !inputs.notes_activity_reboot_only && inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.files_identity_probe && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'' && inputs.home_focus_locale != ''en'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -544,6 +579,8 @@ jobs:
             if [[ "${{ steps.notification.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
             if [[ "${{ steps.package_interrupt.outcome }}" == success ]]; then outcome=success; fi
+          elif [[ "$FILES_IDENTITY_PROBE" == true ]]; then
+            if [[ "${{ steps.files_identity_probe.outcome }}" == success ]]; then outcome=success; fi
           elif [[ ( "$HOME_FOCUS_LOCALE" == ja || "${{ steps.en.outcome }}" == success ) &&
                   ( "$HOME_FOCUS_LOCALE" == en || "${{ steps.ja.outcome }}" == success ) ]]; then
             if [[ ( "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ) &&
@@ -572,6 +609,7 @@ jobs:
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
+          if [[ "$FILES_IDENTITY_PROBE" == true ]]; then args+=(--files-identity-probe); fi
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--terminal-input); fi
           if [[ "$HOME_SEARCH" != none ]]; then args+=(--home-search "$HOME_SEARCH"); fi

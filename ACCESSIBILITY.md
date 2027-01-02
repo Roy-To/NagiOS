@@ -25,7 +25,8 @@ This section was checked against the repository and the published releases on
   moves between apps with Tab or the up and down arrow keys and opens an app
   with Enter or Space ([launcher code][launcher]). Apps open one at a time. The
   [known limitations (Japanese)][known-limitations] describe the same controls
-  from the product code. Neither was measured on the release image.
+  from the product code on `main` of 2026-12-12 (`b40b391f`). Neither was
+  measured on the release image.
 - You choose English or Japanese for the display during initial setup. The
   releases cannot save a later language or theme change in Settings, and
   Japanese IME input is unavailable.

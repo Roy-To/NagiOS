@@ -381,6 +381,41 @@ fn serve(
             || revalidate_request_owner(owner, channel, child, stopped),
             || owner.store.ensure_initialized(),
             |request| {
+                if let wire::Request::RestoreRevision {
+                    id,
+                    saved_revision,
+                    expected_revision,
+                } = request
+                {
+                    let Some(time) = activity_time() else {
+                        return wire::rejected(StoreError::Unavailable);
+                    };
+                    let restored_at = (time.seconds() as u64)
+                        .saturating_mul(1_000)
+                        .saturating_add(u64::from(time.nanos() / 1_000_000));
+                    return match owner.store.restore_saved_revision(
+                        ObjectId(id),
+                        saved_revision,
+                        expected_revision,
+                        nagi_notes::Timestamp(restored_at),
+                    ) {
+                        Ok(note) => {
+                            let activity_recorded = check_child().is_ok()
+                                && activity.as_deref_mut().is_some_and(|snapshot| {
+                                    let restored = notes_activity_event(record, note.id, time);
+                                    snapshot
+                                        .with_storage(|key, storage| {
+                                            activity_snapshot::append_restore(
+                                                key, storage, restored,
+                                            )
+                                        })
+                                        .is_ok_and(|result| result.is_ok())
+                                });
+                            wire::restored(&note, activity_recorded)
+                        }
+                        Err(error) => wire::rejected(error),
+                    };
+                }
                 wire::dispatch_observing_commit(&owner.store, request, |expected, note| {
                     if expected == 0 || note.deleted {
                         return;
@@ -402,28 +437,35 @@ fn record_edit(
     record: libnagi::launch::LaunchRecord,
     note: ObjectId,
 ) {
-    use nagi_history::activity::{ActorId, Timestamp};
-    use nagi_history::activity_notes_snapshot::NotesEdit;
-
-    let Some(time) = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .and_then(|time| {
-            Timestamp::new(i64::try_from(time.as_secs()).ok()?, time.subsec_nanos()).ok()
-        })
-    else {
+    let Some(time) = activity_time() else {
         return;
     };
-    let edit = NotesEdit {
-        actor: ActorId(record.app_id.0),
+    let edit = notes_activity_event(record, note, time);
+    // The Notes commit has returned and released its C1 effect. Enter the
+    // same Session for Activity separately and never retry an uncertain write.
+    let _ = snapshot.with_storage(|key, storage| activity_snapshot::append(key, storage, edit));
+}
+
+fn activity_time() -> Option<nagi_history::activity::Timestamp> {
+    let time = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?;
+    nagi_history::activity::Timestamp::new(i64::try_from(time.as_secs()).ok()?, time.subsec_nanos())
+        .ok()
+}
+
+fn notes_activity_event(
+    record: libnagi::launch::LaunchRecord,
+    note: ObjectId,
+    time: nagi_history::activity::Timestamp,
+) -> nagi_history::activity_notes_snapshot::NotesEdit {
+    nagi_history::activity_notes_snapshot::NotesEdit {
+        actor: nagi_history::activity::ActorId(record.app_id.0),
         app_session: record.app_session_id,
         node: record.node_id,
         note,
         time,
-    };
-    // The Notes commit has returned and released its C1 effect. Enter the
-    // same Session for Activity separately and never retry an uncertain write.
-    let _ = snapshot.with_storage(|key, storage| activity_snapshot::append(key, storage, edit));
+    }
 }
 
 fn dispatch_and_reply(

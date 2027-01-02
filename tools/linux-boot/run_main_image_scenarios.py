@@ -9,6 +9,8 @@ on-disk text is what the user typed.
 Scenarios:
   pointer-sign-out  register and verify Desktop mouse Sign out in one boot.
   home-search-setup  save Home inputs and observe ordinary Files and Home searches.
+  home-search-refusals  save refusals of Home's searches, reboot the same Data,
+              then undo one and verify that the other stays.
   notes-activity  open an edited note from Home and verify its stored target.
   notes-activity-reboot  reopen the saved Activity target after booting the same Data.
   files-move  duplicate a folder, then move the copy and verify its inode on
@@ -2130,6 +2132,24 @@ def notes_activity_reboot(s: Scenario) -> dict[str, bool]:
     return notes_activity(s, reboot=True)
 
 
+def home_launcher_visible(frame: bytes, *, signout_focused: bool = False) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    # Sample the Home and Notes title bars and the surrounding Desktop canvas.
+    return pixel is not None and (
+        pixel(91, 112) == pixel(197, 32) == bytes((8, 119, 110))
+        and pixel(0, 195) == pixel(319, 195) == bytes((243, 247, 247))
+        and (not signout_focused or pixel(244, 1) == pixel(317, 18) == bytes((0, 116, 108)))
+    )
+
+
+def home_footer_visible(frame: bytes) -> bool:
+    try:
+        flow.home_footer_point(frame)
+    except FlowError:
+        return False
+    return True
+
+
 def exercise_home_search_prompt_targets(
     s: Scenario, guest: Guest, *, control: bool = False, after_reboot: bool = False,
 ) -> None:
@@ -2152,29 +2172,13 @@ def exercise_home_search_prompt_targets(
         s.shot(guest, name, description, expected_frame=expected_frame,
                before_publish=lambda: require_home_search_input_health(guest, name))
 
-    def launcher_visible(frame: bytes, *, signout_focused: bool = False) -> bool:
-        pixel = flow.l9_surface_pixels(frame)
-        # Sample the Home and Notes title bars and the surrounding Desktop canvas.
-        return pixel is not None and (
-            pixel(91, 112) == pixel(197, 32) == bytes((8, 119, 110))
-            and pixel(0, 195) == pixel(319, 195) == bytes((243, 247, 247))
-            and (not signout_focused or pixel(244, 1) == pixel(317, 18) == bytes((0, 116, 108)))
-        )
-
-    def home_visible(frame: bytes) -> bool:
-        try:
-            flow.home_footer_point(frame)
-        except FlowError:
-            return False
-        return True
-
     def open_home(launcher: str, home: str) -> None:
-        capture(launcher, "Desktop Home tile ready", expected_frame=launcher_visible)
+        capture(launcher, "Desktop Home tile ready", expected_frame=home_launcher_visible)
         guest.move_pointer(*flow.DESKTOP_TILES["home"])
-        guest.settle(guest.run / "pending.ppm", accept_unchanged=True, expected_frame=launcher_visible)
+        guest.settle(guest.run / "pending.ppm", accept_unchanged=True, expected_frame=home_launcher_visible)
         require_home_search_input_health(guest, launcher)
         guest.click_pointer()
-        capture(home, "Opened Home from the Desktop", expected_frame=home_visible)
+        capture(home, "Opened Home from the Desktop", expected_frame=home_footer_visible)
 
     def search_home(stage: str, phase: str) -> None:
         keys("tab")
@@ -2248,7 +2252,7 @@ def exercise_home_search_prompt_targets(
     if not after_reboot:
         s.record_home_search_stage("verify-consent")
     for key, provider, caption, cancelled, phase in (
-        ("f7", "notes", "Let Home search note titles?", home_visible, "notes_enabled"),
+        ("f7", "notes", "Let Home search note titles?", home_footer_visible, "notes_enabled"),
         ("f8", "files", "Let Home search file names?", notes_visible, "both_enabled"),
     ):
         if not after_reboot:
@@ -2320,10 +2324,10 @@ def exercise_home_search_prompt_targets(
     guest.pause()
     keys("esc")
     capture("home-signout-launcher", "Returned to Desktop before signing out",
-           expected_frame=launcher_visible)
+           expected_frame=home_launcher_visible)
     keys("tab")  # Desktop focus advances from Home to Sign out.
     capture("home-signout-focused", "Desktop Sign out has keyboard focus",
-           expected_frame=lambda frame: launcher_visible(frame, signout_focused=True))
+           expected_frame=lambda frame: home_launcher_visible(frame, signout_focused=True))
     keys("ret")
     capture("home-signed-out", "Sign out returned to Unlock", expected_frame=is_unlock_screen)
     s.record_home_search_stage("relogin-unlock")
@@ -2517,6 +2521,15 @@ HOME_SEARCH_STAGES = (
     "reboot-after-relogin",
     "verify-search-after-reboot",
     "finalize-relogin-reboot",
+    "start-refuse-boot",
+    "refuse-files",
+    "refuse-notes",
+    "stop-refuse-boot",
+    "start-reboot-boot",
+    "verify-refusals-after-reboot",
+    "undo-files-refusal",
+    "verify-refusals-after-relogin",
+    "stop-reboot-boot",
 )
 
 HOME_SETUP_CHECKS = (
@@ -2538,10 +2551,38 @@ HOME_PUBLIC_CHECKS = {
         "Standard Home displayed no fixture rows or consent dialog after either shortcut",
         "Standard Home opened Notes from the Apps result",
     ),
+    "home-search-refusals": HOME_SETUP_CHECKS[:1] + (
+        "M28.06 both prompts offered a lasting refusal and showed it as saved once chosen",
+        "M28.06 refusing Files left the Notes consent available",
+        "M28.06 refusing Notes ended a consent given in the same Session",
+        "M28.06 after reboot Home found neither provider and both prompts showed the saved refusal",
+        "M28.06 leaving the prompt kept the saved refusal",
+        "M28.06 undoing the Files refusal allowed nothing until a new consent",
+        "M28.06 undoing the Files refusal kept the Notes refusal",
+        "M28.06 after signing in again the undo and the Notes refusal were both kept",
+    ),
+}
+# What a passing run still leaves open. Published with the result, whatever it is.
+HOME_PUBLIC_NOT_COVERED = {
+    "home-search-refusals": (
+        "opening an earlier result of a search that was refused since",
+        "a search reply under way while the refusal is made or its failed save is shown",
+        "the prompts for a failed save and for unreadable saved choices",
+        "a saved refusal beside a saved allow, and a refusal that is not the user's own",
+        "the saved choices of another Profile",
+    ),
+}
+# The recorded media of a later boot, and its name in the public result.
+HOME_REBOOT_MEDIA = {
+    "home-search-setup": ("Home search after relogin reboot media", "after_relogin_media"),
+    "home-search-refusals": ("Home search refusal reboot media", "reboot_media"),
 }
 
 
-def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
+def home_search_setup(
+    s: Scenario, *, control: bool = False,
+    exercise: Callable[[Scenario, Path], None] | None = None,
+) -> dict[str, bool]:
     """Prepare the first Profile through ordinary Notes and Files actions."""
     from home_search_fixture import DIRECTORY, NOTE_BODY, NOTE_TITLE, QUERY, seed_home_search_files
     from home_search_receipt import require_bundle_home_manifest
@@ -2605,6 +2646,9 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
     with tempfile.TemporaryDirectory(prefix="home-search-setup-", dir=s.run) as private:
         copy = Path(private)
         seed_home_search_files(s.data, copy / "data.raw")
+        if exercise is not None:
+            exercise(s, copy)
+            return {HOME_SETUP_CHECKS[0]: True}
         exercise_home_search_seeded_files(s, copy, (DIRECTORY, f"{QUERY}.txt"), control=control)
     scenario = "home-search-control" if control else "home-search-setup"
     return dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True)
@@ -2612,6 +2656,14 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
 
 def home_search_control(s: Scenario) -> dict[str, bool]:
     return home_search_setup(s, control=True)
+
+
+def home_search_refusals(s: Scenario) -> dict[str, bool]:
+    from home_search_denials import exercise
+
+    # Every step raises on a mismatch, so returning means that all were seen.
+    home_search_setup(s, exercise=exercise)
+    return dict.fromkeys(HOME_PUBLIC_CHECKS["home-search-refusals"], True)
 
 
 POINTER_SIGN_OUT_CHECK = "Pointer Sign out returned to Unlock"
@@ -2661,6 +2713,7 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "pointer-sign-out": pointer_sign_out,
     "home-search-setup": home_search_setup,
     "home-search-control": home_search_control,
+    "home-search-refusals": home_search_refusals,
     "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
     "files-search-consent": files_search_consent,
     "files-search-consent-reboot": files_search_consent_reboot,
@@ -2914,14 +2967,17 @@ def home_public_result(scenario: str, expected_source: str, result: dict) -> dic
     manifest = recorded.get("Home search manifest sha256") if isinstance(recorded, dict) else None
     kernel = artifacts.get("kernel.bzImage") if isinstance(artifacts, dict) else None
     public["locale"] = "en"
+    if scenario in HOME_PUBLIC_NOT_COVERED:
+        public["not_covered"] = list(HOME_PUBLIC_NOT_COVERED[scenario])
     public["passed"] = (public["passed"] and result.get("locale") == "en"
                         and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                                 for value in (manifest, kernel)))
-    if scenario == "home-search-setup":
-        media = recorded.get("Home search after relogin reboot media") if isinstance(recorded, dict) else None
+    if scenario in HOME_REBOOT_MEDIA:
+        recorded_name, public_name = HOME_REBOOT_MEDIA[scenario]
+        media = recorded.get(recorded_name) if isinstance(recorded, dict) else None
         public["passed"] = public["passed"] and media == ["system", "data"]
         if public["passed"]:
-            public["after_relogin_media"] = media
+            public[public_name] = media
     if public["passed"]:
         public.update(home_manifest_sha256=manifest, kernel_sha256=kernel)
     return public

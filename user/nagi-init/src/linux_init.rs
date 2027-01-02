@@ -9673,8 +9673,28 @@ mod linux_x86_64_process {
                 feature = "system-service-readiness",
                 not(linux_dev_preview_smoke)
             ))]
+            let input_context_hint =
+                (endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel).then(|| {
+                    std::ffi::CString::new(format!(
+                        "{}=1",
+                        nagi_desktop_surface_contract::INPUT_CONTEXT_LAUNCH_ENV
+                    ))
+                    .expect("fixed surface capability contains no NUL")
+                });
+            #[cfg(all(
+                nagi_release_build,
+                linux_boot_owner_registration,
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime,
+                feature = "desktop-login",
+                feature = "system-service-readiness",
+                not(linux_dev_preview_smoke)
+            ))]
             let envp = [
                 wheel_hint
+                    .as_ref()
+                    .map_or(ptr::null(), |hint| hint.as_ptr()),
+                input_context_hint
                     .as_ref()
                     .map_or(ptr::null(), |hint| hint.as_ptr()),
                 ptr::null(),
@@ -12759,7 +12779,7 @@ impl InitBackend for UnconnectedBackend {
                                         );
                                         BackendError::Unavailable
                                     })?;
-                                    let (app_owner, app_persistence) =
+                                    let packages =
                                         linux_task24_endpoint_launch::restore_release_system_packages(
                                             product_key,
                                             system,
@@ -12771,8 +12791,8 @@ impl InitBackend for UnconnectedBackend {
                                             );
                                         })?;
                                     let login = linux_task24_endpoint_launch::VerifiedLoginChild::load_release(
-                                        &app_owner,
-                                        &app_persistence,
+                                        &packages.system,
+                                        &packages.system_store,
                                     )?;
                                     linux_task24_endpoint_launch::run_release_login(
                                         &authenticated,
@@ -12785,7 +12805,7 @@ impl InitBackend for UnconnectedBackend {
                                         pending_identity
                                             .as_ref()
                                             .ok_or(BackendError::Unavailable)?,
-                                        &app_persistence,
+                                        &packages,
                                         &mut data.storage,
                                         &mut self.startup_stop,
                                         #[cfg(nagi_dev_local_ai)]

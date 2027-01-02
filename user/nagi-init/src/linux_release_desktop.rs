@@ -85,6 +85,20 @@ fn serve_app_saves(serve: impl FnOnce()) {
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
+#[derive(Clone, Copy)]
+struct SurfaceDispatchInput {
+    kind: SurfaceInputKind,
+    input_monotonic_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct DisplayedSurfaceFrame {
+    width: u16,
+    height: u16,
+    frame_id: u64,
+    displayed_monotonic_ns: Option<u64>,
+}
+
 #[cfg(nagi_dev_servo_media)]
 #[path = "linux_release_desktop_servo.rs"]
 mod development_servo;
@@ -211,8 +225,7 @@ pub(super) fn run(
     boot: &AuthenticatedBootService<'_>,
     authority: &BootLoginIssuer<'_>,
     login_lease: super::pid1_live_peer_supplier::SessionLease,
-    packages: &PackageServiceSessionOwner<'_>,
-    blobs: &dyn InstalledPackageBlobStore,
+    release: &super::linux_task24_endpoint_launch::ReleasePackages<'_>,
     storage: &mut AppStorageOwners,
     #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
         &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
@@ -270,9 +283,13 @@ pub(super) fn run(
         let sample_session = authority
             .desktop_session_revalidation(login_lease)
             .map_err(|_| BackendError::Revoked)?;
-        if let Err(error) =
-            run_development_sdk_sample(&mut children, packages, blobs, sample_session, locale)
-        {
+        if let Err(error) = run_development_sdk_sample(
+            &mut children,
+            &release.installed,
+            &release.installed_store,
+            sample_session,
+            locale,
+        ) {
             if children.active_len() != 0 {
                 fence_app_cleanup(console, false, children);
             }
@@ -322,7 +339,7 @@ pub(super) fn run(
                 DesktopInput::SyncLost => ShellAction::Redraw,
                 DesktopInput::Key(event) => {
                     let key_action = desktop
-                        .with_live_session_effect(|_| model.on_key(event))
+                        .with_live_session_effect(|_| model.on_key(event.event))
                         .map_err(|_| release_login_revoked("desktop_input", "session"))?;
                     if key_action == ShellAction::Ignored {
                         pointer_action
@@ -394,8 +411,8 @@ pub(super) fn run(
                             &desktop,
                             authority,
                             login_lease,
-                            packages,
-                            blobs,
+                            &release.system,
+                            &release.system_store,
                             storage,
                             model.locale(),
                             &mut children,
@@ -802,6 +819,11 @@ fn launch(
     let mut home_notes = None;
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
     let mut home_files = None;
+    #[cfg(all(
+        feature = "linux-home-app",
+        any(feature = "linux-notes-app", feature = "linux-files-app")
+    ))]
+    let mut home_policy = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
     #[cfg(feature = "linux-settings-surface")]
@@ -956,6 +978,12 @@ fn launch(
         }
         #[cfg(feature = "linux-home-app")]
         AppId::Home => {
+            #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+            {
+                home_policy = authority
+                    .request_permission_policy(login_lease, storage)
+                    .ok();
+            }
             #[cfg(feature = "linux-files-app")]
             if home_search_consent.allows(nagi_home_owner_channel::SearchTarget::Files) {
                 home_files = authority.request_files_root(login_lease, storage).ok();
@@ -1320,6 +1348,11 @@ fn launch(
     let settings_broker = ();
     #[cfg(feature = "linux-home-app")]
     let home_choice = Arc::new(home_owner::choice::Choice::new());
+    #[cfg(all(
+        feature = "linux-home-app",
+        any(feature = "linux-notes-app", feature = "linux-files-app")
+    ))]
+    let home_denials = Arc::new(home_owner::denials::SavedDenials::new(home_policy));
     #[cfg(feature = "linux-home-app")]
     let home_record = home_broker_input.as_ref().map(|(record, _)| *record);
     #[cfg(feature = "linux-home-app")]
@@ -1354,6 +1387,8 @@ fn launch(
                 home_files,
                 #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
                 Arc::clone(&home_search_consent),
+                #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+                Arc::clone(&home_denials),
             ) {
                 Ok(broker) => (Some(broker), None),
                 Err(owner) => {
@@ -1411,11 +1446,11 @@ fn launch(
     };
     #[cfg(not(feature = "linux-notes-app"))]
     let notes_broker = ();
-    let (input_tx, inputs) = mpsc::sync_channel(16);
+    let (input_tx, inputs) = mpsc::sync_channel::<SurfaceDispatchInput>(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
-    let displayed_bounds = Arc::new(Mutex::new(None));
-    let worker_bounds = Arc::clone(&displayed_bounds);
+    let displayed_frame_state = Arc::new(Mutex::new(None));
+    let worker_displayed_frame_state = Arc::clone(&displayed_frame_state);
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     #[cfg(feature = "linux-files-app")]
@@ -1431,7 +1466,7 @@ fn launch(
                         &worker_session,
                         inputs,
                         &worker_frames,
-                        &worker_bounds,
+                        &worker_displayed_frame_state,
                     ));
                 }
             })
@@ -1517,7 +1552,7 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
-    let mut pointer_pending = VecDeque::new();
+    let mut pointer_pending: VecDeque<SurfaceDispatchInput> = VecDeque::new();
     let mut close_deadline = None;
     #[cfg(all(
         feature = "linux-home-app",
@@ -1614,13 +1649,14 @@ fn launch(
                 return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
             };
             {
-                // Publish the dimensions in the same critical section as the
-                // visible update. The worker routes raw pointer reports under
-                // this lock immediately before its nonblocking send.
-                let Ok(mut bounds) = displayed_bounds.lock() else {
+                // Publish frame identity and dimensions only after the
+                // framebuffer commit succeeded. Input is dispatched under
+                // this same lock so its context names the actually visible
+                // frame rather than the latest received app frame.
+                let Ok(mut displayed) = displayed_frame_state.lock() else {
                     return false;
                 };
-                *bounds = None;
+                *displayed = None;
                 if present_frame(
                     console,
                     desktop,
@@ -1634,7 +1670,12 @@ fn launch(
                 {
                     return false;
                 }
-                *bounds = Some((frame.width, frame.height));
+                *displayed = Some(DisplayedSurfaceFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    frame_id: frame.frame_id,
+                    displayed_monotonic_ns: monotonic_clock_ns(),
+                });
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
@@ -1718,7 +1759,9 @@ fn launch(
                     prompt.deadline,
                     &mut owner_live,
                 );
-                let _ = prompt.answer.try_send(matches!(decision, Ok(true)));
+                let _ = prompt
+                    .answer
+                    .try_send(matches!(decision, Ok(files_confirmation::Choice::Confirm)));
                 key_input.reset_after_sync_loss();
                 reset_pointer_route(pointer);
                 if decision.is_err()
@@ -1752,7 +1795,7 @@ fn launch(
                     Instant::now() + Duration::from_secs(30),
                     &mut owner_live,
                 ) {
-                    Ok(allow) => allow,
+                    Ok(choice) => choice == files_confirmation::Choice::Confirm,
                     Err(_) => {
                         consent.dismiss();
                         break;
@@ -1792,7 +1835,16 @@ fn launch(
             if let (Some(device), Some(_)) = (pointer.as_mut(), displayed_frame.as_ref()) {
                 match device.read_report() {
                     Ok(Some(report)) => {
-                        pointer_pending.extend(report.events);
+                        pointer_pending.extend(
+                            report
+                                .events
+                                .into_iter()
+                                .zip(report.event_monotonic_ns)
+                                .map(|(kind, input_monotonic_ns)| SurfaceDispatchInput {
+                                    kind,
+                                    input_monotonic_ns,
+                                }),
+                        );
                         report.reset
                     }
                     Ok(None) => false,
@@ -1832,7 +1884,7 @@ fn launch(
                     DesktopInput::Other => worker::KeyRecord::Other,
                     #[cfg(linux_dev_terminal_session_end)]
                     DesktopInput::Key(event)
-                        if test_revocation.takes_key(event.code, event.value == 1) =>
+                        if test_revocation.takes_key(event.event.code, event.event.value == 1) =>
                     {
                         worker::KeyRecord::Quiet
                     }
@@ -1844,15 +1896,15 @@ fn launch(
                     DesktopInput::Key(event)
                         if app == AppId::Home
                             && matches!(
-                                event.code,
+                                event.event.code,
                                 HOME_NOTES_PERMISSION_KEY | HOME_FILES_PERMISSION_KEY
                             ) =>
                     {
                         home_search_prompt = home_search_permission_key(
                             app,
                             displayed_frame.is_some(),
-                            event.code,
-                            event.value,
+                            event.event.code,
+                            event.event.value,
                         );
                         if home_search_prompt.is_some() {
                             worker::KeyRecord::Quiet
@@ -1864,8 +1916,9 @@ fn launch(
                         app,
                         displayed_frame.is_some(),
                         worker::AppKey {
-                            code: event.code,
-                            pressed: event.value == 1,
+                            code: event.event.code,
+                            pressed: event.event.value == 1,
+                            monotonic_ns: event.monotonic_ns,
                         },
                     ),
                     DesktopInput::SyncLost => worker::KeyRecord::SyncLost,
@@ -1878,51 +1931,85 @@ fn launch(
             feature = "linux-files-app"
         ))]
         if let Some(target) = home_search_prompt {
-            let revoking = home_search_consent.allows(target);
+            let prompt = HomeSearchPrompt::select(
+                home_denials.saved(target),
+                home_search_consent.allows(target),
+            );
             if let (Some(frame), Some(record)) = (&displayed_frame, &home_record) {
+                use files_confirmation::Choice;
                 use home_owner::grants::launch_may_request_resource_search;
 
-                if revoking || launch_may_request_resource_search(record) {
+                let admitted = || !prompt.loosens() || launch_may_request_resource_search(record);
+                if admitted() {
                     let mut owner_live = || login_live() && surface_live();
-                    let decision = observe_files_confirmation(
-                        console,
-                        desktop,
-                        locale,
-                        pointer,
-                        &confirmation_session,
-                        FilesConfirmation::HomeSearch { target, revoking },
-                        Instant::now() + Duration::from_secs(30),
-                        &mut owner_live,
-                    );
+                    let mut ask = |prompt, owner_live: &mut dyn FnMut() -> bool| {
+                        observe_files_confirmation(
+                            console,
+                            desktop,
+                            locale,
+                            pointer,
+                            &confirmation_session,
+                            FilesConfirmation::HomeSearch { target, prompt },
+                            Instant::now() + Duration::from_secs(30),
+                            &mut || owner_live(),
+                        )
+                    };
+                    let mut decision = ask(prompt, &mut owner_live);
+                    let mut change = None;
+                    if matches!(decision, Ok(Choice::Confirm | Choice::AlwaysDeny))
+                        && owner_live()
+                        && confirmation_session.check_live().is_ok()
+                        && admitted()
+                    {
+                        let saved = match (prompt, &decision) {
+                            (_, Ok(Choice::AlwaysDeny)) => {
+                                // Saved before Home is retired, so a failure
+                                // there cannot lose the user's refusal.
+                                change = (prompt == HomeSearchPrompt::Revoke).then_some(false);
+                                home_choice.cancel();
+                                // The refusal holds while a failure is shown. Home
+                                // stays open for that notice and is retired after it.
+                                home_search_consent.refuse(target, || home_denials.deny(target))
+                            }
+                            (HomeSearchPrompt::LiftDenial, _) => {
+                                // Lifting must never bring back an allow that
+                                // this Session still held.
+                                home_search_consent.set(target, false);
+                                home_denials.lift(target)
+                            }
+                            _ => {
+                                change = Some(prompt == HomeSearchPrompt::Allow);
+                                true
+                            }
+                        };
+                        if !saved {
+                            decision = ask(HomeSearchPrompt::NotSaved, &mut owner_live);
+                        }
+                    }
                     key_input.reset_after_sync_loss();
                     reset_pointer_route(pointer);
-                    match decision {
-                        Ok(true)
-                            if login_live()
-                                && surface_live()
-                                && confirmation_session.check_live().is_ok()
-                                && (revoking || launch_may_request_resource_search(record)) =>
-                        {
-                            // Stop deliveries immediately. The decision itself is recorded
-                            // only after the old broker and displayed surface are gone.
-                            pending_home_search_permission = Some((target, !revoking));
-                            home_choice.cancel();
-                            if let Some(broker) = &home_broker {
-                                broker.stop();
-                            }
-                            break;
+                    if let Some(allow) = change {
+                        // Stop deliveries immediately. The decision itself is recorded
+                        // only after the old broker and displayed surface are gone.
+                        pending_home_search_permission = Some((target, allow));
+                        home_choice.cancel();
+                        if let Some(broker) = &home_broker {
+                            broker.stop();
                         }
-                        Ok(_)
-                            if present_frame(
-                                console,
-                                desktop,
-                                frame,
-                                &mut login_live,
-                                &mut surface_live,
-                                home_notifications.map(|source| (&notice, source)),
-                            )
-                            .is_ok() => {}
-                        _ => break,
+                        break;
+                    }
+                    if decision.is_err()
+                        || present_frame(
+                            console,
+                            desktop,
+                            frame,
+                            &mut login_live,
+                            &mut surface_live,
+                            home_notifications.map(|source| (&notice, source)),
+                        )
+                        .is_err()
+                    {
+                        break;
                     }
                 }
             }
@@ -2654,20 +2741,39 @@ impl AppPointerRoute {
 }
 
 fn send_app_key(
-    sender: &mpsc::SyncSender<SurfaceInputKind>,
+    sender: &mpsc::SyncSender<SurfaceDispatchInput>,
     key: worker::AppKey,
-) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
-    let event = SurfaceInputKind::Key {
-        code: key.code,
-        pressed: key.pressed,
+) -> Result<bool, mpsc::SendError<SurfaceDispatchInput>> {
+    let input = SurfaceDispatchInput {
+        kind: SurfaceInputKind::Key {
+            code: key.code,
+            pressed: key.pressed,
+        },
+        input_monotonic_ns: key.monotonic_ns,
     };
-    Ok(worker::flush_input(&mut Some(event), sender)?.is_some())
+    Ok(worker::flush_input(&mut Some(input), sender)?.is_some())
+}
+
+fn monotonic_clock_ns() -> Option<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: clock_gettime initializes the timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let time = unsafe { time.assume_init() };
+    if time.tv_sec < 0 || !(0..1_000_000_000).contains(&time.tv_nsec) {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
 fn flush_pointer(
-    events: &mut VecDeque<SurfaceInputKind>,
-    sender: &mpsc::SyncSender<SurfaceInputKind>,
-) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
+    events: &mut VecDeque<SurfaceDispatchInput>,
+    sender: &mpsc::SyncSender<SurfaceDispatchInput>,
+) -> Result<bool, mpsc::SendError<SurfaceDispatchInput>> {
     while let Some(event) = events.front().copied() {
         if worker::flush_input(&mut Some(event), sender)?.is_none() {
             return Ok(false);
@@ -2681,9 +2787,9 @@ fn surface_worker(
     mut server: SurfaceServer,
     observer: Arc<UnixStream>,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
-    input: Receiver<SurfaceInputKind>,
+    input: Receiver<SurfaceDispatchInput>,
     frames: &worker::LatestFrame<SurfaceFrame>,
-    displayed_bounds: &Mutex<Option<(u16, u16)>>,
+    displayed_frame_state: &Mutex<Option<DisplayedSurfaceFrame>>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
     let _terminal = worker::LatestFrameTerminalGuard::new(frames);
     let outcome = (|| {
@@ -2696,8 +2802,8 @@ fn surface_worker(
         let mut pointer_route = AppPointerRoute::default();
         while !frames.is_terminal() && session.check_live().is_ok() {
             match input.try_recv() {
-                Ok(event) => {
-                    let bounds = displayed_bounds
+                Ok(input) => {
+                    let displayed = displayed_frame_state
                         .lock()
                         .map_err(|_| BackendError::Unavailable)?;
                     // The worker owns all reads and writes on this endpoint.
@@ -2707,10 +2813,23 @@ fn surface_worker(
                         session.with_live_session_effect(|| {
                             frames
                                 .dispatch_if_current(|| {
-                                    let Some(event) = pointer_route.route(event, *bounds) else {
+                                    let bounds =
+                                        displayed.as_ref().map(|frame| (frame.width, frame.height));
+                                    let Some(event) = pointer_route.route(input.kind, bounds)
+                                    else {
                                         return Ok(false);
                                     };
-                                    server.dispatch_input(InputSecurityMode::Ordinary, event)
+                                    let presented = displayed.as_ref().and_then(|frame| {
+                                        frame
+                                            .displayed_monotonic_ns
+                                            .map(|at| (frame.frame_id, Some(at)))
+                                    });
+                                    server.dispatch_input_with_context(
+                                        InputSecurityMode::Ordinary,
+                                        event,
+                                        input.input_monotonic_ns,
+                                        presented,
+                                    )
                                 })
                                 .unwrap_or(Ok(false))
                         })
@@ -2933,6 +3052,70 @@ fn paint_application_frame(
 const FILES_SEARCH_DENY: crate::ui::Rect = crate::ui::Rect::new(28, 105, 116, 24);
 #[cfg(feature = "linux-files-app")]
 const FILES_SEARCH_ALLOW: crate::ui::Rect = crate::ui::Rect::new(156, 105, 116, 24);
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+const HOME_SEARCH_ALWAYS_DENY: crate::ui::Rect = crate::ui::Rect::new(28, 137, 244, 24);
+
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+/// What Desktop asks about one Home search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HomeSearchPrompt {
+    Allow,
+    Revoke,
+    /// The user saved a refusal. Undoing it only brings `Allow` back.
+    LiftDenial,
+    /// The saved choices cannot be read, so the search is refused.
+    Unreadable,
+    /// The last choice was not confirmed as saved.
+    NotSaved,
+}
+
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+impl HomeSearchPrompt {
+    /// `denied` is the saved state, `None` when it cannot be read.
+    fn select(denied: Option<bool>, allowed: bool) -> Self {
+        match (denied, allowed) {
+            (None, _) => Self::Unreadable,
+            (Some(true), _) => Self::LiftDenial,
+            (Some(false), true) => Self::Revoke,
+            (Some(false), false) => Self::Allow,
+        }
+    }
+
+    /// Whether confirming it could lead to more access, which needs the live
+    /// launch to hold the declared capability.
+    fn loosens(self) -> bool {
+        matches!(self, Self::Allow | Self::LiftDenial)
+    }
+
+    fn choices(self) -> &'static [files_confirmation::Choice] {
+        use files_confirmation::Choice::{AlwaysDeny, Confirm, Deny};
+        match self {
+            Self::Allow | Self::Revoke => &[Deny, Confirm, AlwaysDeny],
+            Self::LiftDenial => &[Deny, Confirm],
+            Self::Unreadable | Self::NotSaved => &[Deny],
+        }
+    }
+
+    fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Revoke => "consent.home_notes.revoke",
+            Self::LiftDenial => "consent.home_search.lift",
+            _ => "consent.dialog.allow_once",
+        }
+    }
+}
 
 #[cfg(feature = "linux-files-app")]
 enum FilesConfirmation<'a> {
@@ -2944,7 +3127,7 @@ enum FilesConfirmation<'a> {
     ))]
     HomeSearch {
         target: nagi_home_owner_channel::SearchTarget,
-        revoking: bool,
+        prompt: HomeSearchPrompt,
     },
     Delete(&'a str),
 }
@@ -2961,6 +3144,7 @@ impl FilesConfirmation<'_> {
                 Choice::Previous => 90,
                 Choice::Next => 164,
                 Choice::Confirm => 238,
+                Choice::AlwaysDeny => unreachable!("paginated confirmation"),
             };
             return Rect::new(x, 163, 66, 24);
         }
@@ -2979,9 +3163,17 @@ impl FilesConfirmation<'_> {
                 feature = "linux-files-app"
             ))]
             (Self::HomeSearch { .. }, Choice::Confirm) => FILES_SEARCH_ALLOW,
+            #[cfg(all(
+                feature = "linux-home-app",
+                feature = "linux-notes-app",
+                feature = "linux-files-app"
+            ))]
+            (Self::HomeSearch { .. }, Choice::AlwaysDeny) => HOME_SEARCH_ALWAYS_DENY,
             (Self::Delete(_), Choice::Deny) => Rect::new(28, 163, 116, 24),
             (Self::Delete(_), Choice::Confirm) => Rect::new(156, 163, 116, 24),
-            (_, Choice::Previous | Choice::Next) => unreachable!("single-page confirmation"),
+            (_, Choice::AlwaysDeny | Choice::Previous | Choice::Next) => {
+                unreachable!("choice not offered by this confirmation")
+            }
         }
     }
 }
@@ -3028,15 +3220,15 @@ fn observe_files_confirmation(
     confirmation: FilesConfirmation<'_>,
     deadline: Instant,
     owner_live: &mut impl FnMut() -> bool,
-) -> Result<bool, BackendError> {
+) -> Result<files_confirmation::Choice, BackendError> {
     use files_confirmation::{Choice, ConfirmationInput, ConfirmationPages, InputResult};
 
     let mut input = ConfirmationInput::default();
     let mut pointer_position = None;
     if Instant::now() >= deadline {
-        return Ok(false);
+        return Ok(Choice::Deny);
     }
-    let rows = match confirmation {
+    let rows = match &confirmation {
         FilesConfirmation::Search => Vec::new(),
         #[cfg(all(
             feature = "linux-home-app",
@@ -3046,12 +3238,20 @@ fn observe_files_confirmation(
         FilesConfirmation::HomeSearch { .. } => Vec::new(),
         FilesConfirmation::Delete(label) => {
             if label.chars().any(char::is_control) {
-                return Ok(false);
+                return Ok(Choice::Deny);
             }
             files_confirmation_lines(label)
         }
     };
-    let mut pages = ConfirmationPages::new(rows.len());
+    let mut pages = match &confirmation {
+        #[cfg(all(
+            feature = "linux-home-app",
+            feature = "linux-notes-app",
+            feature = "linux-files-app"
+        ))]
+        FilesConfirmation::HomeSearch { prompt, .. } => ConfirmationPages::single(prompt.choices()),
+        _ => ConfirmationPages::new(rows.len()),
+    };
     render_files_confirmation(
         console,
         desktop,
@@ -3064,7 +3264,7 @@ fn observe_files_confirmation(
         owner_live,
     )?;
     if !admit_files_confirmation_input(console, pointer) {
-        return Ok(false);
+        return Ok(Choice::Deny);
     }
 
     let still_live = |owner_live: &mut dyn FnMut() -> bool| {
@@ -3099,7 +3299,11 @@ fn observe_files_confirmation(
                         if let InputResult::Answer(choice) = input.pointer(pressed, hit) {
                             match pages.choose(choice) {
                                 InputResult::Answer(answer) => {
-                                    return Ok(answer == Choice::Confirm && still_live(owner_live));
+                                    return Ok(if still_live(owner_live) {
+                                        answer
+                                    } else {
+                                        Choice::Deny
+                                    });
                                 }
                                 InputResult::Redraw => {
                                     page_changed = true;
@@ -3112,18 +3316,22 @@ fn observe_files_confirmation(
                     }
                 }
                 Ok(None) => {}
-                Ok(Some(_)) | Err(_) => return Ok(false),
+                Ok(Some(_)) | Err(_) => return Ok(Choice::Deny),
             }
         }
         // Present any new page before accepting additional keyboard input.
         if !page_changed {
             match console.next_desktop_input(Duration::from_millis(10)) {
                 Ok(DesktopInput::Key(event)) => {
-                    let result = input.key(event.code, event.value, pages.choices());
+                    let result = input.key(event.event.code, event.event.value, pages.choices());
                     match result {
                         InputResult::Answer(choice) => match pages.choose(choice) {
                             InputResult::Answer(answer) => {
-                                return Ok(answer == Choice::Confirm && still_live(owner_live));
+                                return Ok(if still_live(owner_live) {
+                                    answer
+                                } else {
+                                    Choice::Deny
+                                });
                             }
                             InputResult::Redraw => {
                                 page_changed = true;
@@ -3135,7 +3343,7 @@ fn observe_files_confirmation(
                     }
                 }
                 Ok(DesktopInput::Idle | DesktopInput::Other) => {}
-                Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
+                Ok(DesktopInput::SyncLost) | Err(_) => return Ok(Choice::Deny),
             }
         }
         if page_changed {
@@ -3155,10 +3363,10 @@ fn observe_files_confirmation(
             )?;
         }
         if page_changed && !admit_files_confirmation_input(console, pointer) {
-            return Ok(false);
+            return Ok(Choice::Deny);
         }
     }
-    Ok(false)
+    Ok(Choice::Deny)
 }
 
 #[cfg(feature = "linux-files-app")]
@@ -3183,21 +3391,58 @@ fn admit_files_confirmation_input(
 ))]
 fn home_search_permission_lines(
     target: nagi_home_owner_channel::SearchTarget,
-    revoking: bool,
+    prompt: HomeSearchPrompt,
 ) -> [(i32, Option<&'static str>); 4] {
-    use nagi_home_owner_channel::SearchTarget;
+    use nagi_home_owner_channel::SearchTarget::{Files, Notes};
+    use HomeSearchPrompt::{Allow, LiftDenial, NotSaved, Revoke, Unreadable};
 
-    let prompt = match (target, revoking) {
-        (SearchTarget::Files, false) => "consent.home_files.allow_prompt",
-        (SearchTarget::Files, true) => "consent.home_files.revoke_prompt",
-        (SearchTarget::Notes, false) => "consent.home_notes.allow_prompt",
-        (SearchTarget::Notes, true) => "consent.home_notes.revoke_prompt",
+    let (question, detail, effect) = match (prompt, target) {
+        (Allow, Files) => (
+            "consent.home_files.allow_prompt",
+            Some("consent.home_notes.duration"),
+            "consent.home_notes.reopen",
+        ),
+        (Allow, Notes) => (
+            "consent.home_notes.allow_prompt",
+            Some("consent.home_notes.duration"),
+            "consent.home_notes.reopen",
+        ),
+        (Revoke, Files) => (
+            "consent.home_files.revoke_prompt",
+            None,
+            "consent.home_notes.reopen",
+        ),
+        (Revoke, Notes) => (
+            "consent.home_notes.revoke_prompt",
+            None,
+            "consent.home_notes.reopen",
+        ),
+        (LiftDenial, Files) => (
+            "consent.home_files.lift_prompt",
+            Some("consent.home_search.saved"),
+            "consent.home_search.lift_effect",
+        ),
+        (LiftDenial, Notes) => (
+            "consent.home_notes.lift_prompt",
+            Some("consent.home_search.saved"),
+            "consent.home_search.lift_effect",
+        ),
+        (Unreadable, _) => (
+            "consent.home_search.unreadable",
+            None,
+            "consent.home_search.unavailable",
+        ),
+        (NotSaved, _) => (
+            "consent.home_search.not_saved",
+            None,
+            "consent.home_search.unavailable",
+        ),
     };
     [
         (29, Some("consent.dialog.title")),
-        (49, Some(prompt)),
-        (65, (!revoking).then_some("consent.home_notes.duration")),
-        (81, Some("consent.home_notes.reopen")),
+        (49, Some(question)),
+        (65, detail),
+        (81, Some(effect)),
     ]
 }
 
@@ -3255,19 +3500,14 @@ fn render_files_confirmation(
                 feature = "linux-notes-app",
                 feature = "linux-files-app"
             ))]
-            FilesConfirmation::HomeSearch { target, revoking } => {
-                for (y, key) in home_search_permission_lines(*target, *revoking) {
+            FilesConfirmation::HomeSearch { target, prompt } => {
+                for (y, key) in home_search_permission_lines(*target, *prompt) {
                     if let Some(key) = key {
                         let line = nagi_localization::text(locale, key);
                         painter.text(28, y, line.as_bytes(), pixel(ColorRole::TextPrimary));
                     }
                 }
-                let label = if *revoking {
-                    "consent.home_notes.revoke"
-                } else {
-                    "consent.dialog.allow_once"
-                };
-                nagi_localization::text(locale, label)
+                nagi_localization::text(locale, prompt.confirm_label())
             }
             FilesConfirmation::Delete(_) => {
                 let caption = files_label(
@@ -3309,6 +3549,9 @@ fn render_files_confirmation(
                     nagi_localization::text(locale, "consent.home_notes.cancel")
                 }
                 Choice::Deny => nagi_localization::text(locale, "consent.dialog.deny"),
+                Choice::AlwaysDeny => {
+                    nagi_localization::text(locale, "consent.home_search.deny_always")
+                }
                 Choice::Confirm => confirm_label,
                 Choice::Previous => files_label("files.pointer.previous_page", "Prev"),
                 Choice::Next => files_label("files.pointer.next_page", "Next"),
@@ -3342,7 +3585,7 @@ fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {
 mod tests {
     use super::{
         commit_prepared_desktop_frame, escape_closes_application, painter_pixel_from_rgba,
-        BackendError,
+        BackendError, SurfaceDispatchInput,
     };
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
@@ -3363,6 +3606,7 @@ mod tests {
         };
         let report = |reset| pointer::Report {
             events: vec![press, SurfaceInputKind::PointerMotion { x: 100, y: 100 }],
+            event_monotonic_ns: vec![None, None],
             reset,
         };
 
@@ -3456,7 +3700,12 @@ mod tests {
             code: 7,
             pressed: true,
         };
-        sender.try_send(fill).unwrap();
+        sender
+            .try_send(SurfaceDispatchInput {
+                kind: fill,
+                input_monotonic_ns: None,
+            })
+            .unwrap();
         let stale_click = PointerButton {
             button: 1,
             pressed: true,
@@ -3469,16 +3718,25 @@ mod tests {
             horizontal: 0,
             vertical: -120,
         };
-        let mut pending = VecDeque::from([stale_click, stale_wheel]);
+        let mut pending = VecDeque::from([
+            SurfaceDispatchInput {
+                kind: stale_click,
+                input_monotonic_ns: None,
+            },
+            SurfaceDispatchInput {
+                kind: stale_wheel,
+                input_monotonic_ns: None,
+            },
+        ]);
         let mut route = AppPointerRoute::default();
         assert!(route.route(stale_click, Some((100, 50))).is_some());
         assert!(!flush_pointer(&mut pending, &sender).unwrap());
-        assert_eq!(receiver.recv().unwrap(), fill);
+        assert_eq!(receiver.recv().unwrap().kind, fill);
 
         let shrunk = Some((40, 15));
         for _ in 0..2 {
             flush_pointer(&mut pending, &sender).unwrap();
-            assert_eq!(route.route(receiver.recv().unwrap(), shrunk), None);
+            assert_eq!(route.route(receiver.recv().unwrap().kind, shrunk), None);
         }
         assert!(pending.is_empty());
         assert_eq!(
@@ -3769,21 +4027,27 @@ mod tests {
     ))]
     #[test]
     fn home_notes_permission_labels_fit_and_have_complete_glyphs() {
-        use super::{home_search_permission_lines, FILES_SEARCH_DENY};
+        use super::files_confirmation::Choice;
+        use super::HomeSearchPrompt::{self, Allow, LiftDenial, NotSaved, Revoke, Unreadable};
+        use super::{home_search_permission_lines, FILES_SEARCH_DENY, HOME_SEARCH_ALWAYS_DENY};
         use nagi_home_owner_channel::SearchTarget;
         use nagi_localization::{text, Locale};
 
         let mut labels = vec![
             ("consent.home_notes.cancel", 104),
-            ("consent.home_notes.revoke", 104),
-            ("consent.dialog.allow_once", 104),
+            (
+                "consent.home_search.deny_always",
+                HOME_SEARCH_ALWAYS_DENY.width - 12,
+            ),
         ];
-        for (target, revoking) in [SearchTarget::Files, SearchTarget::Notes]
+        let prompts = [Allow, Revoke, LiftDenial, Unreadable, NotSaved];
+        labels.extend(prompts.map(|prompt| (prompt.confirm_label(), 104)));
+        for (target, prompt) in [SearchTarget::Files, SearchTarget::Notes]
             .into_iter()
-            .flat_map(|target| [false, true].map(|revoking| (target, revoking)))
+            .flat_map(|target| prompts.map(|prompt| (target, prompt)))
         {
             let mut previous_row = None;
-            for (y, key) in home_search_permission_lines(target, revoking) {
+            for (y, key) in home_search_permission_lines(target, prompt) {
                 let Some(key) = key else { continue };
                 if let Some(previous) = previous_row {
                     assert!(y - previous >= 12);
@@ -3792,6 +4056,30 @@ mod tests {
                 previous_row = Some(y);
                 labels.push((key, 264));
             }
+        }
+
+        // A saved refusal wins over this Session's allow, and an unreadable one
+        // offers nothing to confirm. Only the two that could lead to more
+        // access need the launch's declared capability.
+        for (denied, allowed, expected) in [
+            (Some(false), false, Allow),
+            (Some(false), true, Revoke),
+            (Some(true), false, LiftDenial),
+            (Some(true), true, LiftDenial),
+            (None, false, Unreadable),
+            (None, true, Unreadable),
+        ] {
+            assert_eq!(HomeSearchPrompt::select(denied, allowed), expected);
+        }
+        for prompt in prompts {
+            let offers = |choice| prompt.choices().contains(&choice);
+            assert_eq!(prompt.choices()[0], Choice::Deny);
+            assert_eq!(offers(Choice::AlwaysDeny), matches!(prompt, Allow | Revoke));
+            assert_eq!(
+                offers(Choice::Confirm),
+                !matches!(prompt, Unreadable | NotSaved)
+            );
+            assert_eq!(prompt.loosens(), matches!(prompt, Allow | LiftDenial));
         }
 
         for locale in [Locale::EnUs, Locale::JaJp] {
@@ -3818,7 +4106,11 @@ mod tests {
     fn home_startup_keys_are_discarded_before_the_worker_can_receive_them() {
         use super::{app_key_record, worker};
 
-        let key = |code, pressed| worker::AppKey { code, pressed };
+        let key = |code, pressed| worker::AppKey {
+            code,
+            pressed,
+            monotonic_ns: None,
+        };
         let escape = key(libnagi::INPUT_KEY_ESCAPE, true);
         let down = key(libnagi::INPUT_KEY_DOWN, true);
         let enter = key(libnagi::INPUT_KEY_ENTER, true);

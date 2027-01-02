@@ -1,6 +1,7 @@
 //! Desktop owns one set of Home search decisions for each live Session.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use nagi_home_owner_channel::SearchTarget;
 
@@ -8,6 +9,8 @@ use nagi_home_owner_channel::SearchTarget;
 pub(in super::super) struct SearchConsent {
     files: AtomicBool,
     notes: AtomicBool,
+    /// Held while one search reply is checked and written.
+    delivery: Mutex<()>,
 }
 
 impl SearchConsent {
@@ -17,6 +20,31 @@ impl SearchConsent {
 
     pub(in super::super) fn set(&self, target: SearchTarget, allow: bool) {
         self.decision(target).store(allow, Ordering::Release);
+    }
+
+    /// The broker holds this from its last look at the consent until the reply
+    /// is written, so that a refusal never falls between the two. Do not wait
+    /// for Desktop while holding it.
+    pub(super) fn delivery(&self) -> MutexGuard<'_, ()> {
+        self.delivery.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The user's refusal holds from here on, whether or not `save` succeeds.
+    /// A reply that had already passed its last check is finished first; each
+    /// later one finds the consent gone. The broker's answer deadline bounds
+    /// that wait.
+    #[cfg_attr(
+        not(all(feature = "linux-notes-app", feature = "linux-files-app")),
+        allow(dead_code)
+    )]
+    pub(in super::super) fn refuse(
+        &self,
+        target: SearchTarget,
+        save: impl FnOnce() -> bool,
+    ) -> bool {
+        self.set(target, false);
+        drop(self.delivery());
+        save()
     }
 
     /// The old broker must stop publishing before the new decision takes
@@ -41,12 +69,48 @@ impl SearchConsent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::channel;
     use std::thread;
+
+    #[test]
+    fn a_refusal_waits_for_a_checked_reply_and_stops_the_next_one() {
+        let consent = SearchConsent::default();
+        let target = SearchTarget::Files;
+        consent.set(target, true);
+        let written = AtomicBool::new(false);
+        let (checked, was_checked) = channel();
+        thread::scope(|scope| {
+            let (consent, written) = (&consent, &written);
+            scope.spawn(move || {
+                let _delivery = consent.delivery();
+                assert!(consent.allows(target));
+                checked.send(()).unwrap();
+                // The refusal is made while this reply is being written.
+                while consent.allows(target) {
+                    thread::yield_now();
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+                written.store(true, Ordering::Release);
+            });
+            was_checked.recv().unwrap();
+            assert!(!consent.refuse(target, || {
+                assert!(written.load(Ordering::Acquire));
+                let _delivery = consent.delivery();
+                assert!(!consent.allows(target));
+                false
+            }));
+        });
+        assert!(!consent.allows(target));
+    }
+
+    /// CI selects Home owner tests by name, so a selected one runs this too.
+    pub(in super::super) fn check_refusal_order() {
+        a_refusal_waits_for_a_checked_reply_and_stops_the_next_one();
+    }
 
     #[test]
     fn an_in_flight_home_reply_finishes_before_the_permission_changes() {

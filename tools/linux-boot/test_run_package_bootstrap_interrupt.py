@@ -27,7 +27,7 @@ class PackageBootstrapInterruptRunnerTests(unittest.TestCase):
             [LOGIN_WITNESS.replace("a" * 64, "c" * 64)],
             [LOGIN_WITNESS.replace("b" * 64, "c" * 64)],
         ):
-            with self.subTest(lines=lines), self.assertRaisesRegex(DataError, "signed inventory"):
+            with self.subTest(lines=lines), self.assertRaisesRegex(DataError, "System inventory"):
                 runner.require_login_package_witness(lines, LOGIN_INVENTORY)
 
     def test_stopped_interrupt_is_observed_before_recovery_and_readback(self):
@@ -86,7 +86,7 @@ class PackageBootstrapInterruptRunnerTests(unittest.TestCase):
             )
             self.assertFalse(result["release_accepted"])
             self.assertTrue(result["same_data_inventory_preserved"])
-            self.assertTrue(result["login_used_recovered_package"])
+            self.assertTrue(result["login_used_system_package"])
 
     def test_contradictory_witness_cannot_cut_or_boot_recovery(self):
         with tempfile.TemporaryDirectory() as directory:

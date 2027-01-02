@@ -154,6 +154,11 @@ impl Localizer {
             "product.trash_back_hint",
             "product.restore_hint",
             "product.restore_rejected",
+            "product.previous_revision",
+            "product.restore_previous_confirm",
+            "product.revision_unavailable",
+            "product.restore_activity_unconfirmed",
+            "product.pointer_previous_revision",
             "product.title_field",
             "product.body_field",
         ]

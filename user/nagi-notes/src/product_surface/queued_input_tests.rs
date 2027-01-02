@@ -246,7 +246,7 @@ fn desktop_with_paused_autosave(
     let before_edit = Instant::now();
     let starting = thread::spawn(move || desktop(stream));
     let session = thread::spawn(move || {
-        run_surface_session(app, LOCALES[0], Some(store), None, || before_edit)
+        run_surface_session(app, LOCALES[0], Some(store), None, None, || before_edit)
     });
     (starting.join().unwrap(), session)
 }
@@ -291,16 +291,20 @@ fn queued(view: &mut NotesProductView, codes: &[u16]) -> Vec<Option<String>> {
                 sequence: 1,
                 kind,
             };
-            sender.send(Ok(Some(event))).unwrap();
+            sender
+                .send(Ok(Some(super::received_input_without_context(event))))
+                .unwrap();
         }
     }
     sender.send(Ok(None)).unwrap();
     let mut frames = Vec::new();
+    let mut frame_id = 0;
     drive_surface(view, &events, Instant::now, |view| {
+        frame_id += 1;
         show(view, SIZE);
         let body = view.body_draft.as_ref().map(|(_, text)| text.clone());
         frames.push(view.title_draft.clone().or(body));
-        Ok(())
+        Ok(frame_id)
     })
     .unwrap();
     frames

@@ -7,13 +7,14 @@ use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_model::ObjectId;
 
 use super::super::notes_owner::HomeNotesSearch;
-use super::{consent::SearchConsent, grants, ResourceResult};
+use super::{consent::SearchConsent, denials::SavedDenials, grants, ResourceResult};
 
 pub(super) struct NotesSearch {
     notes: HomeNotesSearch,
     launch: LaunchRecord,
     session: Arc<SessionLeaseRevalidationHandle>,
     consent: Arc<SearchConsent>,
+    denials: Arc<SavedDenials>,
 }
 
 impl NotesSearch {
@@ -22,12 +23,14 @@ impl NotesSearch {
         launch: LaunchRecord,
         session: Arc<SessionLeaseRevalidationHandle>,
         consent: Arc<SearchConsent>,
+        denials: Arc<SavedDenials>,
     ) -> Self {
         Self {
             notes,
             launch,
             session,
             consent,
+            denials,
         }
     }
 
@@ -35,6 +38,7 @@ impl NotesSearch {
         self.consent.allows(SearchTarget::Notes)
             && grants::launch_may_request_resource_search(&self.launch)
             && self.session.check_live().is_ok()
+            && self.denials.permits(SearchTarget::Notes)
     }
 
     pub(super) fn lookup(&self, text: &str, cancelled: &AtomicBool, result: &mut ResourceResult) {

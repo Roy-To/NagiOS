@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 from activity_notes_readback import (
-    ACTIVITY_MAGIC, ACTIVITY_ROW, ActivityReference, notes_activity_observations,
-    read_activity_and_notes, read_activity_reference,
+    ACTIVITY_ACTION_MAGIC, ACTIVITY_MAGIC, ACTIVITY_ROW, ActivityReference,
+    notes_activity_observations, read_activity_and_notes, read_activity_reference,
 )
 from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 from test_run_main_audit_checks import profile_record
@@ -59,9 +59,22 @@ class ActivityReadbackTests(unittest.TestCase):
             self.assertEqual(changed.notes_target, reference.notes_target)
             self.assertNotEqual(changed, reference)
 
+            snapshot.write_bytes(store(ACTIVITY_ACTION_MAGIC + first + b"\x00" + latest + b"\x01"))
+            upgraded = read_activity_reference(profile)
+            self.assertEqual((upgraded.event_id, upgraded.notes_target), (1, "000000000000000b"))
+            self.assertNotEqual(upgraded.snapshot_digest, reference.snapshot_digest)
+            snapshot.write_bytes(store(ACTIVITY_ACTION_MAGIC + first + b"\x01" + latest + b"\x00"))
+            resumed = read_activity_reference(profile)
+            self.assertEqual((resumed.event_id, resumed.notes_target), (2, "000000000000000c"))
+            snapshot.write_bytes(store(ACTIVITY_ACTION_MAGIC + first + b"\x01"))
+            with self.assertRaisesRegex(DataError, "no ordinary Notes edit"):
+                read_activity_reference(profile)
+
             for malformed in (
                 store(ACTIVITY_MAGIC + first, 0),
                 store(b"UNKNOWN1" + first),
+                store(ACTIVITY_ACTION_MAGIC + first + b"\x02"),
+                store(ACTIVITY_ACTION_MAGIC + (first + b"\x01") * 129),
                 store(ACTIVITY_MAGIC + first[:-1]),
                 store(ACTIVITY_MAGIC + ACTIVITY_ROW.pack(1, 6, 1, 0, 10, 0)),
                 store(ACTIVITY_MAGIC + ACTIVITY_ROW.pack(1, 6, 1, 12, 10, 1_000_000_000)),

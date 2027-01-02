@@ -3,14 +3,14 @@
 use libnagi::launch::{GrantCheck, LaunchRecord};
 use nagi_model::AppId;
 
+pub(crate) const HOME: &[u8] = b"org.nagi.home";
 pub(crate) const DISCOVER: &[u8] = b"apps.discover";
 pub(crate) const LAUNCH: &[u8] = b"apps.launch";
 pub(crate) const RESOURCE_SEARCH: &[u8] = b"home.resources.search";
 
 /// The only capabilities that take effect without a decision by the user. A
 /// new entry needs a decision by the product owner and a new ADR.
-const WITHOUT_DECISION: [(&[u8], &[u8]); 2] =
-    [(b"org.nagi.home", DISCOVER), (b"org.nagi.home", LAUNCH)];
+const WITHOUT_DECISION: [(&[u8], &[u8]); 2] = [(HOME, DISCOVER), (HOME, LAUNCH)];
 
 /// Whether the live launch `app_id` may use `capability` on the Home channel.
 ///
@@ -32,7 +32,7 @@ pub(crate) fn permitted(app_id: AppId, capability: &[u8], check: GrantCheck) -> 
 /// The caller must still check the selected provider's current Session consent
 /// before any resource lookup or open. Supervisor Deny always takes precedence.
 pub(crate) fn may_request_resource_search(app_id: AppId, check: GrantCheck) -> bool {
-    app_id == AppId::from_identifier(b"org.nagi.home")
+    app_id == AppId::from_identifier(HOME)
         && matches!(check, GrantCheck::Granted | GrantCheck::ConsentRequired)
 }
 

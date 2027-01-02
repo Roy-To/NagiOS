@@ -1,4 +1,4 @@
-//! Bounded persistence for successful Notes edits owned by a single profile.
+//! Bounded persistence for successful Notes edits and restores owned by a single profile.
 //! Each record carries typed identity and time only.
 
 use crate::activity::{
@@ -8,7 +8,8 @@ use crate::activity::{
 use crate::{ActivityContext, AppId, AppSessionId, NodeId, ObjectId};
 use alloc::vec::Vec;
 
-const VERSION: &[u8; 8] = b"NAGNOTE1";
+const EDIT_VERSION: &[u8; 8] = b"NAGNOTE1";
+const ACTION_VERSION: &[u8; 8] = b"NAGNOTE2";
 const RECORD_SIZE: usize = 44;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,28 +29,52 @@ pub struct NotesEdit {
 
 #[derive(Default)]
 pub struct NotesActivitySnapshot {
-    edits: Vec<NotesEdit>,
+    entries: Vec<(NotesEdit, ActionKind)>,
 }
 
 impl NotesActivitySnapshot {
     pub fn append(&mut self, edit: NotesEdit) -> Result<EventId, NotesActivitySnapshotError> {
-        if self.edits.len() == MAX_ACTIVITY_EVENTS {
+        self.append_action(edit, ActionKind::ObjectChanged)
+    }
+
+    pub fn append_restore(
+        &mut self,
+        restored: NotesEdit,
+    ) -> Result<EventId, NotesActivitySnapshotError> {
+        self.append_action(restored, ActionKind::ObjectRestored)
+    }
+
+    fn append_action(
+        &mut self,
+        edit: NotesEdit,
+        action: ActionKind,
+    ) -> Result<EventId, NotesActivitySnapshotError> {
+        if self.entries.len() == MAX_ACTIVITY_EVENTS {
             return Err(NotesActivitySnapshotError::Full);
         }
-        let id = EventId::new(self.edits.len() as u64 + 1)
+        let id = EventId::new(self.entries.len() as u64 + 1)
             .map_err(|_| NotesActivitySnapshotError::Invalid)?;
-        self.edits.push(edit);
+        self.entries.push((edit, action));
         Ok(id)
     }
 
     /// The most recently appended edit, in journal order.
     pub fn latest(&self) -> Option<ActivityEvent> {
-        self.get(EventId::new(self.edits.len() as u64).ok()?)
+        self.get(EventId::new(self.entries.len() as u64).ok()?)
+    }
+
+    /// The existing Home edit slot only advertises ordinary edits.
+    pub fn latest_edit(&self) -> Option<ActivityEvent> {
+        let index = self
+            .entries
+            .iter()
+            .rposition(|(_, action)| *action == ActionKind::ObjectChanged)?;
+        self.get(EventId::new(index as u64 + 1).ok()?)
     }
 
     pub fn get(&self, id: EventId) -> Option<ActivityEvent> {
         let index = usize::try_from(id.get().checked_sub(1)?).ok()?;
-        let edit = self.edits.get(index)?;
+        let &(edit, action) = self.entries.get(index)?;
         ActivityDraft::new(
             edit.time,
             Actor::new(edit.actor, ActorKind::App),
@@ -60,7 +85,7 @@ impl NotesActivitySnapshot {
                 surface_id: None,
                 workspace_id: None,
             },
-            ActionKind::ObjectChanged,
+            action,
         )
         .with_result(EventResult::Succeeded)
         .with_target(edit.note)
@@ -69,23 +94,41 @@ impl NotesActivitySnapshot {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(VERSION.len() + RECORD_SIZE * self.edits.len());
-        bytes.extend_from_slice(VERSION);
-        for edit in &self.edits {
+        let has_actions = self
+            .entries
+            .iter()
+            .any(|(_, action)| *action == ActionKind::ObjectRestored);
+        let version = if has_actions {
+            ACTION_VERSION
+        } else {
+            EDIT_VERSION
+        };
+        let mut bytes = Vec::with_capacity(
+            version.len() + (RECORD_SIZE + usize::from(has_actions)) * self.entries.len(),
+        );
+        bytes.extend_from_slice(version);
+        for (edit, action) in &self.entries {
             for value in [edit.actor.0, edit.app_session.0, edit.node.0, edit.note.0] {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
             bytes.extend_from_slice(&edit.time.seconds().to_le_bytes());
             bytes.extend_from_slice(&edit.time.nanos().to_le_bytes());
+            if has_actions {
+                bytes.push(u8::from(*action == ActionKind::ObjectRestored));
+            }
         }
         bytes
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, NotesActivitySnapshotError> {
-        let payload = bytes
-            .strip_prefix(VERSION)
-            .ok_or(NotesActivitySnapshotError::Invalid)?;
-        let records = payload.chunks_exact(RECORD_SIZE);
+        let (payload, record_size) = if let Some(payload) = bytes.strip_prefix(EDIT_VERSION) {
+            (payload, RECORD_SIZE)
+        } else if let Some(payload) = bytes.strip_prefix(ACTION_VERSION) {
+            (payload, RECORD_SIZE + 1)
+        } else {
+            return Err(NotesActivitySnapshotError::Invalid);
+        };
+        let records = payload.chunks_exact(record_size);
         if !records.remainder().is_empty() || records.len() > MAX_ACTIVITY_EVENTS {
             return Err(NotesActivitySnapshotError::Invalid);
         }
@@ -100,13 +143,21 @@ impl NotesActivitySnapshot {
             nanos.copy_from_slice(&record[40..44]);
             let time = Timestamp::new(number(32) as i64, u32::from_le_bytes(nanos))
                 .map_err(|_| NotesActivitySnapshotError::Invalid)?;
-            snapshot.append(NotesEdit {
-                actor: ActorId(number(0)),
-                app_session: AppSessionId(number(8)),
-                node: NodeId(number(16)),
-                note: ObjectId(number(24)),
-                time,
-            })?;
+            let action = match record.get(RECORD_SIZE) {
+                None | Some(0) => ActionKind::ObjectChanged,
+                Some(1) => ActionKind::ObjectRestored,
+                _ => return Err(NotesActivitySnapshotError::Invalid),
+            };
+            snapshot.append_action(
+                NotesEdit {
+                    actor: ActorId(number(0)),
+                    app_session: AppSessionId(number(8)),
+                    node: NodeId(number(16)),
+                    note: ObjectId(number(24)),
+                    time,
+                },
+                action,
+            )?;
         }
         Ok(snapshot)
     }
@@ -149,4 +200,35 @@ mod tests {
         corrupt[0] = 0;
         assert!(NotesActivitySnapshot::decode(&corrupt).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_edits_keep_their_event_ids_when_an_explicit_restore_is_appended() {
+    let edit = NotesEdit {
+        actor: ActorId(4),
+        app_session: AppSessionId(5),
+        node: NodeId(6),
+        note: ObjectId(7),
+        time: Timestamp::new(8, 0).unwrap(),
+    };
+    let mut source = NotesActivitySnapshot::default();
+    let first = source.append(edit).unwrap();
+    let legacy = source.encode();
+    assert!(legacy.starts_with(EDIT_VERSION));
+    let mut upgraded = NotesActivitySnapshot::decode(&legacy).unwrap();
+    assert_eq!(upgraded.encode(), legacy);
+    let second = upgraded.append_restore(edit).unwrap();
+    let mut bytes = upgraded.encode();
+    assert!(bytes.starts_with(ACTION_VERSION));
+    let reopened = NotesActivitySnapshot::decode(&bytes).unwrap();
+    assert_eq!(reopened.get(first), source.get(first));
+    assert_eq!(reopened.latest_edit().unwrap().id(), first);
+    assert_eq!(
+        reopened.get(second).unwrap().action(),
+        ActionKind::ObjectRestored
+    );
+    assert_eq!(second.get(), 2);
+    *bytes.last_mut().unwrap() = 2;
+    assert!(NotesActivitySnapshot::decode(&bytes).is_err());
 }

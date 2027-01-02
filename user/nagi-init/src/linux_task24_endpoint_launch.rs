@@ -28,6 +28,8 @@ use super::{
 use super::{GateCommit, ProcessOs};
 use libnagi::launch::LaunchRecord;
 use libnagi::launch::{AppManifest, GrantCheck, LaunchPlacement};
+#[cfg(nagi_release_build)]
+use nagi_init_package_provider::package_trust::SystemPackageStore;
 use nagi_init_package_provider::package_trust::{
     InstalledPackageBlobStore, PackageServiceGenerationLease, PackageServiceSessionOwner,
 };
@@ -199,28 +201,15 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
         "calendar.xapp",
         include_bytes!("../manifests/org.nagi.calendar.manifest"),
     ),
-    #[cfg(all(
-        nagi_dev_home_input_acceptance,
-        not(nagi_dev_home_search_acceptance),
-        feature = "linux-home-app"
-    ))]
+    #[cfg(all(not(nagi_dev_home_search_acceptance), feature = "linux-home-app"))]
     (
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.manifest"),
     ),
-    #[cfg(all(
-        nagi_dev_home_input_acceptance,
-        nagi_dev_home_search_acceptance,
-        feature = "linux-home-app"
-    ))]
+    #[cfg(all(nagi_dev_home_search_acceptance, feature = "linux-home-app"))]
     (
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.search-dev.manifest"),
-    ),
-    #[cfg(nagi_dev_sdk_sample)]
-    (
-        "hello-nagi-dev.xapp",
-        include_bytes!("../../../samples/hello-nagi/manifest-linux-dev.manifest"),
     ),
     #[cfg(all(nagi_dev_terminal_input_acceptance, feature = "linux-terminal-app"))]
     (
@@ -229,20 +218,25 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// The packages that one release boot can launch.
+#[cfg(nagi_release_build)]
+pub(super) struct ReleasePackages<'key> {
+    /// Built-in apps, selected only by this boot's verified System image.
+    pub(super) system: PackageServiceSessionOwner<'key>,
+    pub(super) system_store: SystemPackageStore,
+    /// The development sample stays an app installed on Data.
+    #[cfg(nagi_dev_sdk_sample)]
+    pub(super) installed: PackageServiceSessionOwner<'key>,
+    #[cfg(nagi_dev_sdk_sample)]
+    pub(super) installed_store: super::LinuxInstalledPackagePersistence,
+}
+
 #[cfg(nagi_release_build)]
 pub(super) fn restore_release_system_packages<'key>(
     product_key: &'key [u8; 32],
     system: &std::fs::File,
     root: &std::fs::File,
-) -> Result<
-    (
-        PackageServiceSessionOwner<'key>,
-        super::LinuxInstalledPackagePersistence,
-    ),
-    BackendError,
-> {
-    use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
-
+) -> Result<ReleasePackages<'key>, BackendError> {
     let open_store = || {
         let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
         super::LinuxInstalledPackagePersistence::from_trusted_directory(directory, 0)
@@ -280,33 +274,123 @@ pub(super) fn restore_release_system_packages<'key>(
     persistence
         .reclaim_unreferenced_at_boot()
         .map_err(|_| BackendError::IdentityRejected)?;
-    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+    // Data may still hold the built-in packages an earlier System installed.
+    // They stay for that System to use after a rollback; this boot verifies
+    // them with the rest of the inventory but never launches them.
+    let installed = PackageServiceSessionOwner::restore_from_persistent_storage(
         Some(product_key),
         policy,
         &persistence,
         &persistence,
     )
     .map_err(|_| BackendError::IdentityRejected)?;
-
-    // Verify the full release set before changing the installed inventory.
-    // A previously installed package is reusable only if its bytes match.
-    let mut pending = Vec::new();
-    for &(filename, manifest) in RELEASE_SYSTEM_PACKAGES {
-        let bytes = read_release_system_package(system, filename)?;
-        let expected = verify_release_system_package(&bytes, product_key, manifest)?;
-        match owner.read_installed_system_service_package(expected.id(), &persistence) {
-            Ok(current) if current == bytes => {}
-            Err(PackageServiceSessionOwnerError::NotInstalled) => pending.push(bytes),
-            _ => return Err(BackendError::IdentityRejected),
-        }
+    let (owner, system_store, admitted) =
+        admit_release_system_packages(product_key, system, &installed)?;
+    // The sample is written to Data, so a System that this boot refuses must
+    // be refused first.
+    #[cfg(nagi_dev_sdk_sample)]
+    let installed = {
+        let mut installed = installed;
+        install_development_sample(system, product_key, &mut installed, &open_store)?;
+        installed
+    };
+    for line in admitted {
+        super::log_pid1_stderr(format_args!("nagi-init: System package admitted {line}"));
     }
+    Ok(ReleasePackages {
+        system: owner,
+        system_store,
+        #[cfg(nagi_dev_sdk_sample)]
+        installed,
+        #[cfg(nagi_dev_sdk_sample)]
+        installed_store: persistence,
+    })
+}
 
-    for bytes in pending {
-        owner
-            .install_with_persistent_storage(&bytes, policy, &mut open_store()?, &mut open_store()?)
+/// Check every built-in package of this System without writing anything. The
+/// last value has one line for the boot log for each package.
+#[cfg(nagi_release_build)]
+fn admit_release_system_packages<'key>(
+    product_key: &'key [u8; 32],
+    system: &std::fs::File,
+    installed: &PackageServiceSessionOwner<'key>,
+) -> Result<
+    (
+        PackageServiceSessionOwner<'key>,
+        SystemPackageStore,
+        Vec<String>,
+    ),
+    BackendError,
+> {
+    let directory = system.try_clone().map_err(|_| BackendError::Unavailable)?;
+    let (owner, system_store) = PackageServiceSessionOwner::from_system_packages(
+        product_key,
+        installed,
+        RELEASE_SYSTEM_PACKAGES.len(),
+        Box::new(move |index| {
+            let (filename, _) = RELEASE_SYSTEM_PACKAGES.get(index)?;
+            read_release_system_package(&directory, filename).ok()
+        }),
+    )
+    .map_err(|_| BackendError::IdentityRejected)?;
+    let mut lines = Vec::with_capacity(RELEASE_SYSTEM_PACKAGES.len());
+    for &(_, manifest) in RELEASE_SYSTEM_PACKAGES {
+        let id = nagi_package::PackageManifest::parse(manifest)
             .map_err(|_| BackendError::IdentityRejected)?;
+        // Check the bytes a launch will read, not a separate earlier copy.
+        let bytes = owner
+            .read_installed_system_service_package(id.id(), &system_store)
+            .map_err(|_| BackendError::IdentityRejected)?;
+        verify_release_system_package(&bytes, product_key, manifest)?;
+        let admitted = owner
+            .capture_for_system_service(&bytes, id.id())
+            .map_err(|_| BackendError::IdentityRejected)?;
+        let hex = |digest: &[u8; 32]| -> String {
+            digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        lines.push(format!(
+            "{} {} {} {}",
+            String::from_utf8_lossy(id.id()),
+            admitted.generation(),
+            hex(admitted.signed_package_sha256()),
+            hex(admitted.executable_sha256()),
+        ));
     }
-    Ok((owner, persistence))
+    Ok((owner, system_store, lines))
+}
+
+/// Install the development sample on Data, or reuse an identical copy.
+#[cfg(all(nagi_release_build, nagi_dev_sdk_sample))]
+fn install_development_sample(
+    system: &std::fs::File,
+    product_key: &[u8; 32],
+    installed: &mut PackageServiceSessionOwner<'_>,
+    open_store: &dyn Fn() -> Result<super::LinuxInstalledPackagePersistence, BackendError>,
+) -> Result<(), BackendError> {
+    use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
+
+    let bytes = read_release_system_package(system, "hello-nagi-dev.xapp")?;
+    let expected = verify_release_system_package(
+        &bytes,
+        product_key,
+        include_bytes!("../../../samples/hello-nagi/manifest-linux-dev.manifest"),
+    )?;
+    match installed.read_installed_system_service_package(expected.id(), &open_store()?) {
+        Ok(current) if current == bytes => Ok(()),
+        Err(PackageServiceSessionOwnerError::NotInstalled) => installed
+            .install_with_persistent_storage(
+                &bytes,
+                nagi_package::InstallPolicy {
+                    developer_mode: false,
+                    require_signature: true,
+                },
+                &mut open_store()?,
+                &mut open_store()?,
+            )
+            .map(|_| ())
+            .map_err(|_| BackendError::IdentityRejected),
+        _ => Err(BackendError::IdentityRejected),
+    }
 }
 
 #[cfg(nagi_release_build)]
@@ -955,7 +1039,7 @@ pub(super) fn run_release_login(
     run: &BootLoginRun,
     identity_handshakes: &BootIdentityHandshakes<'_>,
     identity_listener: &identity_listener::PendingIdentityListener,
-    blobs: &dyn InstalledPackageBlobStore,
+    packages: &ReleasePackages<'_>,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
     startup_stop: &mut Option<super::linux_startup_stop::StartupStop>,
     #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
@@ -1149,8 +1233,7 @@ pub(super) fn run_release_login(
                         boot,
                         &authority,
                         attached.lease,
-                        package.owner,
-                        blobs,
+                        packages,
                         storage,
                         #[cfg(nagi_dev_local_ai)]
                         development_model_mount,
@@ -1251,7 +1334,9 @@ pub(super) fn run_release_login(
                                     .map_err(|_| BackendError::Unavailable)?,
                             );
                             console
-                                .present_unlock(&unlock)
+                                .present_unlock_after_discard(|console| {
+                                    console.present_unlock(&unlock)
+                                })
                                 .map_err(|_| BackendError::Unavailable)?;
                             continue;
                         }

@@ -22,8 +22,8 @@ use std::{
 
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientConfig, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel,
-    SurfaceInputEvent, SurfaceInputReceiver, SurfaceReady, MAX_FRAME_BYTES, MAX_SURFACE_HEIGHT,
-    MAX_SURFACE_WIDTH,
+    SurfaceInputContext, SurfaceInputEvent, SurfaceInputReceiver, SurfaceReady, MAX_FRAME_BYTES,
+    MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH,
 };
 use nagi_model::AppId;
 
@@ -167,6 +167,14 @@ impl NotesSurfaceAdapter {
             .map_err(|error| self.channel.contract_failure(error))
     }
 
+    pub(crate) fn negotiate_launched_input_context(&mut self) -> Result<bool, NotesSurfaceError> {
+        self.channel.ensure_open()?;
+        let client = self.client.as_mut().ok_or(NotesSurfaceError::Closed)?;
+        client
+            .negotiate_launched_input_context()
+            .map_err(|error| self.channel.contract_failure(error))
+    }
+
     /// Split the initialized stream so the blocking input reader can run on a
     /// dedicated task while the app loop keeps its existing Session checks.
     pub fn into_split(
@@ -250,6 +258,24 @@ impl NotesSurfaceInputReceiver {
     /// C1's path. EOF or any contract/transport error makes the channel terminal.
     pub fn receive_input_event(&mut self) -> Result<Option<SurfaceInputEvent>, NotesSurfaceError> {
         self.receive_input_event_with_after_read(|| {})
+    }
+
+    pub fn receive_input_context(
+        &mut self,
+    ) -> Result<Option<SurfaceInputContext>, NotesSurfaceError> {
+        self.channel.ensure_open()?;
+        let result = self.input.receive_input_context();
+        match result {
+            Ok(Some(context)) => self.channel.value_if_open(Some(context)),
+            Ok(None) => {
+                if self.channel.close() {
+                    Ok(None)
+                } else {
+                    Err(NotesSurfaceError::Closed)
+                }
+            }
+            Err(error) => Err(self.channel.contract_failure(error)),
+        }
     }
 
     fn receive_input_event_with_after_read(

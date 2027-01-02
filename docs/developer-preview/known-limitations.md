@@ -1,7 +1,14 @@
 # Linux 版 0.1 Developer Preview の既知の制限（案）
 
 **日本語を表示できる画面でも、Notes、Calendar、Files の通常の文字入力に日本語 IME は使えません。**
-たとえば空白入りの `memo 1` は Notes のタイトルに入力できます。日本語 IME を使う `会議` の入力には対応していません。
+たとえば英数字の `memo1` は Notes のタイトルに入力できますが、日本語 IME を使う `会議` の入力には対応していません。
+
+**公開済みの v0.1.0・v0.1.1 と、開発中の `main` では入力できる文字が違います。**
+両リリースのリリースノート（[v0.1.1](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1)）では、
+Notes で入力できるのは半角英小文字と数字だけで、Calendar の件名はそれに空白を加えた文字だけです。
+下の「キーボードから入力できる文字」の表は `main` の製品用コードの内容で、
+表にあってリリースノートにない文字（Notes の大文字・空白・記号、Calendar の件名の大文字・記号）は、
+リリースでは入力できません。`main` の内容は 0.2 のリリースの受入を済ませたものでもありません。
 
 2026-12-12 時点の [main（b40b391f）](https://github.com/Roy-To/NagiOS/tree/b40b391f6364a228cc636f525345deff0e642a2b)
 の仕様と Linux 製品用コードからまとめた案です。Notes と Calendar の入力・段落操作は
@@ -13,7 +20,8 @@
 
 [入力仕様（DEC-109）](../product-decisions/DEC-109-input-system-cross-device-linux-foundation.md)
 と [共通のキー対応表](../../user/libnagi/src/keyboard.rs) では、表示言語と入力できる文字を別に扱います。
-以下は新しく打ち込む文字の制限です。保存済みの文字の表示や保持には別の条件があります。
+以下は `main` の製品用コードで新しく打ち込む文字の制限です。公開済みのリリースでの制限は冒頭のとおりです。
+保存済みの文字の表示や保持には別の条件があります。
 
 | 画面・欄 | 入力できる文字と上限 | 実装 |
 |---|---|---|
@@ -38,4 +46,7 @@
 - 対象は [QEMU x86-64 参照環境](../../README.ja.md) を中心とする検証済みの構成です。未検証の実機は正式サポートの対象外です。
 - [0.1 の公開範囲（DEC-123）](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md) は基本 Desktop と上記 4 アプリです。
   [段階公開の決定（DEC-103）](../product-decisions/DEC-103-testing-release-evidence-baseline-ai-assisted-staged.md) では、
-  Albert、ローカル AI、音声、意味検索、A/B 更新・復旧は後続版の範囲です。
+  Albert、ローカル AI、意味検索、A/B 更新・復旧は後続版の範囲です。
+  音声は 0.2 の範囲からも外れています（[DEC-133](../product-decisions/DEC-133-audio-0.2-scope.md)）。
+  0.2 は利用者1人で、2人目の利用者を作る機能はありません。外部アプリの導入・更新・削除は 0.3 の予定で、0.2 は最初から入っているアプリだけです（[DEC-134](../product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)）。
+  0.2 の各項目に `main` でどこまで根拠があるかは [0.2 受入対応表の全体点検](../0.2/ACCEPTANCE_AUDIT_20261223.md) を参照してください。

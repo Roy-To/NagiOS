@@ -24,6 +24,18 @@ recapture the index and package files together before using the receipt. An
 output write or flush error also exits with status 1. A consumer should
 require a successful exit before using the captured output.
 
+The built-in apps are not in that store: PID 1 runs them from the verified
+System image. To check one of them, pass its package file instead:
+
+```sh
+cargo run --locked --offline -p nagi-init-package-provider \
+  --example installed_package_receipt -- \
+  --system-package "$PACKAGE_FILE" "$TRUSTED_PUBLIC_KEY" "$APP_ID"
+```
+
+This receipt has no `generation`, because a built-in package gets one only
+for the length of a boot.
+
 The receipt binds the package bytes to the local installed inventory and
 the supplied trust anchor. Distribution origin, build attestation, and
 target runtime acceptance have their own evidence.

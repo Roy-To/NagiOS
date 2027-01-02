@@ -15,7 +15,7 @@ use nagi_identity_session::SessionLeaseRevalidationHandle;
 
 use super::super::super::files_app::LinuxUserFilesAuthorizer;
 use super::super::files_owner::HomeSelection;
-use super::{consent::SearchConsent, grants, ResourceResult};
+use super::{consent::SearchConsent, denials::SavedDenials, grants, ResourceResult};
 use crate::profile_volume_notes_owner::AuthorizedFilesRoot;
 
 pub(super) struct FilesSearch {
@@ -23,6 +23,7 @@ pub(super) struct FilesSearch {
     launch: LaunchRecord,
     session: Arc<SessionLeaseRevalidationHandle>,
     consent: Arc<SearchConsent>,
+    denials: Arc<SavedDenials>,
 }
 
 impl FilesSearch {
@@ -31,12 +32,14 @@ impl FilesSearch {
         launch: LaunchRecord,
         session: Arc<SessionLeaseRevalidationHandle>,
         consent: Arc<SearchConsent>,
+        denials: Arc<SavedDenials>,
     ) -> Self {
         Self {
             root,
             launch,
             session,
             consent,
+            denials,
         }
     }
 
@@ -44,12 +47,14 @@ impl FilesSearch {
         self.consent.allows(SearchTarget::Files)
             && grants::launch_may_request_resource_search(&self.launch)
             && self.session.check_live().is_ok()
+            && self.denials.permits(SearchTarget::Files)
     }
 
     pub(super) fn lookup(&self, text: &str, cancelled: &AtomicBool, result: &mut ResourceResult) {
         let mut check = || {
             // The provider enters the C1 effect for each operation. When it
             // calls back during traversal, do not try to enter that effect again.
+            // The saved refusals need it too; they are read before and after.
             if cancelled.load(Ordering::Acquire)
                 || !self.consent.allows(SearchTarget::Files)
                 || !grants::launch_may_request_resource_search(&self.launch)

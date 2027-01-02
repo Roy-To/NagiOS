@@ -1,0 +1,107 @@
+name: C1 optional host coverage upload
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * *' # 11:17 JST
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      artifact_id: ${{ steps.retain_reports.outputs.artifact-id }}
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust coverage toolchain
+        run: |
+          rustup toolchain install nightly-2025-08-01 --profile minimal --component llvm-tools-preview
+          cargo +nightly-2025-08-01 install cargo-llvm-cov --version 0.9.4 --locked
+
+      - name: Measure C1, Files, Notes, owner-channel and Home-search Host tests
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/c1-coverage-target
+        run: |
+          set -euo pipefail
+          coverage_dir="$GITHUB_WORKSPACE/out/coverage"
+          mkdir -p "$coverage_dir"
+
+          run_coverage() {
+            local name="$1"
+            shift
+            cargo +nightly-2025-08-01 llvm-cov "$@" --locked \
+              --lcov --output-path "$coverage_dir/$name.lcov"
+            test -s "$coverage_dir/$name.lcov"
+            grep -q '^SF:' "$coverage_dir/$name.lcov"
+            grep -q '^end_of_record$' "$coverage_dir/$name.lcov"
+          }
+
+          run_coverage owner-channels-home-search \
+            --manifest-path Cargo.toml \
+            --package nagi-settings-owner-channel \
+            --package nagi-home-owner-channel \
+            --package nagi-search \
+            --lib
+          run_coverage local-ai-channel \
+            --manifest-path crates/nagi-local-ai-channel/Cargo.toml \
+            --lib
+          run_coverage files \
+            --manifest-path apps/nagi-files/Cargo.toml \
+            --lib
+          run_coverage notes \
+            --manifest-path user/nagi-notes/Cargo.toml \
+            --lib
+          RUSTFLAGS='--cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer --cfg linux_task24_desktop_shell --cfg linux_task24_settings --cfg linux_task24_calendar_app' \
+            run_coverage nagi-init \
+              --manifest-path user/nagi-init/Cargo.toml \
+              --no-default-features \
+              --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-home-app \
+              --bin nagi-init
+
+      - name: Retain the LCOV reports for the isolated upload job
+        id: retain_reports
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: c1-host-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/coverage/*.lcov
+          if-no-files-found: error
+          retention-days: 1
+
+  upload:
+    if: github.ref == 'refs/heads/main' && needs.coverage.result == 'success'
+    needs: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download the coverage reports from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.coverage.outputs.artifact_id }}
+          path: coverage
+
+      - name: Upload coverage using OIDC
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: coverage/owner-channels-home-search.lcov,coverage/local-ai-channel.lcov,coverage/files.lcov,coverage/notes.lcov,coverage/nagi-init.lcov
+          disable_search: true
+          use_oidc: true
+          fail_ci_if_error: true

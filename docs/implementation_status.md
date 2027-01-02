@@ -1,3 +1,23 @@
+## M05.05 Home and notifications in the release composition — 2027-01-02
+
+Status: `PARTIAL`. The release PID 1 now includes Home without a development
+switch. It keeps the approved manifest (`apps.discover`, `apps.launch`); file
+and note search from Home and local AI stay out. An image built with
+`--include-home` runs that same PID 1 configuration. Host tests pass and the
+PID 1 links with a throwaway key; no guest has run it. Notifications are in the
+same composition: PID 1 stores its own sign-in notice, and Home shows it only
+after the user turns notifications on.
+See [release image composition](architecture/release-image-composition-0.2.md).
+
+## M08 / M10 Files identity probe — 2027-01-02
+
+Status: `PARTIAL`. A development image mode replaces the Files executable
+with a client that sends forged caller fields and locations outside its
+root over the normal owner channel. One boot is judged from stopped Data.
+Host tests pass; no guest has run it. Files only: ten other checklist
+items are left out with reasons.
+See [Files identity probe](architecture/files-identity-probe.md).
+
 ## M15.04 / M15.06 development A/B Identity recovery — 2027-01-01
 
 Status: `PARTIAL`. Pair the development C1 snapshot store with the

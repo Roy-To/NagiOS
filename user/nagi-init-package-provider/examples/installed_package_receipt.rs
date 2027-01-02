@@ -6,7 +6,7 @@ mod host {
         linux_package_persistence::LinuxInstalledPackagePersistence,
         package_trust::{OwnedPackageInventorySnapshot, PackageServiceSessionOwner},
     };
-    use nagi_package::{InstallPolicy, PackageView, MAX_SLOTS};
+    use nagi_package::{InstallPolicy, PackageService, PackageView, MAX_PACKAGE_BYTES, MAX_SLOTS};
     use sha2::{Digest, Sha256};
     use std::fs::File;
     use std::io::{self, Read, Write};
@@ -16,6 +16,8 @@ mod host {
         inventory: OwnedPackageInventorySnapshot,
         version: String,
         trusted_key_sha256: [u8; 32],
+        /// A System package has no installed generation outside a boot.
+        system_package: bool,
     }
 
     impl std::fmt::Display for Receipt {
@@ -27,7 +29,9 @@ mod host {
             let key_digest = hex(&self.trusted_key_sha256);
             writeln!(f, "identifier={identifier:?}")?;
             writeln!(f, "version={:?}", self.version)?;
-            writeln!(f, "generation={}", inventory.generation())?;
+            if !self.system_package {
+                writeln!(f, "generation={}", inventory.generation())?;
+            }
             writeln!(
                 f,
                 "signed_package_bytes={}",
@@ -96,6 +100,44 @@ mod host {
             inventory,
             version,
             trusted_key_sha256: Sha256::digest(trusted_public_key).into(),
+            system_package: false,
+        })
+    }
+
+    /// Verify one package file from a System image the way PID 1 admits it.
+    fn report_system_package(
+        package: &Path,
+        trusted_public_key: &[u8; 32],
+        expected_identifier: &str,
+    ) -> Result<Receipt, String> {
+        let mut bytes = Vec::new();
+        File::open(package)
+            .map_err(|error| format!("open System package: {error}"))?
+            .take(MAX_PACKAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("read System package: {error}"))?;
+        let admitted = bytes.clone();
+        let (owner, _) = PackageServiceSessionOwner::from_system_packages(
+            trusted_public_key,
+            &PackageServiceSessionOwner::new(None, PackageService::new()),
+            1,
+            Box::new(move |_| Some(admitted.clone())),
+        )
+        .map_err(|error| format!("verify System package: {error:?}"))?;
+        let inventory = owner
+            .capture_for_system_service(&bytes, expected_identifier.as_bytes())
+            .map_err(|error| format!("verify System package identity: {error:?}"))?;
+        let manifest = PackageView::parse(&bytes)
+            .map_err(|error| format!("parse verified package: {error:?}"))?
+            .manifest();
+        let version = std::str::from_utf8(manifest.version())
+            .map_err(|error| format!("decode package version: {error}"))?
+            .to_owned();
+        Ok(Receipt {
+            inventory,
+            version,
+            trusted_key_sha256: Sha256::digest(trusted_public_key).into(),
+            system_package: true,
         })
     }
 
@@ -108,6 +150,67 @@ mod host {
         bytes
             .try_into()
             .map_err(|_| "public key file must contain exactly 32 bytes".into())
+    }
+
+    fn receipt_from_arguments(arguments: &[std::ffi::OsString]) -> Result<Receipt, String> {
+        if let [mode, package, key, identifier] = arguments {
+            if mode == "--system-package" {
+                let identifier = identifier
+                    .to_str()
+                    .ok_or("package identifier must be UTF-8")?;
+                let key = File::open(key).map_err(|error| format!("open public key: {error}"))?;
+                return report_system_package(
+                    Path::new(package),
+                    &read_public_key(key)?,
+                    identifier,
+                );
+            }
+        }
+        let [store, owner, key, identifier, remainder @ ..] = arguments else {
+            return Err("usage: installed_package_receipt <isolated-store> <owner-uid> <public-key-file> <app-id> [expected-count]".into());
+        };
+        let expected_count = match remainder {
+            [] => None,
+            [value] => Some(
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|count| (1..=MAX_SLOTS).contains(count))
+                    .ok_or("invalid expected package count")?,
+            ),
+            _ => return Err("expected at most one inventory count".into()),
+        };
+        let owner_uid = owner
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or("invalid owner uid")?;
+        let identifier = identifier
+            .to_str()
+            .ok_or("package identifier must be UTF-8")?;
+        let key_file = File::open(key).map_err(|error| format!("open public key: {error}"))?;
+        let public_key = read_public_key(key_file)?;
+        report(
+            Path::new(store),
+            owner_uid,
+            &public_key,
+            identifier,
+            expected_count,
+        )
+    }
+
+    fn write_receipt(
+        arguments: &[std::ffi::OsString],
+        mut output: impl Write,
+    ) -> Result<(), String> {
+        let receipt = receipt_from_arguments(arguments)?;
+        write!(output, "{receipt}")
+            .and_then(|()| output.flush())
+            .map_err(|error| format!("write receipt: {error}"))
+    }
+
+    pub fn run() -> Result<(), String> {
+        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+        write_receipt(&arguments, io::stdout().lock())
     }
 
     #[cfg(test)]
@@ -338,6 +441,39 @@ mod host {
         }
 
         #[test]
+        fn system_package_receipt_verifies_the_file_and_omits_a_generation() {
+            let root =
+                std::env::temp_dir().join(format!("nagi-system-receipt-{}", std::process::id()));
+            let root = TestRoot::create(root).unwrap();
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let id = "org.nagi.receipt-fixture";
+            let package = signed_fixture(&key, id, "1.2.3", b"system fixture ELF");
+            let (file, public) = (root.0.join("fixture.xapp"), root.0.join("public.raw"));
+            fs::write(&file, &package).unwrap();
+            fs::write(&public, key.verifying_key().to_bytes()).unwrap();
+            let arguments = |id: &str| {
+                [
+                    "--system-package".into(),
+                    file.clone().into_os_string(),
+                    public.clone().into_os_string(),
+                    id.into(),
+                ]
+            };
+            let receipt = receipt_from_arguments(&arguments(id)).unwrap().to_string();
+            assert!(receipt.contains(&format!("identifier={id:?}\nversion=\"1.2.3\"\n")));
+            let digest: [u8; 32] = Sha256::digest(&package).into();
+            assert!(receipt.contains(&format!("signed_package_sha256={}\n", hex(&digest))));
+            assert!(!receipt.contains("generation="));
+
+            assert!(receipt_from_arguments(&arguments("org.nagi.other")).is_err());
+            fs::write(&public, [1; 32]).unwrap();
+            assert!(receipt_from_arguments(&arguments(id)).is_err());
+            fs::write(&public, key.verifying_key().to_bytes()).unwrap();
+            fs::write(&file, &package[..package.len() - 1]).unwrap();
+            assert!(receipt_from_arguments(&arguments(id)).is_err());
+        }
+
+        #[test]
         fn receipt_reports_the_reopened_generation_and_rejects_missing_authority() {
             let root = TestRoot::create(std::env::temp_dir().join(format!(
                 "nagi-signed-receipt-fixture-{}",
@@ -541,54 +677,6 @@ mod host {
                 expected
             );
         }
-    }
-
-    fn receipt_from_arguments(arguments: &[std::ffi::OsString]) -> Result<Receipt, String> {
-        let [store, owner, key, identifier, remainder @ ..] = arguments else {
-            return Err("usage: installed_package_receipt <isolated-store> <owner-uid> <public-key-file> <app-id> [expected-count]".into());
-        };
-        let expected_count = match remainder {
-            [] => None,
-            [value] => Some(
-                value
-                    .to_str()
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .filter(|count| (1..=MAX_SLOTS).contains(count))
-                    .ok_or("invalid expected package count")?,
-            ),
-            _ => return Err("expected at most one inventory count".into()),
-        };
-        let owner_uid = owner
-            .to_str()
-            .and_then(|value| value.parse().ok())
-            .ok_or("invalid owner uid")?;
-        let identifier = identifier
-            .to_str()
-            .ok_or("package identifier must be UTF-8")?;
-        let key_file = File::open(key).map_err(|error| format!("open public key: {error}"))?;
-        let public_key = read_public_key(key_file)?;
-        report(
-            Path::new(store),
-            owner_uid,
-            &public_key,
-            identifier,
-            expected_count,
-        )
-    }
-
-    fn write_receipt(
-        arguments: &[std::ffi::OsString],
-        mut output: impl Write,
-    ) -> Result<(), String> {
-        let receipt = receipt_from_arguments(arguments)?;
-        write!(output, "{receipt}")
-            .and_then(|()| output.flush())
-            .map_err(|error| format!("write receipt: {error}"))
-    }
-
-    pub fn run() -> Result<(), String> {
-        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-        write_receipt(&arguments, io::stdout().lock())
     }
 }
 

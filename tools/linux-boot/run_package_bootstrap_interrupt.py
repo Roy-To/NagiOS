@@ -30,7 +30,7 @@ def require_login_package_witness(lines: list[str], inventory: dict) -> None:
     ))
     observed = [line.strip() for line in lines if line.strip().startswith(PACKAGE_LOGIN_WITNESS)]
     if observed != [expected]:
-        raise DataError("live Login package differs from the recovered signed inventory")
+        raise DataError("live Login package differs from the verified System inventory")
 
 
 def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_tool: Path) -> dict:
@@ -81,7 +81,8 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
                 guest.stop()
             data.verify()
             inventory[label] = read_installed_inventory(
-                data_path, system, public_key, inventory_tool, require_bootstrap_recovery=True,
+                data_path, system, public_key, inventory_tool, guest.lines(),
+                require_bootstrap_recovery=True,
             )
             if require_login_witness:
                 require_login_package_witness(guest.lines(), inventory[label])
@@ -97,7 +98,7 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
         "same_data_inventory_preserved": True,
     }
     if require_login_witness:
-        result["login_used_recovered_package"] = True
+        result["login_used_system_package"] = True
     return result
 
 
