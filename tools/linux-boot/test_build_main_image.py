@@ -953,8 +953,10 @@ class KeySwapTests(unittest.TestCase):
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, home_focus_witness, package_bootstrap_interrupt,
                      include_terminal, sdk_sample, optional_child_failure, local_ai_media, home_search_acceptance,
-                     reuse_builtin_apps, reuse_boot_identity, development_ab_identity, servo_public_key):
+                     reuse_builtin_apps, reuse_boot_identity, development_ab_identity, servo_public_key,
+                     files_identity_probe):
                 self.assertIsNone(servo_public_key)
+                self.assertFalse(files_identity_probe)
                 self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(reuse_boot_identity)
                 self.assertFalse(development_ab_identity)
