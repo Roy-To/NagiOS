@@ -179,6 +179,30 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_refusal_that_cannot_be_saved_still_ends_this_sessions_consent() {
+        use super::super::consent::SearchConsent;
+
+        for (target, other) in [
+            (SearchTarget::Files, SearchTarget::Notes),
+            (SearchTarget::Notes, SearchTarget::Files),
+        ] {
+            let consent = SearchConsent::default();
+            consent.set(target, true);
+            consent.set(other, true);
+            let unopened = SavedDenials::new(None);
+            let saved = consent.refuse(target, || {
+                // Searches are refused before the save has an outcome.
+                assert!(!consent.allows(target));
+                unopened.deny(target)
+            });
+            assert!(!saved);
+            assert_eq!(unopened.saved(target), None);
+            assert!(!consent.allows(target));
+            assert!(consent.allows(other));
+        }
+    }
+
     /// These strings are stored on the user's Data.
     #[test]
     fn the_saved_identity_uses_the_existing_product_names() {
@@ -206,6 +230,7 @@ pub(super) mod tests {
     pub(in super::super) fn check_all() {
         a_saved_refusal_takes_away_only_its_own_search();
         an_unreadable_policy_refuses_every_search();
+        a_refusal_that_cannot_be_saved_still_ends_this_sessions_consent();
         the_saved_identity_uses_the_existing_product_names();
     }
 }

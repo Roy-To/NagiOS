@@ -19,6 +19,21 @@ impl SearchConsent {
         self.decision(target).store(allow, Ordering::Release);
     }
 
+    /// The user's refusal holds from here on, whether or not `save` succeeds.
+    /// A search under way checks the consent again before it replies or opens.
+    #[cfg_attr(
+        not(all(feature = "linux-notes-app", feature = "linux-files-app")),
+        allow(dead_code)
+    )]
+    pub(in super::super) fn refuse(
+        &self,
+        target: SearchTarget,
+        save: impl FnOnce() -> bool,
+    ) -> bool {
+        self.set(target, false);
+        save()
+    }
+
     /// The old broker must stop publishing before the new decision takes
     /// effect. A failed retirement leaves the current decision in place.
     pub(in super::super) fn change_after_retirement<E>(

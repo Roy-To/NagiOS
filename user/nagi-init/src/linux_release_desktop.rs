@@ -1917,7 +1917,10 @@ fn launch(
                                 // Saved before Home is retired, so a failure
                                 // there cannot lose the user's refusal.
                                 change = (prompt == HomeSearchPrompt::Revoke).then_some(false);
-                                home_denials.deny(target)
+                                home_choice.cancel();
+                                // The refusal holds while a failure is shown. Home
+                                // stays open for that notice and is retired after it.
+                                home_search_consent.refuse(target, || home_denials.deny(target))
                             }
                             (HomeSearchPrompt::LiftDenial, _) => {
                                 // Lifting must never bring back an allow that
