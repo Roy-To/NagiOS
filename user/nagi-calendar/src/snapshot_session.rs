@@ -279,7 +279,15 @@ impl<I: CalendarSnapshotProvider, C: RealtimeSource> CalendarSession<I, C> {
         let before = self.adapter.store.snapshot();
         let event = match edit {
             CalendarEdit::Create(draft) if draft.calendar_id == self.calendar => {
-                self.adapter.create_event(draft)
+                let created = self
+                    .forget_deleted_ids_if_full(&before)
+                    .and_then(|()| self.adapter.create_event(draft));
+                if created.is_err() && self.adapter.store.restore_snapshot(before.clone()).is_err()
+                {
+                    self.write_blocked = true;
+                    return Err(SaveRejected::StateUnknown);
+                }
+                created
             }
             CalendarEdit::Update(id, revision, draft) if draft.calendar_id == self.calendar => self
                 .require_visible(&id)
@@ -300,6 +308,23 @@ impl<I: CalendarSnapshotProvider, C: RealtimeSource> CalendarSession<I, C> {
             return Err(error);
         }
         Ok(event)
+    }
+
+    /// Makes room for a new event when deleted IDs fill the history.
+    ///
+    /// The new event's ID is higher than every earlier one, and a reopened
+    /// session continues after the highest ID in the saved history. The IDs
+    /// dropped here are therefore never given to another event.
+    fn forget_deleted_ids_if_full(
+        &mut self,
+        current: &StoreSnapshot,
+    ) -> nagi_calendar_core::Result<()> {
+        if current.used_event_ids.len() < CAPACITY || current.events.len() >= CAPACITY {
+            return Ok(());
+        }
+        let mut live = current.clone();
+        live.used_event_ids = live.events.iter().map(|event| event.id.clone()).collect();
+        self.adapter.store.restore_snapshot(live)
     }
 
     fn require_visible(&self, id: &EventId) -> nagi_calendar_core::Result<()> {

@@ -71,9 +71,8 @@ fn a_refused_new_event_keeps_what_was_typed_and_can_be_saved_again() {
     }
 }
 
-#[test]
-fn a_full_calendar_refuses_a_new_event_without_closing() {
-    // Deleted events count towards the limit too.
+/// A Calendar that has used 1,000 event IDs and still has `live` of the events.
+fn used_up(live: usize) -> Snapshot {
     let mut store = InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 1_000).unwrap();
     let calendar = store.create_calendar("Synthetic", None).unwrap();
     let day = Schedule::AllDay {
@@ -83,13 +82,19 @@ fn a_full_calendar_refuses_a_new_event_without_closing() {
     for index in 0..1_000 {
         let draft = EventDraft::new(calendar.id.clone(), "Synthetic", day.clone());
         let event = store.create(draft).unwrap();
-        if index > 0 {
+        if index >= live {
             store.delete(&event.id, event.revision).unwrap();
         }
     }
     let bytes = store.snapshot().to_bytes().unwrap();
-    let owner = MemoryOwner::new(Snapshot::new(Revision::new(1).unwrap(), bytes.clone()));
-    let owner = run_product(SIZE, owner, |next_frame| {
+    Snapshot::new(Revision::new(1).unwrap(), bytes)
+}
+
+#[test]
+fn a_full_calendar_refuses_a_new_event_without_closing() {
+    let full = used_up(1_000);
+    let bytes = full.bytes.clone();
+    let owner = run_product(SIZE, MemoryOwner::new(full), |next_frame| {
         next_frame(&[]);
         next_frame(&[N]);
         next_frame(&[A]);
@@ -100,6 +105,21 @@ fn a_full_calendar_refuses_a_new_event_without_closing() {
     });
     assert_eq!(owner.writes, 0);
     assert!(owner.snapshot.bytes == bytes);
+}
+
+#[test]
+fn deleted_events_leave_room_for_a_new_one() {
+    let owner = run_product(SIZE, MemoryOwner::new(used_up(1)), |next_frame| {
+        next_frame(&[]);
+        next_frame(&[N]);
+        next_frame(&[A]);
+        let saved = next_frame(&[ENTER]);
+        assert!(shows(&saved, "a", ColorRole::TextPrimary));
+        assert!(!shows_failure(&saved));
+        next_frame(&[ESCAPE]);
+    });
+    assert_eq!(owner.writes, 1);
+    assert_eq!(titles(&owner), ["Synthetic", "a"]);
 }
 
 #[test]
