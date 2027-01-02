@@ -93,7 +93,8 @@ def wait_ready(url, process):
     raise TimeoutError("llama-server did not become ready")
 
 
-def completion(url, prompt, output_limit=64):
+def completion(url, prompt, output_limit=64, capture=False):
+    fragments = []
     started = time.monotonic()
     first = None
     timings = None
@@ -114,6 +115,8 @@ def completion(url, prompt, output_limit=64):
             stop = message.get("stop", False)
             if not isinstance(content, str) or type(stop) is not bool:
                 raise RuntimeError("invalid completion event")
+            if capture:
+                fragments.append(content)
             if first is None and content:
                 first = time.monotonic() - started
             if stop:
@@ -131,6 +134,7 @@ def completion(url, prompt, output_limit=64):
     if type(rate) not in (int, float) or not 0 < rate < float("inf"):
         raise RuntimeError("invalid completion token rate")
     return {
+        **({"answer": "".join(fragments)} if capture else {}),
         "first_text_seconds": round(first, 4),
         "completion_seconds": round(time.monotonic() - started, 4),
         "input_tokens": input_tokens,
@@ -184,7 +188,7 @@ def weight_buffers(log):
     }
 
 
-def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, engine_args=()):
+def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, engine_args=(), capture=False):
     # Reserve a loopback port for selection and release it before server bind.
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -210,7 +214,13 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, e
                 prompt = template.get("prompt") if isinstance(template, dict) else None
                 if not isinstance(prompt, str) or not prompt.strip():
                     raise RuntimeError("invalid templated prompt from llama-server")
-                metrics = completion(url, prompt, output_limit)
+                if capture:
+                    # IBM Granite 4.2 documented non-thinking generation prefix.
+                    if not prompt.rstrip().endswith(("<think>", "<think></think>")):
+                        raise RuntimeError("unexpected Granite assistant prefix")
+                    prompt = prompt[:prompt.rindex("<think>")] + "<think></think>"
+                metrics = (completion(url, prompt, output_limit, capture=True) if capture
+                           else completion(url, prompt, output_limit))
                 metrics.update(prompt=label, sequence=len(results) + 1)
                 results.append(metrics)
             end_memory = memory_status(process.pid)

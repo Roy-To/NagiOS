@@ -37,6 +37,11 @@ jobs:
             echo "Expected a static AVX2 executable" >&2
             exit 1
           fi
+      - name: Repeat Granite with the non-thinking assistant prefix
+        if: github.head_ref == 'bench/ja-os-code-20261228'
+        run: |
+          set -euo pipefail
+          python3 -B tools/llama/compare-ja.py "$RUNNER_TEMP/files-llama/llama-server-avx2"
       - name: Compare weight repacking on the same AVX2 executable
         run: |
           set -euo pipefail
