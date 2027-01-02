@@ -159,9 +159,9 @@ where
     }
 
     #[cfg(test)]
-    pub(crate) fn set_clock_floor_for_test(&self, floor: UnixMillis) -> Result<(), RuntimeError> {
+    pub(crate) fn set_clock_time_for_test(&self, time: UnixMillis) -> Result<(), RuntimeError> {
         self.clock
-            .set_monotonic_floor_for_test(floor)
+            .set_time_for_test(time)
             .map_err(|_| RuntimeError::ClockUnavailable)
     }
 

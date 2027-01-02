@@ -482,7 +482,13 @@ fn durable_runtime_rejects_a_guarded_effect_at_session_expiry() {
     assert_eq!(lease.with_live_session_effect(|| effect_calls += 1), Ok(()));
     assert_eq!(effect_calls, 1);
 
-    runtime.set_clock_floor_for_test(expires_at).unwrap();
+    let before_expiry = UnixMillis::new(expires_at.get() - 1);
+    runtime.set_clock_time_for_test(before_expiry).unwrap();
+    assert!(runtime.revalidate(&context).is_ok());
+    assert_eq!(lease.with_live_session_effect(|| effect_calls += 1), Ok(()));
+    assert_eq!(effect_calls, 2);
+
+    runtime.set_clock_time_for_test(expires_at).unwrap();
     assert_eq!(
         runtime.revalidate(&context),
         Err(RuntimeError::Resolution(ResolutionError::Expired))
@@ -492,7 +498,7 @@ fn durable_runtime_rejects_a_guarded_effect_at_session_expiry() {
         Err(ResolutionError::Expired)
     );
     assert_eq!(
-        effect_calls, 1,
+        effect_calls, 2,
         "expired Session admitted a protected effect"
     );
 }
