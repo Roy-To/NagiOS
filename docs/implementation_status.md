@@ -1,3 +1,14 @@
+## M19 Search query filter bounds — 2027-01-02
+
+Status: `PARTIAL`. Search queries now use the existing metadata limits for
+tag count/bytes and attribute count/key/value bytes. A regression first
+reproduced that `MAX_TAGS + 1` tags returned a successful empty response;
+after validation was added, the focused regression and the full
+`nagi-search` Host suite passed (82 unit, 15 integration; 1 ignored in each
+target). `cargo fmt --check` and all-target Clippy with warnings denied passed.
+No product target or guest run was performed, and the query-limit change is
+still a local candidate.
+
 ## M08 / M10 Files identity probe — 2027-01-02
 
 Status: `PARTIAL`. A development image mode replaces the Files executable

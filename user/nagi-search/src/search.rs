@@ -17,7 +17,8 @@ use crate::{
     model::{
         AccessContext, AttributeMatch, MetadataRecord, ModelError, Relation, RelationDirection,
         SearchError, SearchHit, SearchMatch, SearchQuery, SearchResponse, SearchSort,
-        VisibilityFilter, Workspace, WorkspaceGroup, WorkspaceHit,
+        VisibilityFilter, Workspace, WorkspaceGroup, WorkspaceHit, MAX_ATTRIBUTES,
+        MAX_ATTRIBUTE_BYTES, MAX_TAGS, MAX_TAG_BYTES,
     },
     store::{MetadataStore, MetadataStoreError, SnapshotBackend},
 };
@@ -732,12 +733,24 @@ fn validate_query(query: &SearchQuery) -> Result<(), SearchError> {
     {
         return Err(SearchError::InvalidModel(ModelError::EmptyTextQuery));
     }
+    if query.tags_any.len() > MAX_TAGS {
+        return Err(SearchError::InvalidModel(ModelError::TooManyTags));
+    }
     for tag in &query.tags_any {
+        if tag.len() > MAX_TAG_BYTES {
+            return Err(SearchError::InvalidModel(ModelError::TagTooLong));
+        }
         if tag.trim().is_empty() {
             return Err(SearchError::InvalidModel(ModelError::EmptyTag));
         }
     }
-    for AttributeMatch { key, .. } in &query.attributes_all {
+    if query.attributes_all.len() > MAX_ATTRIBUTES {
+        return Err(SearchError::InvalidModel(ModelError::TooManyAttributes));
+    }
+    for AttributeMatch { key, value } in &query.attributes_all {
+        if key.len() > MAX_ATTRIBUTE_BYTES || value.len() > MAX_ATTRIBUTE_BYTES {
+            return Err(SearchError::InvalidModel(ModelError::AttributeTooLong));
+        }
         if key.trim().is_empty() {
             return Err(SearchError::InvalidModel(ModelError::EmptyAttributeKey));
         }

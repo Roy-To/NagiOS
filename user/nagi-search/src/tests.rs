@@ -16,6 +16,7 @@ use std::{
 
 use nagi_model::{AppId, AppSessionId, ObjectId, WorkspaceId};
 
+use crate::model::{MAX_ATTRIBUTES, MAX_ATTRIBUTE_BYTES, MAX_TAGS, MAX_TAG_BYTES};
 use crate::{
     adapters::{
         FilesProducerAdapter, PageProducerAdapter, ProducerObject, WorkspaceProducerAdapter,
@@ -1590,6 +1591,92 @@ fn deny_all_filter_is_safe_and_query_bounds_are_validated() {
             crate::ModelError::SearchLimitExceeded
         ))
     );
+}
+
+#[test]
+fn query_tag_and_attribute_filters_enforce_model_limits() {
+    let service = service();
+
+    let too_many_tags = SearchQuery {
+        tags_any: vec!["tag".into(); MAX_TAGS + 1],
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        service.search(access(), &too_many_tags),
+        Err(SearchError::InvalidModel(crate::ModelError::TooManyTags))
+    );
+
+    let long_tag = SearchQuery {
+        tags_any: vec!["t".repeat(MAX_TAG_BYTES + 1)],
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        service.search(access(), &long_tag),
+        Err(SearchError::InvalidModel(crate::ModelError::TagTooLong))
+    );
+
+    let too_many_attributes = SearchQuery {
+        attributes_all: vec![
+            AttributeMatch {
+                key: "key".into(),
+                value: "value".into(),
+            };
+            MAX_ATTRIBUTES + 1
+        ],
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        service.search(access(), &too_many_attributes),
+        Err(SearchError::InvalidModel(
+            crate::ModelError::TooManyAttributes
+        ))
+    );
+
+    let long_attribute_key = SearchQuery {
+        attributes_all: vec![AttributeMatch {
+            key: "k".repeat(MAX_ATTRIBUTE_BYTES + 1),
+            value: "value".into(),
+        }],
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        service.search(access(), &long_attribute_key),
+        Err(SearchError::InvalidModel(
+            crate::ModelError::AttributeTooLong
+        ))
+    );
+
+    let long_attribute_value = SearchQuery {
+        attributes_all: vec![AttributeMatch {
+            key: "key".into(),
+            value: "v".repeat(MAX_ATTRIBUTE_BYTES + 1),
+        }],
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        service.search(access(), &long_attribute_value),
+        Err(SearchError::InvalidModel(
+            crate::ModelError::AttributeTooLong
+        ))
+    );
+
+    let tag_boundaries = SearchQuery {
+        tags_any: vec!["t".repeat(MAX_TAG_BYTES); MAX_TAGS],
+        ..SearchQuery::default()
+    };
+    assert!(service.search(access(), &tag_boundaries).is_ok());
+
+    let attribute_boundaries = SearchQuery {
+        attributes_all: vec![
+            AttributeMatch {
+                key: "k".repeat(MAX_ATTRIBUTE_BYTES),
+                value: "v".repeat(MAX_ATTRIBUTE_BYTES),
+            };
+            MAX_ATTRIBUTES
+        ],
+        ..SearchQuery::default()
+    };
+    assert!(service.search(access(), &attribute_boundaries).is_ok());
 }
 
 #[test]
