@@ -872,6 +872,11 @@ fn match_workspace(
     {
         return None;
     }
+    // A Workspace has no observed time, so like an object without one it
+    // cannot satisfy an observed-time window.
+    if query.observed.is_some() {
+        return None;
+    }
     let mut rationale = Vec::new();
     if let Some(needle) = text {
         let title = workspace.title.to_lowercase();
