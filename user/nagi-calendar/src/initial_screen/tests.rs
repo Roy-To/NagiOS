@@ -33,6 +33,7 @@ mod discard;
 mod editor_caret;
 mod editor_focus;
 mod field_errors;
+mod fit_sweep;
 mod queued_input;
 mod save_failure;
 mod stale_key;
@@ -46,6 +47,21 @@ const LABELS: [&str; 5] = [
     "calendar.field.end_date",
     "calendar.field.end_time",
 ];
+
+thread_local! {
+    /// Glyph pixels of text that fell outside the canvas since the last
+    /// `take_text_off_canvas`: a line cut at an edge.
+    static TEXT_OFF_CANVAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_text_off_canvas() {
+    TEXT_OFF_CANVAS.with(|count| count.set(count.get() + 1));
+}
+
+/// How much text was cut at an edge of the canvas since the last call.
+fn take_text_off_canvas() -> usize {
+    TEXT_OFF_CANVAS.with(|count| count.replace(0))
+}
 
 fn ready(max_width: u16, max_height: u16) -> SurfaceReady {
     SurfaceReady {
