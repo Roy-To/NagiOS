@@ -391,27 +391,35 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
             raise DataError("invalid UTF-8 in legacy Notes metadata") from error
         if version not in {"1", "2", "3"}:
             raise DataError("unsupported legacy Notes version")
-        fields: dict[str, str] = {}
+        fields: dict[str, str] = {"nagi-notes-version": version}
         for line in metadata.splitlines():
             key, separator, value = line.partition(": ")
-            if separator:
-                if key in fields:
-                    raise DataError("duplicate legacy Notes metadata")
-                fields[key] = value
+            if not separator:
+                raise DataError("invalid legacy Notes metadata line")
+            if key in fields:
+                raise DataError("duplicate legacy Notes metadata")
+            fields[key] = value
+
+        required = {
+            "object-id", "title", "created-at-ms", "updated-at-ms", "revision",
+            "workspace-id", "workspace-ids", "tags", "deleted",
+        }
+        if not required <= fields.keys():
+            raise DataError("legacy Notes metadata is incomplete")
 
         body_start = match.end()
         length_text = fields.get("body-byte-length")
-        if version == "1" and length_text is not None:
-            raise DataError("invalid legacy Notes v1 body length")
-        if version != "1" and length_text is None:
-            raise DataError("missing legacy Notes body length")
         if version == "1":
+            integrity_fields = ("body-byte-length", "body-sha256", "document-sha256")
+            if any(name in fields for name in integrity_fields):
+                raise DataError("legacy Notes v1 record has integrity metadata")
             body_end = len(payload)
-        elif length_text is None:
-            raise DataError("missing legacy Notes body length")
+            if body_end - body_start > MAX_NOTE_BYTES:
+                raise DataError("legacy Notes body exceeds its size limit")
         else:
-            if not re.fullmatch(r"(?:0|[1-9][0-9]{0,7})", length_text):
-                raise DataError("invalid legacy Notes body length")
+            if (length_text is None
+                    or not re.fullmatch(r"(?:0|[1-9][0-9]{0,7})", length_text)):
+                raise DataError("invalid or missing legacy Notes body length")
             body_length = int(length_text)
             if body_length > MAX_NOTE_BYTES:
                 raise DataError("legacy Notes body exceeds its size limit")
@@ -420,13 +428,33 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
                 raise DataError("truncated legacy Notes body")
 
         body_bytes = payload[body_start:body_end]
+        if version != "1":
+            body_digest = fields.get("body-sha256")
+            if (body_digest is None or not re.fullmatch(r"[0-9a-f]{64}", body_digest)
+                    or body_digest != hashlib.sha256(body_bytes).hexdigest()):
+                raise DataError("legacy Notes body digest mismatch")
+            if version == "2" and "document-sha256" in fields:
+                raise DataError("legacy Notes v2 record has document integrity metadata")
+            if version == "3":
+                document_digest = fields.get("document-sha256")
+                without_digest = b"\n".join(
+                    line for line in match.group("metadata").splitlines()
+                    if not line.startswith(b"document-sha256:")
+                )
+                metadata_bytes = (
+                    b"nagi-notes-version: " + version.encode("ascii") + b"\n" + without_digest
+                )
+                expected = hashlib.sha256(
+                    b"---\n" + metadata_bytes + b"\n---\n" + body_bytes
+                ).hexdigest()
+                if (document_digest is None
+                        or not re.fullmatch(r"[0-9a-f]{64}", document_digest)
+                        or document_digest != expected):
+                    raise DataError("legacy Notes document digest mismatch")
         try:
             body = body_bytes.decode("utf-8")
         except UnicodeDecodeError as error:
             raise DataError("invalid UTF-8 in legacy Notes body") from error
-        required = ("object-id", "title", "revision", "deleted")
-        if any(name not in fields for name in required):
-            raise DataError("missing legacy Notes metadata")
         try:
             revision = int(fields["revision"])
         except ValueError as error:

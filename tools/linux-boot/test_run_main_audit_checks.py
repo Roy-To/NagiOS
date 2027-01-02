@@ -22,10 +22,24 @@ from run_main_image_flow import EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE, Flow
 
 def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
     record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
-    return (b"\x01\x02---\nnagi-notes-version: 3\nobject-id: 019d\n"
-            + f'title: "{title}"\nrevision: {number}\ndeleted: false\n'
-              f'body-byte-length: {len(record_body)}\n---\n'.encode()
-            + record_body)
+    metadata = (f"nagi-notes-version: 3\nobject-id: 000000000000019d\n"
+                f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+                f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
+                f"deleted: false\nbody-byte-length: {len(record_body)}\n"
+                f"body-sha256: {hashlib.sha256(record_body).hexdigest()}").encode()
+    document_sha = hashlib.sha256(b"---\n" + metadata + b"\n---\n" + record_body).hexdigest()
+    return (b"\x01\x02---\n" + metadata + b"\ndocument-sha256: "
+            + document_sha.encode() + b"\n---\n" + record_body)
+
+
+def legacy_v2(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
+    record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
+    metadata = ("nagi-notes-version: 2\nobject-id: 000000000000019d\n"
+                f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+                f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
+                f"deleted: false\nbody-byte-length: {len(record_body)}\n"
+                f"body-sha256: {hashlib.sha256(record_body).hexdigest()}").encode()
+    return b"\x01\x02---\n" + metadata + b"\n---\n" + record_body
 
 
 def profile_record(object_id: int, number: int, title: str, body: bytes,
@@ -163,6 +177,39 @@ integrity body
     def test_legacy_notes_reject_a_truncated_declared_body(self) -> None:
         with self.assertRaisesRegex(DataError, "truncated legacy Notes body"):
             parse_notes(revision(1, NOTE_BODY)[:-2])
+
+    def test_v2_and_v3_stale_body_digests_cannot_count_as_saved(self) -> None:
+        for stored in (legacy_v2(1, EDITED_BODY), revision(1, EDITED_BODY)):
+            body_start = stored.rfind(b"---\n") + len(b"---\n")
+            changed = stored[:body_start] + b"X" + stored[body_start + 1:]
+            with self.subTest(version=stored.split(b"nagi-notes-version: ", 1)[1][:1]), \
+                    self.assertRaisesRegex(FlowError, "body digest mismatch"):
+                newest_note_revision(changed)
+
+    def test_v3_stale_document_digest_cannot_count_as_saved(self) -> None:
+        stored = revision(1, EDITED_BODY)
+        changed = stored.replace(b"revision: 1\n", b"revision: 2\n", 1)
+        with self.assertRaisesRegex(FlowError, "document digest mismatch"):
+            newest_note_revision(changed)
+
+    def test_version_specific_integrity_fields_are_required(self) -> None:
+        v2_without_body_digest = legacy_v2(1, EDITED_BODY).replace(
+            b"body-sha256: ", b"body-digest-removed: ", 1,
+        )
+        v3_without_document_digest = revision(1, EDITED_BODY).replace(
+            b"document-sha256: ", b"document-digest-removed: ", 1,
+        )
+        for stored in (v2_without_body_digest, v3_without_document_digest):
+            with self.subTest(version=stored.split(b"nagi-notes-version: ", 1)[1][:1]), \
+                    self.assertRaises(FlowError):
+                newest_note_revision(stored)
+
+    def test_malformed_legacy_metadata_line_is_not_ignored(self) -> None:
+        stored = revision(1, EDITED_BODY).replace(
+            b"tags: []\n", b"tags: []\nmalformed metadata\n", 1,
+        )
+        with self.assertRaisesRegex(FlowError, "invalid UTF-8|metadata"):
+            newest_note_revision(stored)
 
     def test_front_matter_like_note_body_does_not_change_revision_order(self) -> None:
         body = (EDITED_BODY + "\nrevision: 0\n---\nnagi-notes-version: 3\n"
