@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{self, catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,48 @@ use crate::localization::Locale;
 /// Workers one provider may have running, counting those of older requests that
 /// were given up on but have not ended.
 const MAX_PROVIDER_WORKERS: usize = 8;
+
+thread_local! {
+    static SUPPRESS_PROVIDER_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+static PROVIDER_PANIC_HOOK: Once = Once::new();
+
+struct ProviderPanicHookGuard(bool);
+
+impl ProviderPanicHookGuard {
+    fn enter() -> Self {
+        PROVIDER_PANIC_HOOK.call_once(|| {
+            let previous_hook = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                let suppress = SUPPRESS_PROVIDER_PANIC_HOOK
+                    .try_with(|flag| flag.get())
+                    .unwrap_or(false);
+                if !suppress {
+                    previous_hook(info);
+                }
+            }));
+        });
+
+        Self(SUPPRESS_PROVIDER_PANIC_HOOK.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for ProviderPanicHookGuard {
+    fn drop(&mut self) {
+        SUPPRESS_PROVIDER_PANIC_HOOK.with(|flag| flag.set(self.0));
+    }
+}
+
+fn catch_provider_unwind<T>(
+    operation: impl FnOnce() -> T,
+) -> Result<T, Box<dyn std::any::Any + Send>> {
+    // Rust's default panic hook runs before catch_unwind. Keep its existing
+    // behavior for other panics, but do not let provider panic payloads reach
+    // stderr or the application's records.
+    let _guard = ProviderPanicHookGuard::enter();
+    catch_unwind(AssertUnwindSafe(operation))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ProviderId(String);
@@ -463,7 +506,17 @@ impl SearchCoordinator {
         let mut seen_providers = BTreeSet::new();
         let mut eligible = Vec::new();
         for provider in providers {
-            let descriptor = provider.descriptor();
+            let descriptor = match catch_provider_unwind(|| provider.descriptor()) {
+                Ok(descriptor) => descriptor,
+                Err(_) => {
+                    issues.push(ProviderIssue {
+                        provider_id: ProviderId::new("unknown")
+                            .expect("the generic provider ID is valid"),
+                        kind: ProviderIssueKind::Failed(ProviderError::Failed),
+                    });
+                    continue;
+                }
+            };
             if !query.provider_selection.includes(&descriptor.id) {
                 continue;
             }
@@ -511,7 +564,7 @@ impl SearchCoordinator {
                 } else {
                     // A crash is an answer too: without one the caller would
                     // wait for the deadline and report a timeout.
-                    catch_unwind(AssertUnwindSafe(|| provider.answer(&provider_query)))
+                    catch_provider_unwind(|| provider.answer(&provider_query))
                         .unwrap_or(Err(ProviderError::Failed))
                 };
                 drop(slot);
@@ -529,7 +582,8 @@ impl SearchCoordinator {
         }
         drop(sender);
 
-        let deadline = Instant::now() + self.provider_timeout;
+        let deadline = Instant::now().checked_add(self.provider_timeout);
+        let poll_interval = Duration::from_millis(10);
         let mut candidates = Vec::new();
         while !pending.is_empty() {
             if query.cancellation.is_cancelled() {
@@ -540,11 +594,12 @@ impl SearchCoordinator {
                 return Err(SearchError::StaleRequest);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let wait = remaining.min(Duration::from_millis(10));
+            let wait = deadline
+                .map(|deadline| deadline.saturating_duration_since(now).min(poll_interval))
+                .unwrap_or(poll_interval);
             match receiver.recv_timeout(wait) {
                 Ok((descriptor, Ok(answer))) => {
                     pending.remove(&descriptor.id);

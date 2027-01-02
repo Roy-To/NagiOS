@@ -41,6 +41,18 @@ fn provider(
     })
 }
 
+struct DescriptorPanics(&'static str);
+
+impl SearchProvider for DescriptorPanics {
+    fn descriptor(&self) -> ProviderDescriptor {
+        panic!("{}", self.0)
+    }
+
+    fn search(&self, _: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        unreachable!("a provider with a panicking descriptor is never started")
+    }
+}
+
 fn note(title: &str, tags: &[&str]) -> SearchCandidate {
     SearchCandidate {
         identity: SearchIdentity::Object(ObjectId(1)),
@@ -149,6 +161,66 @@ fn a_provider_that_stops_by_itself_is_not_an_empty_answer() {
         problems(&response),
         [("files", ProviderIssueKind::Failed(ProviderError::Cancelled))]
     );
+}
+
+#[test]
+fn descriptor_panic_is_generic_and_keeps_other_provider_results() {
+    const DESCRIPTOR_PANIC_PAYLOAD: &str = "descriptor panic payload must stay private";
+    const ANSWER_PANIC_PAYLOAD: &str = "answer panic payload must stay private";
+
+    let descriptor_panics: Arc<dyn SearchProvider> =
+        Arc::new(DescriptorPanics(DESCRIPTOR_PANIC_PAYLOAD));
+    let answer_panics = provider("activity", |_| panic!("{ANSWER_PANIC_PAYLOAD}"));
+    let unknown_id_result = provider("unknown", |_| {
+        Ok(vec![SearchCandidate {
+            identity: SearchIdentity::Object(ObjectId(2)),
+            ..note("plan from unknown-id provider", &[])
+        }])
+    });
+    let healthy = provider("notes", |_| {
+        Ok(vec![SearchCandidate {
+            identity: SearchIdentity::Object(ObjectId(3)),
+            ..note("plan from notes", &[])
+        }])
+    });
+
+    let response = search(
+        &coordinator(5_000),
+        "plan",
+        &[descriptor_panics, answer_panics, unknown_id_result, healthy],
+    );
+
+    assert_eq!(
+        problems(&response),
+        [
+            ("activity", ProviderIssueKind::Failed(ProviderError::Failed)),
+            ("unknown", ProviderIssueKind::Failed(ProviderError::Failed)),
+        ]
+    );
+    assert!(response
+        .results
+        .iter()
+        .any(|result| result.provider_id.as_str() == "unknown"));
+    assert!(response
+        .results
+        .iter()
+        .any(|result| result.provider_id.as_str() == "notes"));
+
+    let public_record = format!("{response:?}");
+    assert!(!public_record.contains(DESCRIPTOR_PANIC_PAYLOAD));
+    assert!(!public_record.contains(ANSWER_PANIC_PAYLOAD));
+}
+
+#[test]
+fn maximum_provider_timeout_does_not_overflow() {
+    let response = search(
+        &SearchCoordinator::new(Duration::MAX, 100),
+        "plan",
+        &[healthy()],
+    );
+
+    assert_eq!(response.results.len(), 1);
+    assert!(response.provider_issues.is_empty());
 }
 
 #[test]
