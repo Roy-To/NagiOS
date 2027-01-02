@@ -1222,12 +1222,60 @@ fn a_refused_system_leaves_data_as_it_was_and_an_accepted_one_keeps_sets_apart()
         developer_mode: false,
         require_signature: true,
     };
+    let old = signed_package(MANIFEST, &key);
     let sample = signed_package(SAMPLE, &key);
-    let data = TestPackagePersistence::new();
-    data.open_adapter().replace_snapshot(&[]).unwrap();
-    let system = TestPackagePersistence::new();
-    fs::write(system.path.join(NAMES[0]), signed_package(MANIFEST, &key)).unwrap();
-    let boot = || {
+    let whole = TestPackagePersistence::new();
+    fs::write(whole.path.join(NAMES[0]), &old).unwrap();
+    fs::write(
+        whole.path.join(NAMES[1]),
+        signed_package(OTHER_MANIFEST, &key),
+    )
+    .unwrap();
+    let incomplete = TestPackagePersistence::new();
+    fs::write(incomplete.path.join(NAMES[0]), &old).unwrap();
+
+    // The two built-in packages and the sample need three more generations,
+    // and u64::MAX is never one of them.
+    for (highest, system, refused) in [
+        (0, &whole, None),
+        (
+            0,
+            &incomplete,
+            Some(PackageServiceSessionOwnerError::PackageBlobUnavailable),
+        ),
+        (u64::MAX - 4, &whole, None),
+        (
+            u64::MAX - 3,
+            &whole,
+            Some(PackageServiceSessionOwnerError::Package(
+                PackageError::InvalidGeneration,
+            )),
+        ),
+    ] {
+        let data = TestPackagePersistence::new();
+        let kept = usize::from(highest > 0);
+        if highest > 0 {
+            // A copy that an earlier System installed.
+            let digest: [u8; 32] = Sha256::digest(&old).into();
+            data.open_adapter().insert_immutable(&digest, &old).unwrap();
+            let view = PackageView::parse(&old).unwrap();
+            let record = InstalledPackageDigestRecord::from_parts(
+                view.manifest().app_id(),
+                highest,
+                digest,
+                Sha256::digest(view.executable()).into(),
+                old.len() as u32,
+                view.executable().len() as u32,
+            )
+            .unwrap();
+            data.open_adapter().replace_snapshot(&[record]).unwrap();
+        } else {
+            data.open_adapter().replace_snapshot(&[]).unwrap();
+        }
+        let (index, _) = durable_index_snapshot(&data, kept);
+        let bodies = stored_body_names(&data);
+
+        // The order of a boot that installs the development sample.
         let mut installed = PackageServiceSessionOwner::restore_from_persistent_storage(
             Some(&trusted),
             policy,
@@ -1235,42 +1283,34 @@ fn a_refused_system_leaves_data_as_it_was_and_an_accepted_one_keeps_sets_apart()
             &data.open_adapter(),
         )
         .unwrap();
-        PackageServiceSessionOwner::admit_system_around_install(
-            &mut installed,
-            |installed| boot_system(&trusted, installed, &system.path, NAMES),
-            |installed| {
-                installed
-                    .install_with_persistent_storage(
-                        &sample,
-                        policy,
-                        &mut data.open_adapter(),
-                        &mut data.open_adapter(),
-                    )
-                    .map(|_| ())
-            },
-        )
-    };
-
-    // The sample is valid, but this System lacks one built-in package.
-    let (before, _) = durable_index_snapshot(&data, 0);
-    assert_eq!(
-        boot().err(),
-        Some(PackageServiceSessionOwnerError::PackageBlobUnavailable)
-    );
-    assert_eq!(durable_index_snapshot(&data, 0).0, before);
-    assert!(stored_body_names(&data).is_empty());
-
-    let other = signed_package(OTHER_MANIFEST, &key);
-    fs::write(system.path.join(NAMES[1]), &other).unwrap();
-    let (owner, store) = boot().unwrap();
-    let (_, records) = durable_index_snapshot(&data, 1);
-    let sample_generation = records.iter().flatten().next().unwrap().generation();
-    for id in [&b"org.nagi.fixture"[..], b"org.nagi.other"] {
-        let bytes = owner
-            .read_installed_system_service_package(id, &store)
+        let admitted = boot_system(&trusted, &installed, &system.path, NAMES);
+        if let Some(refused) = refused {
+            assert_eq!(admitted.err(), Some(refused), "{highest}");
+            assert_eq!(durable_index_snapshot(&data, kept).0, index);
+            assert_eq!(stored_body_names(&data), bodies);
+            continue;
+        }
+        let (owner, store) = admitted.unwrap();
+        installed
+            .install_with_persistent_storage(
+                &sample,
+                policy,
+                &mut data.open_adapter(),
+                &mut data.open_adapter(),
+            )
             .unwrap();
-        let admitted = owner.capture_for_system_service(&bytes, id).unwrap();
-        assert!(admitted.generation() > sample_generation);
+        let (_, records) = durable_index_snapshot(&data, kept + 1);
+        for id in [&b"org.nagi.fixture"[..], b"org.nagi.other"] {
+            let bytes = owner
+                .read_installed_system_service_package(id, &store)
+                .unwrap();
+            let snapshot = owner.capture_for_system_service(&bytes, id).unwrap();
+            assert!(owner.lease_for_system_service_dispatch(&snapshot).is_ok());
+            assert!(records
+                .iter()
+                .flatten()
+                .all(|record| record.generation() < snapshot.generation()));
+        }
     }
 }
 

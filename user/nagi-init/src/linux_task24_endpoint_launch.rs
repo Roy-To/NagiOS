@@ -292,21 +292,16 @@ pub(super) fn restore_release_system_packages<'key>(
         &persistence,
     )
     .map_err(|_| BackendError::IdentityRejected)?;
-    let admit = |installed: &PackageServiceSessionOwner<'key>| {
-        admit_release_system_packages(product_key, system, installed)
-    };
-    #[cfg(not(nagi_dev_sdk_sample))]
-    let (owner, system_store, admitted) = admit(&installed)?;
+    let (owner, system_store, admitted) =
+        admit_release_system_packages(product_key, system, &installed)?;
     // The sample is written to Data, so a System that this boot refuses must
     // be refused first.
     #[cfg(nagi_dev_sdk_sample)]
-    let mut installed = installed;
-    #[cfg(nagi_dev_sdk_sample)]
-    let (owner, system_store, admitted) = PackageServiceSessionOwner::admit_system_around_install(
-        &mut installed,
-        admit,
-        |installed| install_development_sample(system, product_key, installed, &open_store),
-    )?;
+    let installed = {
+        let mut installed = installed;
+        install_development_sample(system, product_key, &mut installed, &open_store)?;
+        installed
+    };
     for line in admitted {
         super::log_pid1_stderr(format_args!("nagi-init: System package admitted {line}"));
     }

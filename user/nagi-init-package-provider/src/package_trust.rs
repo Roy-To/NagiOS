@@ -626,7 +626,9 @@ impl<'key> PackageServiceSessionOwner<'key> {
     /// Data, and a record there never selects or replaces a built-in package,
     /// so each System runs its own packages after an update or a rollback.
     /// Generations are valid for this boot only. They start above those in
-    /// `installed`, which keeps the two sets apart.
+    /// `installed` and leave the next one free, so that the two sets stay apart
+    /// even if this boot then installs one package. Install it only after this
+    /// succeeded: a refused System must not have changed Data.
     pub fn from_system_packages(
         trusted_key: &'key [u8; 32],
         installed: &PackageServiceSessionOwner<'_>,
@@ -648,7 +650,7 @@ impl<'key> PackageServiceSessionOwner<'key> {
             let bytes =
                 read(index).ok_or(PackageServiceSessionOwnerError::PackageBlobUnavailable)?;
             let generation = highest
-                .checked_add(index as u64 + 1)
+                .checked_add(index as u64 + 2)
                 .ok_or(PackageServiceSessionOwnerError::GenerationSaturated)?;
             packages.push((bytes, generation));
         }
@@ -688,19 +690,6 @@ impl<'key> PackageServiceSessionOwner<'key> {
         owner.load_digest_records(&records, count)?;
         owner.system_image = true;
         Ok((owner, SystemPackageStore { admitted, read }))
-    }
-
-    /// Admit this boot's System, and let `install` change Data only if that
-    /// succeeded. The System is then admitted again, because its generations
-    /// must stay above those that `install` has just added.
-    pub fn admit_system_around_install<T, E>(
-        installed: &mut Self,
-        admit: impl Fn(&Self) -> Result<T, E>,
-        install: impl FnOnce(&mut Self) -> Result<(), E>,
-    ) -> Result<T, E> {
-        drop(admit(installed)?);
-        install(installed)?;
-        admit(installed)
     }
 
     fn ensure_mutable(&self) -> Result<(), PackageServiceSessionOwnerError> {
