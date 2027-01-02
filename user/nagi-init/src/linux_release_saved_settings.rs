@@ -5,6 +5,7 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
+use crate::desktop_shell_model::AppId;
 use nagi_localization::Locale;
 
 #[cfg(any(test, feature = "linux-home-app"))]
@@ -13,22 +14,23 @@ use nagi_settings_watch_contract::Snapshot;
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
 use crate::settings_store::preferences::{
     ConfirmedSettingsCommit, Preferences, PreferencesError, ProfileSettingsWatch, ReadPreferences,
+    SettingsSnapshotScope,
 };
 
 // Cursors live only inside the authenticated Desktop owner process. Within
 // that process a closed or revoked owner never reuses its stream identity.
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 
-pub(super) struct SessionSettings {
+pub(super) struct SessionSettings<S: SettingsSnapshotScope = AuthorizedProfileSnapshot> {
     current: Preferences,
-    watch: Option<ProfileSettingsWatch<AuthorizedProfileSnapshot>>,
+    watch: Option<ProfileSettingsWatch<S>>,
     committed: Receiver<ConfirmedSettingsCommit>,
     publisher: SyncSender<ConfirmedSettingsCommit>,
     #[cfg(any(test, feature = "linux-home-app"))]
     home_settings: Option<Snapshot>,
 }
 
-impl SessionSettings {
+impl<S: SettingsSnapshotScope> SessionSettings<S> {
     pub(super) fn new(locale: Locale) -> Self {
         let (publisher, committed) = sync_channel(32);
         Self {
@@ -51,11 +53,13 @@ impl SessionSettings {
             .is_some_and(|watch| watch.observed_notification_focus() == Ok(false))
     }
 
-    pub(super) fn publisher_for_new_owner(&mut self) -> SyncSender<ConfirmedSettingsCommit> {
-        #[cfg(any(test, feature = "linux-home-app"))]
-        clear_subscription(&mut self.watch, &mut self.home_settings);
-        #[cfg(not(any(test, feature = "linux-home-app")))]
-        clear_subscription(&mut self.watch);
+    pub(super) fn publisher_for_app(&mut self, app: AppId) -> SyncSender<ConfirmedSettingsCommit> {
+        if app == AppId::Settings {
+            #[cfg(any(test, feature = "linux-home-app"))]
+            clear_subscription(&mut self.watch, &mut self.home_settings);
+            #[cfg(not(any(test, feature = "linux-home-app")))]
+            clear_subscription(&mut self.watch);
+        }
         self.publisher()
     }
 
@@ -65,7 +69,7 @@ impl SessionSettings {
 
     pub(super) fn refresh(
         &mut self,
-        issue_scope: impl FnOnce() -> Option<AuthorizedProfileSnapshot>,
+        issue_scope: impl FnOnce() -> Option<S>,
         login_locale: impl FnOnce() -> Option<Locale>,
         mirror: impl FnOnce(Locale) -> io::Result<()>,
     ) -> Preferences {
@@ -105,10 +109,7 @@ impl SessionSettings {
         }
     }
 
-    fn open_watch(
-        &mut self,
-        scope: AuthorizedProfileSnapshot,
-    ) -> Result<ReadPreferences, PreferencesError> {
+    fn open_watch(&mut self, scope: S) -> Result<ReadPreferences, PreferencesError> {
         let stream = NEXT_STREAM
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 last.checked_add(1)
@@ -281,38 +282,37 @@ mod tests {
 
     #[test]
     fn fresh_home_settings_owner_replaces_the_previous_subscriber_view() {
-        let (old_watch, _) = ProfileSettingsWatch::open(
-            Stored(Ok(Some(saved()))),
-            NonZeroU64::new(1).unwrap(),
-            CURRENT.locale,
-        )
-        .unwrap();
-        let mut old_watch = Some(old_watch);
-        let old_view = refresh_subscriber(old_watch.as_mut().unwrap(), None).unwrap();
+        let mut settings = SessionSettings::<Stored>::new(CURRENT.locale);
+        settings.refresh(|| Some(Stored(Ok(Some(saved())))), || None, |_| Ok(()));
+        let old_view = refresh_subscriber(settings.watch.as_mut().unwrap(), None).unwrap();
         assert_eq!(
             old_view.settings.language,
             nagi_settings_watch_contract::Language::JaJp
         );
+        settings.home_settings = Some(old_view.clone());
 
-        let mut old_cache = Some(old_view.clone());
-        clear_subscription(&mut old_watch, &mut old_cache);
-        assert!(old_watch.is_none());
-        assert!(old_cache.is_none());
+        let _ = settings.publisher_for_app(AppId::Notes);
+        assert!(settings.watch.is_some());
+        assert_eq!(settings.home_settings, Some(old_view.clone()));
 
-        let (mut restarted, _) = ProfileSettingsWatch::open(
-            Stored(Ok(None)),
-            NonZeroU64::new(2).unwrap(),
-            CURRENT.locale,
-        )
-        .unwrap();
-        let current_view = refresh_subscriber(&mut restarted, old_cache).unwrap();
-        assert_ne!(current_view.cursor, old_view.cursor);
-        assert_eq!(current_view, restarted.snapshot().unwrap());
+        let _ = settings.publisher_for_app(AppId::Settings);
+        assert!(settings.watch.is_none());
+        assert!(settings.home_settings.is_none());
+
+        let refreshed = encode_replacement(None, CURRENT.locale, CURRENT.theme)
+            .unwrap()
+            .1;
+        settings.refresh(|| Some(Stored(Ok(Some(refreshed)))), || None, |_| Ok(()));
+        assert!(settings.watch.is_some());
+        let restarted_view =
+            refresh_subscriber(settings.watch.as_mut().unwrap(), settings.home_settings).unwrap();
+        settings.home_settings = Some(restarted_view.clone());
+        assert_ne!(restarted_view.cursor, old_view.cursor);
         assert_eq!(
-            current_view.settings.language,
+            restarted_view.settings.language,
             nagi_settings_watch_contract::Language::EnUs
         );
-        assert!(!current_view.settings.notifications);
+        assert!(!restarted_view.settings.notifications);
     }
 
     #[test]
