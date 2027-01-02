@@ -11,7 +11,13 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
-from home_focus_frames import FOCUS_LABEL, has_focus_setting
+from home_focus_frames import (
+    _focus_glyphs,
+    _pid1_ascii_glyphs,
+    focus_label_bitmap,
+    focus_label_text,
+    has_focus_setting,
+)
 from home_search_frames import load_glyphs, text_pixels
 from main_image_data import DataError, ProfileSettings, SettingsReadback, profile_settings_from_tree
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
@@ -412,6 +418,7 @@ class BothInputsTests(unittest.TestCase):
         artifacts = {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}
         criteria = {name: True for name in REQUIRED_CRITERIA}
         keyboard = {"scope": "development_guest", "locale": "ja", "passed": True,
+                    "boot_exit_codes": [0, 0],
                     "launch_input": "keyboard", "source": source,
                     "artifacts": artifacts, "criteria": criteria}
         if include_home:
@@ -636,22 +643,117 @@ class HomeInputTests(unittest.TestCase):
                     self.assertFalse(flow.home_focus_frame(wrong, locale, focus_enabled=False))
 
     def test_profile_settings_focus_compares_the_complete_displayed_label(self):
-        for locale, enabled in FOCUS_LABEL:
+        self.assertEqual(focus_label_text("ja", True), "ホームの通知を隠す: オン")
+        self.assertEqual(focus_label_text("ja", False), "ホームの通知を隠す: オフ")
+        for locale in ("en", "ja"):
+            for enabled in (False, True):
+                with self.subTest(locale=locale, enabled=enabled):
+                    pixels = bytearray(bytes((28, 39, 52)) * 320 * 200)
+                    header = (4 * 320 + 315) * 3
+                    pixels[header:header + 3] = bytes((11, 17, 26))
+                    width, rows = focus_label_bitmap(locale, enabled)
+                    for y, row in enumerate(rows, 68):
+                        for x in range(width):
+                            if row & (1 << x):
+                                start = (y * 320 + 14 + x) * 3
+                                pixels[start:start + 3] = bytes((237, 243, 246))
+                    header_ppm = b"P6\n320 200\n255\n"
+                    self.assertTrue(has_focus_setting(header_ppm + pixels, locale, enabled))
+                    self.assertFalse(has_focus_setting(header_ppm + pixels, locale, not enabled))
+                    pixels[header:header + 3] = bytes((28, 39, 52))
+                    self.assertFalse(has_focus_setting(header_ppm + pixels, locale, enabled))
+
+    def test_focus_glyph_parser_reads_pid1_initializer_and_fails_closed(self):
+        glyphs = _focus_glyphs()
+        self.assertEqual(glyphs["F"], (6, 7, (0x3e, 0x20, 0x20, 0x3c, 0x20, 0x20, 0x20, 0, 0)))
+        self.assertEqual(glyphs[":"], (6, 7, (0, 0x08, 0x08, 0, 0x08, 0x08, 0, 0, 0)))
+        self.assertEqual(glyphs[" "], (6, 7, (0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        with self.assertRaisesRegex(ValueError, "missing PID 1 ASCII glyph initializer"):
+            _pid1_ascii_glyphs(
+                "const GLYPH_COUNT: usize = 1; "
+                "static NAGI_FONT_GLYPHS: [[u8; 8]; GLYPH_COUNT] = [];\n"
+            )
+        with self.assertRaisesRegex(ValueError, "incomplete PID 1 ASCII glyph table"):
+            _pid1_ascii_glyphs(
+                "const GLYPH_COUNT: usize = 1; "
+                "static NAGI_FONT_GLYPHS: [[u8; 8]; GLYPH_COUNT] = [\n];\n"
+            )
+
+    def test_profile_focus_matches_independent_fixed_english_and_japanese_frames(self):
+        # These fixed rasters are independent of focus_label_bitmap(), which is
+        # the recognizer under test. They lock both localized labels and the
+        # ASCII cells that PID 1 actually paints in each label.
+        fixed_rasters = {
+            ("en", False): (
+                105,
+                (
+                    0x3060E00000100000000000001F,
+                    0x811100107101C6C01E2238701,
+                    0x8111001089622540012244881,
+                    0x3C7910000F99225400E220488F,
+                    0x8111001009122540102204881,
+                    0x8111001089122540103244881,
+                    0x810E000071E1C4400F2C38701,
+                    0,
+                    0,
+                ),
+            ),
+            ("en", True): (
+                98,
+                (
+                    0xE00000100000000000001F,
+                    0x69100107101C6C01E2238701,
+                    0x991001089622540012244881,
+                    0x8910000F99225400E220488F,
+                    0x891001009122540102204881,
+                    0x891001089122540103244881,
+                    0x88E000071E1C4400F2C38701,
+                    0,
+                    0,
+                ),
+            ),
+            ("ja", False): (
+                124,
+                (
+                    0,
+                    0x100020000008000000000000,
+                    0x200010203F808388F20401000010,
+                    0x3F8FE0000FE2D83E2B8701F008000FE,
+                    0x300B00010303D88C294E82480800010,
+                    0x100300010383D87E2FCFF248483F854,
+                    0x1802C0000283F83A290FC2284C00096,
+                    0xC026000038398082B0AC238E400092,
+                    0x7030000018268483C88E190BE00018,
+                ),
+            ),
+            ("ja", True): (
+                124,
+                (
+                    0,
+                    0x100020000008000000000000,
+                    0x200010203F808388F20401000010,
+                    0x30FE0000FE2D83E2B8701F008000FE,
+                    0x220B00010303D88C294E82480800010,
+                    0x200300010383D87E2FCFF248483F854,
+                    0x1802C0000283F83A290FC2284C00096,
+                    0xC026000038398082B0AC238E400092,
+                    0x3830000018268483C88E190BE00018,
+                ),
+            ),
+        }
+        for (locale, enabled), (width, rows) in fixed_rasters.items():
             with self.subTest(locale=locale, enabled=enabled):
                 pixels = bytearray(bytes((28, 39, 52)) * 320 * 200)
                 header = (4 * 320 + 315) * 3
                 pixels[header:header + 3] = bytes((11, 17, 26))
-                width, rows = FOCUS_LABEL[locale, enabled]
                 for y, row in enumerate(rows, 68):
                     for x in range(width):
                         if row & (1 << x):
                             start = (y * 320 + 14 + x) * 3
                             pixels[start:start + 3] = bytes((237, 243, 246))
-                header_ppm = b"P6\n320 200\n255\n"
-                self.assertTrue(has_focus_setting(header_ppm + pixels, locale, enabled))
-                self.assertFalse(has_focus_setting(header_ppm + pixels, locale, not enabled))
-                pixels[header:header + 3] = bytes((28, 39, 52))
-                self.assertFalse(has_focus_setting(header_ppm + pixels, locale, enabled))
+                fixed_frame = b"P6\n320 200\n255\n" + pixels
+                self.assertTrue(has_focus_setting(fixed_frame, locale, enabled))
+                self.assertFalse(has_focus_setting(fixed_frame, locale, not enabled))
 
     def test_focus_witness_uses_a_private_serial_window(self):
         from notification_snapshot_receipt import FOCUS_PAINT_MARKER, read_focus_paint, redact_focus_paint
@@ -921,6 +1023,7 @@ class HomeInputTests(unittest.TestCase):
                  patch.object(flow, "Guest") as guest, \
                  patch.object(runner, "first_boot", side_effect=flow.FlowError("synthetic failure")):
                 guest.return_value.stop.side_effect = stop
+                guest.return_value.process.returncode = 0
                 result = runner.run()
             self.assertFalse(result["passed"])
             self.assertEqual(result["error"], "synthetic failure")
@@ -958,6 +1061,7 @@ class HomeInputTests(unittest.TestCase):
                  patch.object(runner, "second_boot", side_effect=flow.FlowError("unexpected second boot")), \
                  patch.object(flow, "read_profile_settings") as readback, \
                  patch.object(flow, "require_focus_notices") as observe:
+                guest.return_value.process.returncode = 0
                 guest.return_value.stop.side_effect = change_uuid
                 result = runner.run()
             self.assertFalse(result["passed"])
@@ -1090,7 +1194,10 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(flow.FlowError, "owner binding changed"):
                     flow.profile_settings_receipt(saved, reopened, "ja")
 
-    def settings_data_result(self, *, stopped_readback=None, final_readback=None, uuid=b"1" * 16):
+    def settings_data_result(
+        self, *, stopped_readback=None, final_readback=None, uuid=b"1" * 16,
+        mismatched_boot=None, focus_cycle=False, failed_boot=None,
+    ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / "data-template.raw"
@@ -1102,26 +1209,57 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             pins = dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)
             pins["data-template.raw"] = flow.hashlib.sha256(template.read_bytes()).hexdigest()
             identity = {"source": source, "artifacts": pins}
-            report = flow.Flow(root, root / "result", "ja", source=source, profile_settings=True)
-            readback = SettingsReadback(ProfileSettings(3, "ja-JP", True, "standard", "dark"),
-                                        (b"fixture owner binding",))
+            if focus_cycle:
+                (root / "build.json").write_text('{"home_notification_display": true}')
+            report = flow.Flow(
+                root, root / "result", "ja", source=source, profile_settings=True,
+                include_home=focus_cycle, home_notification_display=focus_cycle,
+                home_focus_cycle=focus_cycle,
+            )
+            report.home_search_observed = focus_cycle
+            report.focus_notice = "a" * 64 if focus_cycle else None
+            if focus_cycle:
+                for opening, action, closing in flow.APP_INPUT_CAPTURES.values():
+                    for screen, digest_byte in zip((opening, action, closing), "abc"):
+                        report.steps.append({"screen": f"01-{screen}.png", "sha256": digest_byte * 64})
+            # The pinned development image runs a release-profile PID 1.
+            expected_binding = (
+                b"nagi-notes-app-root-selected-release-data-v1\0"
+                b"\x24\0\0\0\0\0\0\0"
+                b"31313131-3131-3131-3131-313131313131"
+            )
+            digest = flow.hashlib.sha256(expected_binding).hexdigest().encode("ascii")
+            choices = ProfileSettings(3, "ja-JP", True, "standard", "dark")
             persisted = {"notes": True, "calendar": True, "files": True}
 
             def read_settings(data):
                 if stopped_readback:
                     stopped_readback(data)
-                return readback
+                observed = b"0" * 64 if guest.call_count == mismatched_boot else digest
+                return SettingsReadback(choices, (b"fixture owner binding", b"1", b"2", b"3", observed))
 
             def read_saved_text(data):
                 if final_readback:
                     final_readback(data)
                 return persisted
 
-            with patch.object(flow, "evidence", return_value=identity), patch.object(flow, "Guest") as guest, \
-                 patch.object(report, "first_boot"), patch.object(report, "second_boot", return_value=persisted), \
+            with patch.object(flow, "evidence", return_value=identity), \
+                 patch.object(flow, "input_acceptance_preflight", return_value=identity), \
+                 patch.object(flow, "Guest") as guest, patch.object(report, "first_boot"), \
+                 patch.object(report, "second_boot", return_value=persisted), \
                  patch.object(flow, "read_profile_settings", side_effect=read_settings), \
+                 patch.object(flow, "require_focus_notices") as observe, \
                  patch.object(flow, "saved_text", side_effect=read_saved_text):
+                guest.return_value.boot_media.return_value = ["system", "data"]
+                guest.return_value.stop.side_effect = lambda: setattr(
+                    guest.return_value.process, "returncode", 29 if guest.call_count == failed_boot else 0,
+                )
                 result = report.run()
+            if focus_cycle and mismatched_boot != 1 and failed_boot != 1:
+                observe.assert_called_once()
+                self.assertEqual(observe.call_args.args[1], {(b"1", b"2", b"3"): "a" * 64})
+            if focus_cycle and (mismatched_boot == 1 or failed_boot == 1):
+                observe.assert_not_called()
             return result, guest.call_count
 
     def test_profile_result_rejects_data_replaced_during_the_last_readback(self):
@@ -1141,6 +1279,40 @@ class SettingsInputEvidenceTests(unittest.TestCase):
         self.assertEqual(boots, 2)
         self.assertTrue(result["passed"], result.get("error"))
         self.assertTrue(result["profile_settings"]["same_data_reboot"])
+
+    def test_profile_result_rejects_owner_data_binding_mismatch_on_either_boot(self):
+        for focus_cycle in (False, True):
+            for boot in (1, 2):
+                with self.subTest(boot=boot, focus_cycle=focus_cycle):
+                    result, boots = self.settings_data_result(mismatched_boot=boot, focus_cycle=focus_cycle)
+                    self.assertEqual(boots, boot)
+                    self.assertFalse(result["passed"])
+                    self.assertIn("Settings owner binding does not match the selected Data", result["error"])
+                    self.assertNotIn("profile_settings", result)
+                    self.assertNotIn("home_focus_cycle", result)
+
+    def test_profile_result_checks_clean_exit_before_stopped_readback(self):
+        for focus_cycle in (False, True):
+            for boot in (1, 2):
+                with self.subTest(boot=boot, focus_cycle=focus_cycle):
+                    readback = Mock()
+                    result, boots = self.settings_data_result(
+                        stopped_readback=readback, focus_cycle=focus_cycle, failed_boot=boot,
+                    )
+                    self.assertEqual(boots, boot)
+                    self.assertEqual(readback.call_count, boot - 1)
+                    self.assertFalse(result["passed"])
+                    self.assertEqual(result["boot_exit_codes"], [0] * (boot - 1) + [29])
+                    self.assertIn(f"QEMU boot {boot} exited unsuccessfully", result["error"])
+                    self.assertNotIn("profile_settings", result)
+                    self.assertNotIn("home_focus_cycle", result)
+
+    def test_focus_cycle_keeps_the_pinned_settings_owner(self):
+        result, boots = self.settings_data_result(focus_cycle=True)
+        self.assertEqual(boots, 2)
+        self.assertTrue(result["passed"], result.get("error"))
+        self.assertTrue(result["profile_settings"]["same_data_reboot"])
+        self.assertTrue(result["home_focus_cycle"])
 
     def test_profile_result_rejects_an_invalid_initial_data_uuid_before_boot(self):
         result, boots = self.settings_data_result(uuid=bytes(16))

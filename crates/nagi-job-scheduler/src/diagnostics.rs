@@ -59,12 +59,31 @@ pub enum JobEventReason {
     DiagnosticsUnavailable,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgressSummary {
     code: ProgressCode,
     completed: u64,
     total: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgressSummaryWire {
+    code: ProgressCode,
+    completed: u64,
+    total: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for ProgressSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ProgressSummaryWire::deserialize(deserializer)?;
+        Self::new(wire.code, wire.completed, wire.total)
+            .map_err(|_| serde::de::Error::custom("invalid progress range"))
+    }
 }
 
 impl ProgressSummary {

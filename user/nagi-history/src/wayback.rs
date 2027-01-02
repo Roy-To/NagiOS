@@ -465,6 +465,9 @@ impl CheckpointStore {
             .ok_or(CheckpointError::Capacity)?;
         let record = draft.into_record(id)?;
         let event = draft.creation_activity(id)?;
+        let event = event
+            .validate_for_append()
+            .map_err(CheckpointError::Activity)?;
         let event_id = activity.append(event).map_err(CheckpointError::Activity)?;
         if self.records[destination].is_none() {
             self.length += 1;
@@ -521,6 +524,9 @@ impl CheckpointStore {
         if let Some(transaction_id) = record.transaction_id {
             event = event.with_transaction(transaction_id);
         }
+        let event = event
+            .validate_for_append()
+            .map_err(CheckpointError::Activity)?;
         self.records[index]
             .as_mut()
             .ok_or(CheckpointError::NotFound)?
@@ -1553,6 +1559,9 @@ pub fn prepare_restore_plan(
             crate::activity::PrivacyClass::PublicMetadata,
         )
         .map_err(RestoreError::Activity)?;
+    let event = event
+        .validate_for_append()
+        .map_err(RestoreError::Activity)?;
     let plan_event_id = activity.append(event).map_err(RestoreError::Activity)?;
     Ok(RestorePlan {
         id,
@@ -1974,6 +1983,9 @@ pub fn execute_restore<C: CheckpointWriteStore>(
             )
             .map_err(RestoreError::Activity)?;
     }
+    let event = event
+        .validate_for_append()
+        .map_err(RestoreError::Activity)?;
     let event_id = activity.append(event).map_err(RestoreError::Activity)?;
     Ok(RestoreOutcome {
         event_id,
@@ -3578,12 +3590,15 @@ pub mod sandbox {
                     self.ledger.can_append_events(count)
                 }
 
-                fn append(&mut self, draft: ActivityDraft) -> Result<EventId, ActivityError> {
+                fn append(
+                    &mut self,
+                    draft: crate::activity::ValidatedActivityDraft,
+                ) -> Result<EventId, ActivityError> {
                     self.attempts += 1;
                     if self.attempts == 1 {
                         return Err(ActivityError::Capacity);
                     }
-                    self.ledger.append(draft)
+                    self.ledger.append_validated(draft)
                 }
             }
 
