@@ -280,8 +280,8 @@ impl<S: FnMut(bool) -> io::Result<()>> DeletionAccess<S> {
     }
 }
 
-/// Notes in the boot log that a save was refused while Data had no room. The
-/// refusal may still have another reason; the Files service does not pass it on.
+/// Notes in the boot log that Files could not save a new item because Data had
+/// no room. Ask only after the storage itself reported that it was full.
 pub(super) struct RefusedSaves {
     reported: bool,
 }
@@ -291,8 +291,9 @@ impl RefusedSaves {
         Self { reported: false }
     }
 
-    /// The free blocks to report after a refused save, or nothing if there was
-    /// room. Reports once, so that an app cannot fill the log by asking again.
+    /// The free blocks to report after such a save, or nothing if blocks were
+    /// left, because then something else ran out. Reports once, so that an app
+    /// cannot fill the log by asking again.
     pub(super) fn without_room(&mut self) -> Option<u64> {
         self.check(|| Space::read(&File::open("/run/nagi/data")?))
     }

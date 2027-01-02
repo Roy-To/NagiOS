@@ -123,6 +123,8 @@ struct ScopedProbeProvider {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FailAfterApplying {
     Create,
+    /// Fails before anything is applied.
+    CreateWithoutRoom,
     Copy,
     Rename,
     Move,
@@ -198,6 +200,9 @@ impl FilesystemProvider for ScopedProbeProvider {
     ) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
         self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::CreateWithoutRoom) {
+            return Err(crate::FilesError::new(FilesErrorKind::StorageFull));
+        }
         let entry = self.inner.create_folder(parent, name)?;
         self.applied_mutations.fetch_add(1, Ordering::Relaxed);
         if self.fail_after == Some(FailAfterApplying::Create) {
@@ -390,6 +395,47 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
 
     assert_eq!(scopes.load(Ordering::Relaxed), 1);
     assert_eq!(primitive_calls.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_new_item_that_found_the_storage_full_is_observed() {
+    use crate::owner_channel::{dispatch_observing_full_storage, Reply, Request};
+
+    let allowed = full_capabilities;
+    let denied = || CapabilitySet::from_grants([]);
+    let without_room = Some(FailAfterApplying::CreateWithoutRoom);
+    for (fail_after, rights, observed, uncertain) in [
+        (without_room, allowed(), true, true),
+        (without_room, denied(), false, false),
+        (Some(FailAfterApplying::Create), allowed(), false, true),
+        (None, allowed(), false, false),
+    ] {
+        let provider = ScopedProbeProvider {
+            inner: InMemoryProvider::new(),
+            fail_after,
+            ..ScopedProbeProvider::default()
+        };
+        let mut service = FilesService::new(provider, rights);
+        let mut found_no_room = false;
+        let reply = dispatch_observing_full_storage(
+            &mut service,
+            Request::Create {
+                parent: String::new(),
+                name: "folder".into(),
+            },
+            None,
+            &mut || Ok(()),
+            &mut || found_no_room = true,
+        );
+        assert_eq!(found_no_room, observed, "{fail_after:?}");
+        // The app gets the answer it got before the cause was named.
+        assert_eq!(
+            matches!(reply, Reply::ReconciliationRequired),
+            uncertain,
+            "{fail_after:?}"
+        );
+    }
 }
 
 #[cfg(unix)]

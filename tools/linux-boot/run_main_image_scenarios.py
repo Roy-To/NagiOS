@@ -85,10 +85,12 @@ from run_qemu_child import qmp_command
 LOGIN_DENIED = "nagi-init: release Login authentication denied"
 # PID 1 logs this only after the screen with the reason was drawn.
 DATA_FULL_SHOWN = "nagi-init: startup stop shown reason=data_full"
-# PID 1 writes this only after a Files save reached it and was refused while
-# Data had no room left for app saves.
+# PID 1 writes this only when creating a Files item failed because the storage
+# was full. Other failures do not write it.
 SAVE_REFUSED_FULL = re.compile(
-    r"nagi-init: Files save refused; Data has (\d+) blocks left for app saves\s*$")
+    r"nagi-init: Files found no room for a new item; Data has (\d+) blocks left for app saves\s*$")
+# PID 1 reports only fewer blocks than this (LEAST_FOR_A_SAVE).
+LEAST_FOR_A_SAVE = 16
 # Adding an item from outside may also use a block for the folder or the file's
 # block map, so filling can end a little below the limit.
 FILL_TOLERANCE = 16
@@ -1424,7 +1426,7 @@ def says_data_is_full(guest: Guest) -> bool:
 
 
 def blocks_left_at_refused_save(guest: Guest) -> int | None:
-    """What PID 1 reported for a Files save refused while Data had no room."""
+    """What PID 1 reported for a new Files item that Data had no room for."""
     for line in guest.lines():
         if found := SAVE_REFUSED_FULL.search(line):
             return int(found[1])
@@ -1507,11 +1509,12 @@ def data_full(s: Scenario) -> dict[str, bool]:
     # start then had none (#1119).
     checks["the user's saves leave the reserved blocks"] = used_up >= reserved
     # That proves nothing unless a save was turned away at the limit. An absent
-    # item alone could also mean that the input never became a request. PID 1 does
-    # not report the reason, so this does not show that the limit caused it.
+    # item alone could also mean that the input never became a request, or that
+    # the request failed for another reason.
     s.info["blocks left for app saves at a refused save"] = left_at_refusal
-    checks["a save request was refused at the limit"] = left_at_refusal is not None and any(
-        f"full-item-{number}" not in saved_files for number in range(1, 5))
+    checks["a save request was refused at the limit"] = (
+        left_at_refusal is not None and left_at_refusal < LEAST_FOR_A_SAVE
+        and any(f"full-item-{number}" not in saved_files for number in range(1, 5)))
 
     guest = s.boot()
     try:

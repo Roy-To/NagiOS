@@ -6,8 +6,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 mod dispatch;
 pub use dispatch::{
-    dispatch, dispatch_search, dispatch_search_with_index_hints, dispatch_with_check,
-    dispatch_with_directory_identity,
+    dispatch, dispatch_observing_full_storage, dispatch_search, dispatch_search_with_index_hints,
+    dispatch_with_check, dispatch_with_directory_identity,
 };
 
 use crate::{

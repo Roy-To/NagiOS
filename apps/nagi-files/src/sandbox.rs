@@ -2852,9 +2852,18 @@ fn map_io_error(error: std::io::Error) -> FilesError {
         std::io::ErrorKind::AlreadyExists => FilesErrorKind::AlreadyExists,
         std::io::ErrorKind::PermissionDenied => FilesErrorKind::PermissionDenied,
         std::io::ErrorKind::NotADirectory => FilesErrorKind::NotDirectory,
+        std::io::ErrorKind::StorageFull => FilesErrorKind::StorageFull,
         _ => FilesErrorKind::ProviderFailure,
     };
     FilesError::new(kind)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_full_storage_keeps_its_own_error_kind() {
+    let kind = |errno| map_destination_error(std::io::Error::from_raw_os_error(errno)).kind;
+    assert_eq!(kind(28), FilesErrorKind::StorageFull); // ENOSPC
+    assert_eq!(kind(5), FilesErrorKind::ProviderFailure); // EIO
 }
 
 #[cfg(any(target_os = "linux", test))]

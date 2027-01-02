@@ -234,19 +234,6 @@ pub(super) fn start(
     })
 }
 
-/// Requests that need room on Data and may not use the start reserve.
-fn adds_to_data(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::Create { .. }
-            | Request::Rename { .. }
-            | Request::Move { .. }
-            | Request::Copy { .. }
-            | Request::Duplicate { .. }
-            | Request::Restore { .. }
-    )
-}
-
 fn serve(
     root: &AuthorizedFilesRoot,
     channel: &UnixStream,
@@ -312,7 +299,7 @@ fn serve(
             Ok(())
         };
         let mut searchable_query = false;
-        let is_save = adds_to_data(&request);
+        let mut create_found_no_room = false;
         #[cfg(feature = "linux-home-app")]
         let selection = home_selection.take();
         let reply = wire::complete_request(request, check_child, |request| match request {
@@ -411,11 +398,12 @@ fn serve(
                 let directory_identity = None;
                 let trash = matches!(operation, Request::Trash { .. });
                 let dispatch = || {
-                    wire::dispatch_with_directory_identity(
+                    wire::dispatch_observing_full_storage(
                         &mut service,
                         operation,
                         directory_identity,
                         &mut check_listing,
+                        &mut || create_found_no_room = true,
                     )
                 };
                 if trash {
@@ -425,10 +413,10 @@ fn serve(
                 }
             }
         })?;
-        if is_save && matches!(reply, Reply::Rejected) {
+        if create_found_no_room {
             if let Some(blocks) = refused_saves.without_room() {
                 super::super::log_pid1_stderr(format_args!(
-                    "nagi-init: Files save refused; Data has {blocks} blocks left for app saves"
+                    "nagi-init: Files found no room for a new item; Data has {blocks} blocks left for app saves"
                 ));
             }
         }
@@ -750,32 +738,6 @@ impl Read for RequestReader<'_> {
 mod tests {
     use super::*;
     use nagi_files::InMemoryProvider;
-
-    #[test]
-    fn only_requests_held_to_the_app_limit_count_as_refused_saves() {
-        let resource = || wire::Reference {
-            location: "item".to_owned(),
-            id: "1-1".to_owned(),
-        };
-        let trash_id = || "1-1".to_owned();
-        assert!(adds_to_data(&Request::Create {
-            parent: String::new(),
-            name: "item".to_owned(),
-        }));
-        assert!(adds_to_data(&Request::Duplicate {
-            resource: resource()
-        }));
-        // These two may use the start reserve; the others do not save.
-        assert!(!adds_to_data(&Request::Trash {
-            resource: resource()
-        }));
-        assert!(!adds_to_data(&Request::RequestPermanentDelete {
-            trash_id: trash_id()
-        }));
-        assert!(!adds_to_data(&Request::Read {
-            resource: resource()
-        }));
-    }
 
     #[test]
     fn files_index_refresh_coalesces_mutations_and_ignores_failed_changes() {

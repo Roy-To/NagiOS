@@ -33,10 +33,35 @@ pub fn dispatch_with_directory_identity<P: FilesystemProvider, A: CapabilityAuth
     directory_identity: Option<(&Location, DurableResourceId)>,
     check_active: &mut dyn FnMut() -> io::Result<()>,
 ) -> Reply {
+    dispatch_observing_full_storage(
+        service,
+        request,
+        directory_identity,
+        check_active,
+        &mut || {},
+    )
+}
+
+/// Like `dispatch_with_directory_identity`, and calls `create_found_no_room`
+/// when this request's new item failed because the storage was full. The reply
+/// does not say so; it stays the same as for any other provider failure.
+pub fn dispatch_observing_full_storage<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    request: Request,
+    directory_identity: Option<(&Location, DurableResourceId)>,
+    check_active: &mut dyn FnMut() -> io::Result<()>,
+    create_found_no_room: &mut dyn FnMut(),
+) -> Reply {
     let mut check_files =
         || check_active().map_err(|_| crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
-    dispatch_checked(service, request, directory_identity, &mut check_files)
-        .unwrap_or(Reply::Rejected)
+    dispatch_checked(
+        service,
+        request,
+        directory_identity,
+        &mut check_files,
+        create_found_no_room,
+    )
+    .unwrap_or(Reply::Rejected)
 }
 
 /// Search is dispatched separately so callers must supply a live grant check
@@ -96,6 +121,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
     request: Request,
     directory_identity: Option<(&Location, DurableResourceId)>,
     check_active: &mut dyn FnMut() -> Result<(), crate::FilesError>,
+    create_found_no_room: &mut dyn FnMut(),
 ) -> Option<Reply> {
     let actor = Actor::App;
     Some(match request {
@@ -156,17 +182,21 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
             let (contents, _) = service.open_file(&source, actor).ok()?;
             Reply::Read { contents }
         }
-        Request::Create { parent, name } => mutation_reply(
-            OperationKind::CreateFolder,
-            service.create_folder(
+        Request::Create { parent, name } => {
+            let created = service.create_folder(
                 &Location::parse(&parent).ok()?,
                 &FileName::parse(&name).ok()?,
                 actor,
-            ),
-            |(entry, _)| Reply::Changed {
-                entry: entry.into(),
-            },
-        )?,
+            );
+            if matches!(&created, Err(error) if error.kind == FilesErrorKind::StorageFull) {
+                create_found_no_room();
+            }
+            mutation_reply(OperationKind::CreateFolder, created, |(entry, _)| {
+                Reply::Changed {
+                    entry: entry.into(),
+                }
+            })?
+        }
         Request::Rename { resource, name } => {
             let source = checked_source(service, resource)?;
             mutation_reply(

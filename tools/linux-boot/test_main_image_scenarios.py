@@ -1363,14 +1363,20 @@ class ScenarioEvidenceTests(unittest.TestCase):
 
     def test_a_refused_save_needs_the_request_the_shortage_and_the_missing_item(self):
         every = {f"full-item-{number}" for number in range(1, 5)}
-        report = "[   41.2] nagi-init: Files save refused; Data has 3 blocks left for app saves\r"
-        other = "nagi-init: Files save refused; Data has blocks left for app saves"
+        text = "nagi-init: Files found no room for a new item; Data has{} blocks left for app saves"
+        report = "[   41.2] " + text.format(" 15") + "\r"
+        other = text.format("")
+        # Any refused save near the limit used to write this, whatever the reason.
+        unspecific = "nagi-init: Files save refused; Data has 3 blocks left for app saves"
         for started, files, lines, refused in (
             (True, every - {"full-item-4"}, ["boot", report], True),
             (True, set(), [report], True),
             # No item, but nothing shows that a request reached PID 1.
             (True, set(), [], False),
             (True, set(), [other], False),
+            (True, set(), [unspecific], False),
+            (True, set(), [text.format(" 0")], True),
+            (True, set(), [text.format(" 16")], False),
             (True, every, [report], False),
             (False, set(), [report], False),
         ):
