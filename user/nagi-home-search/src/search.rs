@@ -499,6 +499,15 @@ impl SearchCoordinator {
         false
     }
 
+    /// Runs a search and isolates provider panics from the host's panic log.
+    ///
+    /// The first nonempty search installs one process panic-hook wrapper. The
+    /// host hook active at that time still receives ordinary panics, while
+    /// provider panic payloads are suppressed. An embedding host should
+    /// register its hook before the first search. If it later changes the
+    /// process hook, it must delegate to the previous hook (for example, with
+    /// `std::panic::update_hook`) so this provider-panic suppression remains in
+    /// the hook chain; replacing the hook outright drops it.
     pub fn search(
         &self,
         query: SearchQuery,
