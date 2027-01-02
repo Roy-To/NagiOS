@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -110,6 +115,68 @@ def make_save_read_pair() -> tuple[str, str]:
 
 
 class Task24RecoveryPreflightTests(unittest.TestCase):
+    def test_serial_cli_enforces_existing_four_mib_limit_and_utf8(self) -> None:
+        save, read = make_save_read_pair()
+        read_bytes = read.encode("utf-8")
+        save_bytes = save.encode("utf-8")
+        max_bytes = serials.MAX_CLI_SERIAL_BYTES
+
+        def invoke_cli(raw_save: bytes) -> tuple[int, str, str]:
+            with tempfile.TemporaryDirectory() as temporary:
+                save_path = Path(temporary) / "save.serial"
+                read_path = Path(temporary) / "read.serial"
+                save_path.write_bytes(raw_save)
+                read_path.write_bytes(read_bytes)
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                argv = [
+                    "task24_recovery_serials.py",
+                    "--save-serial",
+                    str(save_path),
+                    "--read-serial",
+                    str(read_path),
+                ]
+                with (
+                    patch.object(sys, "argv", argv),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    try:
+                        serials.main()
+                    except SystemExit as error:
+                        return error.code, stdout.getvalue(), stderr.getvalue()
+                return 0, stdout.getvalue(), stderr.getvalue()
+
+        exact_limit = save_bytes + b"x" * (max_bytes - len(save_bytes) - 1) + b"\n"
+        self.assertEqual(len(exact_limit), max_bytes)
+        accepted, output, _ = invoke_cli(exact_limit)
+        self.assertEqual(accepted, 0)
+        self.assertIn('"ready_count": 1', output)
+
+        oversized = exact_limit[:-1] + b"x\n"
+        rejected, _, error = invoke_cli(oversized)
+        self.assertEqual(rejected, 2)
+        self.assertIn(f"serial input exceeds {max_bytes} bytes", error)
+
+        malformed_utf8 = save_bytes + b"ignored log bytes: \xff\n"
+        rejected, _, error = invoke_cli(malformed_utf8)
+        self.assertEqual(rejected, 2)
+        self.assertIn("serial input is not valid UTF-8", error)
+
+    def test_shared_validator_keeps_interactive_runner_sixteen_mib_limit(self) -> None:
+        save, read = make_save_read_pair()
+        save += "synthetic-diagnostic-padding=" + "x" * (5 * 1024 * 1024) + "\n"
+        self.assertGreater(len(save.encode("utf-8")), 5 * 1024 * 1024)
+        self.assertEqual(
+            serials.validate_save_read(save, read),
+            {"object": "0000000000000001", "revision": 2, "ready_count": 1},
+        )
+        with self.assertRaisesRegex(
+            serials.SerialInputError,
+            f"save serial input exceeds {serials.MAX_VALIDATED_SERIAL_BYTES} bytes",
+        ):
+            serials._complete_lines("x" * (16 * 1024 * 1024 + 1) + "\n", "save")
+
     def test_provision_marker_requires_one_exact_success_line(self) -> None:
         marker = (
             "NAGI_DEV_IDENTITY_DIRECTORIES_PROVISIONED "

@@ -30,7 +30,9 @@ static void worker(void) {
     }
     unlink("/tmp/m28-workload");
     for (size_t i = 0; i < bytes; i += PAGE_BYTES) pages[i] = 0;
-    dprintf(console, "nagi-m28: workload=started memory_mib=512 cpu_workers=1 io=initramfs\n");
+    dprintf(console,
+            "nagi-m28: workload=started memory_mib=%zu cpu_workers=1 io=initramfs\n",
+            bytes / (1024 * 1024));
     size_t at = 0;
     while (!finished) {
         for (int sweep = 0; sweep < 8; ++sweep)

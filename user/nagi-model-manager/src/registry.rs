@@ -95,6 +95,12 @@ pub struct ModelEntry {
     pub supported_capabilities: Vec<CapabilityId>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ModelBackendSupport {
+    model_id: ModelId,
+    backend: BackendDescriptor,
+}
+
 impl ModelEntry {
     pub fn is_selectable(&self) -> bool {
         self.availability == AvailabilityState::Available
@@ -215,12 +221,14 @@ impl fmt::Display for SelectionError {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ModelRegistry {
     entries: Vec<ModelEntry>,
+    backend_support: Vec<ModelBackendSupport>,
 }
 
 impl ModelRegistry {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            backend_support: Vec::new(),
         }
     }
 
@@ -246,7 +254,10 @@ impl ModelRegistry {
         ) {
             return Err(RegistryError::InvalidLifecycleTransition);
         }
-        Ok(self.entries.remove(index))
+        let removed = self.entries.remove(index);
+        self.backend_support
+            .retain(|support| support.model_id != *model_id);
+        Ok(removed)
     }
 
     pub fn discover<A: ArtifactCatalog>(
@@ -283,6 +294,15 @@ impl ModelRegistry {
                     }
                 }
             }
+            for backend in backends.iter().filter(|backend| {
+                manifest.supported_backends.contains(&backend.backend_id)
+                    && backend.supports_runtime(&manifest)
+            }) {
+                self.backend_support.push(ModelBackendSupport {
+                    model_id: manifest.model_id.clone(),
+                    backend: backend.clone(),
+                });
+            }
         }
         self.entries.push(ModelEntry {
             manifest,
@@ -291,6 +311,28 @@ impl ModelRegistry {
             supported_capabilities,
         });
         Ok(availability)
+    }
+
+    pub(crate) fn supports_requested_capability(
+        &self,
+        entry: &ModelEntry,
+        request: &SelectionRequest<'_>,
+    ) -> bool {
+        if !entry.manifest.has_capability(request.capability) {
+            return false;
+        }
+        if request.target_architecture.is_empty() {
+            return entry.supported_capabilities.contains(request.capability);
+        }
+
+        self.backend_support.iter().any(|support| {
+            support.model_id == entry.manifest.model_id
+                && support.backend.supports_runtime(&entry.manifest)
+                && support
+                    .backend
+                    .supports_manifest(&entry.manifest, request.target_architecture)
+                && support.backend.capabilities.contains(request.capability)
+        })
     }
 
     pub fn transition_lifecycle(
@@ -335,7 +377,7 @@ impl ModelRegistry {
             .iter()
             .filter(|entry| {
                 entry.is_selectable()
-                    && entry.supported_capabilities.contains(request.capability)
+                    && self.supports_requested_capability(entry, request)
                     && request
                         .role
                         .is_none_or(|role| entry.manifest.has_role(role))
@@ -576,6 +618,50 @@ mod tests {
         selection.resources.available_ram_bytes = 1;
         assert_eq!(
             registry.select(&selection),
+            Err(SelectionError::NoCompatibleModel)
+        );
+    }
+
+    #[test]
+    fn selection_uses_the_requested_architecture_backend_capabilities() {
+        let mut model = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
+        let generated = CapabilityId::new("text.generate").unwrap();
+        let embedding = CapabilityId::new("embedding").unwrap();
+        let arm_backend_id = BackendId::new("llama_cpp_arm").unwrap();
+        model.capabilities.push(embedding.clone());
+        model.supported_backends.push(arm_backend_id.clone());
+        model
+            .compatibility
+            .architectures
+            .push(String::from("aarch64"));
+
+        let mut x86_backend = backend();
+        x86_backend.capabilities = vec![generated.clone()];
+        let mut arm_backend = backend();
+        arm_backend.backend_id = arm_backend_id;
+        arm_backend.architectures = vec![String::from("aarch64")];
+        arm_backend.capabilities = vec![embedding.clone()];
+
+        let mut registry = ModelRegistry::new();
+        assert_eq!(
+            registry.discover(
+                model,
+                &PresentArtifact,
+                &[x86_backend, arm_backend],
+                budget(),
+                "x86_64"
+            ),
+            Ok(AvailabilityState::Available)
+        );
+
+        let mut arm_request = request(&embedding);
+        arm_request.target_architecture = "aarch64";
+        assert!(registry.select(&arm_request).is_ok());
+
+        let mut unsupported_arm_request = request(&generated);
+        unsupported_arm_request.target_architecture = "aarch64";
+        assert_eq!(
+            registry.select(&unsupported_arm_request),
             Err(SelectionError::NoCompatibleModel)
         );
     }

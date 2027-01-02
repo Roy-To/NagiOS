@@ -578,8 +578,8 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
         return FilesInodeView((profile, profiles[profile].inode, root_entry.inode), inodes, filesystem_uuid)
 
 
-def read_data(image: Path) -> DataView:
-    with read_data_tree(image) as (tree, fsck_code, fixed):
+def read_data(image: Path, *, expected_identity: os.stat_result | None = None) -> DataView:
+    with read_data_tree(image, expected_identity=expected_identity) as (tree, fsck_code, fixed):
         return read_tree(tree, fsck_code, fixed)
 
 
