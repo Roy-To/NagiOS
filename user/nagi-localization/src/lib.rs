@@ -176,6 +176,18 @@ mod tests {
     }
 
     #[test]
+    fn japanese_notification_focus_labels_describe_hiding_home_notifications() {
+        assert_eq!(
+            text(Locale::JaJp, "settings.profile.notification-focus-on"),
+            "ホームの通知を隠す: オン"
+        );
+        assert_eq!(
+            text(Locale::JaJp, "settings.profile.notification-focus-off"),
+            "ホームの通知を隠す: オフ"
+        );
+    }
+
+    #[test]
     fn first_party_catalogs_have_unique_matching_keys() {
         let mut english_lines = catalog_lines(EN_US);
         while let Some(line) = english_lines.next() {

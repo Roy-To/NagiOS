@@ -12,6 +12,7 @@ use nagi_identity_session::{
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
+use super::linux_local_ai_memory;
 use super::linux_local_ai_session_check;
 use super::linux_mount_prerequisites::development_model::DevelopmentModelPayloads;
 use super::linux_x86_64_process::{LinuxProcessOs, LocalAiWorkerFiles};
@@ -119,7 +120,7 @@ impl LocalAiWorker {
                     "NAGI_DEV_LOCAL_AI worker=started home_launch={home_launch} attempt={record} worker_pid={process_id} media_generation={} worker_file={worker_file} worker_sha256={worker_sha256}",
                     media.generation()
                 ));
-                Ok(Self {
+                let worker = Self {
                     children,
                     record,
                     home_launch,
@@ -127,7 +128,11 @@ impl LocalAiWorker {
                     stream,
                     generated_tokens: None,
                     reap_deadline: None,
-                })
+                };
+                // Exec is confirmed. Dropping the worker stops and reaps it.
+                linux_local_ai_memory::prefer_for_oom(&worker.child)
+                    .map_err(|_| LaunchFailure::Launch)?;
+                Ok(worker)
             }
             Err(_) => {
                 let _ = stream.shutdown(Shutdown::Both);

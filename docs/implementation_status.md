@@ -581,6 +581,28 @@ pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
 
+## Start reserve on a full Data volume — 2027-01-02
+
+Status: **PARTIAL; draft for boundary review, because this changes PID 1 and how
+Data is mounted.** Refs #1119, plan D. Design:
+`docs/architecture/data-start-reserve.md`.
+
+- PID 1 keeps a preallocated file, `start-reserve.v1`, on Data. A start that
+  finds too little space empties it before anything else is written. A later
+  start fills it again once there is plenty of space.
+- The threads that save for Files, Notes, Calendar and Settings drop
+  `CAP_SYS_RESOURCE`, and Data is mounted with `resuid=65534`, so ext4 refuses
+  them its reserved blocks. Moving a Files item to the trash and deleting it for
+  good may still use them.
+
+App saves on a 128 MiB volume are now refused at about 9 MiB left. No existing
+file format and no condition for stopping a start changes.
+
+Not run: the ext4 test that needs root and a loop device (ignored; adding it to
+the live PID 1 guest needs a workflow change), and the boot scenarios
+`data-full-delete` and `data-full` on product Linux. The known failures at 0 free
+blocks stay listed until those pass.
+
 ## Recovery of an unfinished last C3 journal record — 2026-12-24
 
 Status: **PARTIAL; draft held until boundary review resumes, because this
