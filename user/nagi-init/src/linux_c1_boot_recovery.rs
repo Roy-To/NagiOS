@@ -265,6 +265,17 @@ fn pre_login_locale(verifier: &LinuxAccountVerifier) -> nagi_localization::Local
 }
 
 impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
+    /// Report the selected journal only while its latest row is the one this
+    /// runtime's recovery committed.
+    #[cfg(nagi_dev_ab_identity)]
+    pub(in crate::linux_init) fn report_development_ab_readback(
+        &self,
+    ) -> Result<(), BootIdentityRecoveryError> {
+        self.boot
+            .report_development_ab_readback(&self.receipt)
+            .map_err(BootIdentityRecoveryError::LiveEffect)
+    }
+
     pub(in crate::linux_init) fn verify_continuing_admission(
         &mut self,
     ) -> Result<(), BootIdentityRecoveryError> {

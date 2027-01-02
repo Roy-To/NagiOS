@@ -6,6 +6,8 @@ C1 recovery store retains A's active operation and rejects B's next
 intent when B has no terminal receipt for A. The isolated trial can
 initialize its store. A confirmed boot must reopen an existing recovery
 record. The next guest run and product Data migration remain open.
+The readback after recovery now checks the row that recovery committed;
+the earlier check rejected every recovered B. No guest has run this fix.
 See [development System A/B](decisions/linux-system-ab-development.md).
 
 ## NDP-02/08/09 real Manifest validator connection — 2026-11-17
