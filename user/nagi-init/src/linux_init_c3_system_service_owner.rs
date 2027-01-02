@@ -1809,11 +1809,47 @@ impl LinuxC3SystemServiceSlotOwner {
         Ok(entry.launch_record.process_identity())
     }
 
-    #[cfg(nagi_release_build)]
+    #[cfg(any(nagi_release_build, test))]
     pub(super) fn require_current_boot_live_receipt(
         &self,
         scope: &dyn SystemServiceRecoveryAdmissionScope,
         proof: &SystemServiceEndpointOwnerProof,
+    ) -> io::Result<()> {
+        self.with_current_boot_live_launch(scope, proof, |journal, snapshot, launch_operation| {
+            journal.read_current_boot_live_receipt(snapshot, proof.process_id(), launch_operation)
+        })
+    }
+
+    /// Require the durable Live row to still be the one C1 recovery committed
+    /// for this exact live child. Use this only after recovery; the check
+    /// before recovery is `require_current_boot_live_receipt`.
+    #[cfg(any(nagi_dev_ab_identity, test))]
+    pub(super) fn require_recovered_boot_live_receipt(
+        &self,
+        scope: &dyn SystemServiceRecoveryAdmissionScope,
+        proof: &SystemServiceEndpointOwnerProof,
+        recovered: &C3DurableSlotReceipt,
+    ) -> io::Result<()> {
+        self.with_current_boot_live_launch(scope, proof, |journal, snapshot, launch_operation| {
+            journal.read_recovered_boot_live_receipt(
+                snapshot,
+                proof.process_id(),
+                launch_operation,
+                recovered,
+            )
+        })
+    }
+
+    #[cfg(any(nagi_release_build, nagi_dev_ab_identity, test))]
+    fn with_current_boot_live_launch(
+        &self,
+        scope: &dyn SystemServiceRecoveryAdmissionScope,
+        proof: &SystemServiceEndpointOwnerProof,
+        read: impl FnOnce(
+            &C3SlotJournal,
+            &RecoveryScopeSnapshot,
+            NonZeroU64,
+        ) -> Result<C3DurableSlotReceipt, C3SlotJournalError>,
     ) -> io::Result<()> {
         let snapshot = capture_scope(scope)?;
         let state = self.lock_state()?;
@@ -1845,9 +1881,7 @@ impl LinuxC3SystemServiceSlotOwner {
         let launch_operation = entry
             .launch_instance_id
             .ok_or_else(|| permission_denied("C3 boot receipt requires a durable launch ID"))?;
-        journal
-            .read_current_boot_live_receipt(&snapshot, proof.process_id(), launch_operation)
-            .map_err(c3_journal_io_error)?;
+        read(journal, &snapshot, launch_operation).map_err(c3_journal_io_error)?;
         Ok(())
     }
 
@@ -7226,6 +7260,10 @@ mod tests {
         assert!(proof.is_live().unwrap());
         assert_eq!(owner.active_child_count().unwrap(), 1);
 
+        owner
+            .require_current_boot_live_receipt(&scope, &proof)
+            .unwrap();
+
         let live_effect_id = NonZeroU64::new(72).unwrap();
         let live_effect_claim = C1RecoveryOperationCorrelation::new(live_effect_id, scope.binding);
         let live_effect_count = AtomicUsize::new(0);
@@ -7269,6 +7307,17 @@ mod tests {
             .unwrap();
         assert_eq!(continuation_result, 72);
         assert_eq!(continuation_count.load(Ordering::SeqCst), 1);
+        // Recovery replaced the launch row, so only the post-recovery check
+        // accepts this live child, and only with the latest receipt.
+        assert!(owner
+            .require_current_boot_live_receipt(&scope, &proof)
+            .is_err());
+        assert!(owner
+            .require_recovered_boot_live_receipt(&scope, &proof, &live_effect_receipt)
+            .is_err());
+        owner
+            .require_recovered_boot_live_receipt(&scope, &proof, &continuation_receipt)
+            .unwrap();
         assert_eq!(
             C3DurableRecoverySlotReceipt::c1_operation_id(&continuation_receipt),
             Some(live_effect_id)

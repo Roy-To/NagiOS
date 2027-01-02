@@ -12703,9 +12703,7 @@ impl InitBackend for UnconnectedBackend {
                                 .recover_verified_identity_data(&inputs.recovery_catalog)?;
                             runtime.verify_continuing_admission()?;
                             #[cfg(nagi_dev_ab_identity)]
-                            authenticated
-                                .report_development_ab_readback()
-                                .map_err(linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError::LiveEffect)?;
+                            runtime.report_development_ab_readback()?;
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();
                         #[cfg(all(
