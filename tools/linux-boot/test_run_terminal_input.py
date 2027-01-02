@@ -118,7 +118,6 @@ class TerminalInputTests(unittest.TestCase):
         ink, paper = bytes((25, 37, 43)), bytes((232, 239, 239))
         desktop = desktop_frame(ink, paper)
         prompt = frame([(4, subject.INK, "nsh>")])
-        echoed = frame([(16, subject.INK, "  terminal-ready")])
         listed = frame([(28, subject.INK, f"  {subject.ITEM}/")])
         for route in ("keyboard", "pointer"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as work:
@@ -129,9 +128,14 @@ class TerminalInputTests(unittest.TestCase):
                 (bundle / "data-template.raw").write_bytes(template)
                 identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
                 guests = [Mock(), Mock()]
-                for guest in guests:
+                for guest, output in zip(guests, ("terminal-ready", "terminal-reopened")):
                     guest.boot_media.return_value = ["system", "data"]
-                    guest.ppm_frame.side_effect = [desktop, prompt, echoed, listed, desktop]
+                    guest.process.returncode = 0
+                    echoed = frame([(16, subject.INK, f"  {output}")])
+                    frames = [desktop, prompt, echoed, listed, desktop]
+                    if output == "terminal-reopened":
+                        frames.insert(2, frame([(16, subject.INK, "  terminal-ready")]))
+                    guest.ppm_frame.side_effect = frames
 
                 data = scratch / "data.raw"
 
@@ -155,14 +159,27 @@ class TerminalInputTests(unittest.TestCase):
                         "same_data_reboot": ["system", "data"],
                     },
                     "input_and_reopen": True,
+                    "command_output_frames": {
+                        phase: {
+                            "output": output,
+                            "sha256": hashlib.sha256(
+                                frame([(16, subject.INK, f"  {output}")])
+                            ).hexdigest(),
+                        }
+                        for phase, output in (
+                            ("initial_boot", "terminal-ready"),
+                            ("same_data_reboot", "terminal-reopened"),
+                        )
+                    },
                 })
                 self.assertEqual(guests[0].type.call_args_list, [
                     call("echo terminal-ready"), call(f"mkdir {subject.ITEM}"), call("ls"), call("exit"),
                 ])
                 self.assertEqual(guests[1].type.call_args_list, [
-                    call("echo terminal-ready"), call("ls"), call("exit"),
+                    call("echo terminal-reopened"), call("ls"), call("exit"),
                 ])
-                for guest in guests:
+                for guest, expected_frames in zip(guests, (5, 6)):
+                    self.assertEqual(guest.ppm_frame.call_count, expected_frames)
                     guest.stop.assert_called_once_with()
                     keys = [call("ret")] * guest.type.call_count
                     if route == "pointer":
@@ -193,14 +210,47 @@ class TerminalInputTests(unittest.TestCase):
                     else:
                         data.unlink()
 
+                echoed = frame([(16, subject.INK, "  terminal-ready")])
+                observed = [subject.DESKTOP_COLORS[0], True, echoed, True, True]
                 with patch.object(subject, "Guest") as guest, \
                      patch.object(subject, "Flow"), \
-                     patch.object(subject, "wait_for_frame", return_value=True):
+                     patch.object(subject, "wait_for_frame", side_effect=observed):
+                    guest.return_value.process.returncode = 0
                     guest.return_value.stop.side_effect = change_data_path
                     with self.assertRaisesRegex(subject.FlowError, "original Terminal Data copy"):
                         subject.exercise(bundle, scratch, identity, "en", "keyboard")
                     guest.assert_called_once_with(bundle, scratch, 1)
                     guest.return_value.stop.assert_called_once()
+
+    def test_abnormal_stop_cannot_credit_either_boot(self):
+        for failed_boot, phase in enumerate(subject.PHASES, start=1):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as work:
+                bundle = Path(work)
+                scratch = bundle / "guest"
+                scratch.mkdir()
+                template = b"synthetic Data template"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
+                guests = [Mock(), Mock()]
+                witnessed_frames = []
+                for boot, (guest, output) in enumerate(
+                    zip(guests, ("terminal-ready", "terminal-reopened")), start=1
+                ):
+                    guest.boot_media.return_value = ["system", "data"]
+                    guest.process.returncode = 1 if boot == failed_boot else 0
+                    echoed = frame([(16, subject.INK, f"  {output}")])
+                    witnessed_frames.extend([subject.DESKTOP_COLORS[0], True, echoed, True, True])
+
+                with patch.object(subject, "Guest", side_effect=guests) as guest_factory, \
+                     patch.object(subject, "Flow"), \
+                     patch.object(subject, "wait_for_frame", side_effect=witnessed_frames):
+                    with self.assertRaisesRegex(subject.FlowError, f"{phase} did not stop cleanly"):
+                        subject.exercise(bundle, scratch, identity, "en", "keyboard")
+                self.assertEqual(guest_factory.call_count, failed_boot)
+                for guest in guests[:failed_boot]:
+                    guest.stop.assert_called_once_with()
+                if failed_boot == 1:
+                    guests[1].stop.assert_not_called()
 
     def test_all_routes_and_locales_are_required_for_success(self):
         with tempfile.TemporaryDirectory() as work:

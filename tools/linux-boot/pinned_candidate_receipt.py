@@ -262,15 +262,31 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             observations = result["observations"]
             if not isinstance(observations, dict) or set(observations) != {"en", "ja"}:
                 raise ValueError("expected Terminal input evidence in both locales")
+            expected_outputs = {
+                "initial_boot": "terminal-ready",
+                "same_data_reboot": "terminal-reopened",
+            }
             for routes in observations.values():
                 if not isinstance(routes, dict) or set(routes) != {"keyboard", "pointer"}:
                     raise ValueError("expected both Terminal input routes")
                 for observation in routes.values():
                     if (not isinstance(observation, dict)
-                            or set(observation) != {"boot_media", "input_and_reopen"}
+                            or set(observation) != {
+                                "boot_media", "input_and_reopen", "command_output_frames",
+                            }
                             or observation["input_and_reopen"] is not True):
-                        raise ValueError("expected Terminal input and same-Data reopen")
+                        raise ValueError("expected Terminal input, same-Data reopen, and output frames")
                     require_boot_media(observation["boot_media"])
+                    frames = observation["command_output_frames"]
+                    if not isinstance(frames, dict) or set(frames) != set(expected_outputs):
+                        raise ValueError("expected command output frames for both Terminal boots")
+                    for phase, expected_output in expected_outputs.items():
+                        frame = frames[phase]
+                        if (not isinstance(frame, dict) or set(frame) != {"output", "sha256"}
+                                or frame["output"] != expected_output
+                                or not isinstance(frame["sha256"], str)
+                                or not re.fullmatch("[0-9a-f]{64}", frame["sha256"])):
+                            raise ValueError("Terminal command output frame evidence is invalid")
             receipt.update(scope=scope, guest_flows={"terminal": True}, terminal_input=observations)
         write(directory / "completed.json", receipt)
         return receipt

@@ -337,8 +337,13 @@ class PinnedReceiptTests(unittest.TestCase):
             pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
             build = {"source": source, "terminal_input": True, **pins}
             begin(path, source, "2" * 40, 123, 1)
+            frames = {
+                "initial_boot": {"output": "terminal-ready", "sha256": "b" * 64},
+                "same_data_reboot": {"output": "terminal-reopened", "sha256": "c" * 64},
+            }
             observations = {
-                locale: {route: {"boot_media": BOOT_MEDIA[route], "input_and_reopen": True}
+                locale: {route: {"boot_media": BOOT_MEDIA[route], "input_and_reopen": True,
+                                "command_output_frames": frames}
                          for route in BOOT_MEDIA}
                 for locale in ("en", "ja")
             }
@@ -351,6 +356,11 @@ class PinnedReceiptTests(unittest.TestCase):
                 lambda data: data["observations"]["en"]["keyboard"].update(input_and_reopen=1),
                 lambda data: data["observations"]["en"]["pointer"].update(boot_media={}),
                 lambda data: data["observations"]["en"]["pointer"].update(private_output="omit"),
+                lambda data: data["observations"]["en"]["pointer"]["command_output_frames"].pop("same_data_reboot"),
+                lambda data: data["observations"]["en"]["pointer"]["command_output_frames"]["initial_boot"].update(
+                    output="terminal-reopened"),
+                lambda data: data["observations"]["en"]["pointer"]["command_output_frames"]["initial_boot"].update(
+                    sha256="not-a-digest"),
                 lambda data: data.update(release_accepted=True),
             ):
                 bad = json.loads(json.dumps(flow))

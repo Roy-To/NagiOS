@@ -116,6 +116,7 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
     data = scratch / "data.raw"
     shutil.copyfile(bundle / "data-template.raw", data)
     media = {}
+    command_output_frames = {}
     font = files_ascii_glyphs()
     desktop_font = desktop_ascii_glyphs()
     with data.open("rb") as original:
@@ -142,9 +143,17 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
                     guest.keys("tab", "tab", "tab", "tab", "ret")
                 wait_for_frame(guest, lambda frame: terminal_row(frame, font, "nsh>"),
                                "Terminal did not open")
-                command(guest, "echo terminal-ready")
-                wait_for_frame(guest, lambda frame: terminal_row(frame, font, "  terminal-ready", exact=True),
-                               "Terminal did not show the command result")
+                witness = "terminal-ready" if boot == 1 else "terminal-reopened"
+                command(guest, f"echo {witness}")
+                echo_frame = wait_for_frame(
+                    guest,
+                    lambda frame: frame if terminal_row(frame, font, f"  {witness}", exact=True) else None,
+                    f"Terminal did not show the command result during {phase}",
+                )
+                command_output_frames[phase] = {
+                    "output": witness,
+                    "sha256": hashlib.sha256(echo_frame).hexdigest(),
+                }
                 if boot == 1:
                     command(guest, f"mkdir {ITEM}")
                 command(guest, "ls")
@@ -153,15 +162,17 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
                 command(guest, "exit")
                 wait_for_frame(guest, lambda frame: desktop_returned(frame, desktop, desktop_font, font),
                                "Terminal did not return to the Desktop")
-            except BaseException:
+            finally:
                 guest.stop()
-                raise
-            else:
-                # Normal stop follows the synced directory and Desktop witnesses.
-                guest.stop()
+            if guest.process.returncode != 0:
+                raise FlowError(f"{phase} did not stop cleanly (exit {guest.process.returncode})")
             require_same_data_file(data, original_stat)
     require_boot_media(media)
-    return {"boot_media": media, "input_and_reopen": True}
+    return {
+        "boot_media": media,
+        "input_and_reopen": True,
+        "command_output_frames": command_output_frames,
+    }
 
 
 def run(bundle: Path, source: str) -> dict:
