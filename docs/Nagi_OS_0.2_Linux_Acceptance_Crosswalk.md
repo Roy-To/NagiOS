@@ -172,7 +172,7 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 **Current evidence.** Capability state PARTIAL; #163 and #242 cover limited dev owner/session/storage paths. [crates/nagi-identity-session](../crates/nagi-identity-session) · [crates/nagi-c1-session-runtime](../crates/nagi-c1-session-runtime) · [crates/nagi-capability](../crates/nagi-capability) · [crates/nagi-peer-authenticated-connection](../crates/nagi-peer-authenticated-connection)
 
-**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** Minagi 0.2 has one user and no way to create a second user. For `M08.01`, reads across different users' profiles are checked only in development boots and Host tests, not in the release boot image. Isolation between profiles of the same user and `M08.05` are unchanged.
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** Minagi 0.2 has one user and no way to create a second user. For `M08.01`, reads across different users' profiles are checked only in development boots, not in the release boot image. Host tests continue alongside as development checks. Isolation between profiles of the same user and `M08.05` are unchanged.
 
 **Linux acceptance work.** Real service requests bind principal and session; run two-profile, invalid/expired/revoked, attenuation, guest cleanup, AI/job denial and cross-app Linux enforcement tests.
 
@@ -218,7 +218,7 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 **Current evidence.** Settings L9 (#243) provides a bounded caller, with no common 0.2 service acceptance. [linux_task24_desktop_shell/settings.rs](../user/nagi-init/src/linux_task24_desktop_shell/settings.rs)
 
-**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M11.03`, isolation between different users is checked only in development boots and Host tests, because 0.2 has one user. Isolation between profiles of the same user is unchanged.
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M11.03`, isolation between different users is checked only in development boots, not in the release boot image, because 0.2 has one user. Host tests continue alongside as development checks. Isolation between profiles of the same user is unchanged.
 
 **Linux acceptance work.** Wire common typed scopes to language, notifications and model consumers. Test invalid and cross-profile writes, atomic recovery, versioned subscription and restart.
 
@@ -269,7 +269,7 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 **Current evidence.** Host notification store/tests present. [crates/nagi-notification-core](../crates/nagi-notification-core) · [tests/notification-core](../tests/notification-core)
 
-**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M14.03`, isolation between different users is checked only in development boots and Host tests, because 0.2 has one user. Isolation between profiles of the same user is unchanged.
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M14.03`, isolation between different users is checked only in development boots, not in the release boot image, because 0.2 has one user. Host tests continue alongside as development checks. Isolation between profiles of the same user is unchanged.
 
 **Linux acceptance work.** Prove durable publish/query/read/dismiss after restart in Linux, profile isolation, redact at storage/query/export and fresh authorization on actions. Connect quiet policy and real UI.
 
@@ -473,7 +473,7 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 **Current evidence.** 0.1 launcher and host registry/provider foundations cover limited paths. [user/nagi-home-search](../user/nagi-home-search) · [src/linux_task24_desktop_shell.rs](../user/nagi-init/src/linux_task24_desktop_shell.rs)
 
-**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M26.01`, list changes caused by installing external apps are outside 0.2; listing the built-in apps from the real registry with correct launch state stays. For `M26.04`, filtering another user's private results in the release boot image is outside 0.2 because 0.2 has one user; filtering other unauthorized private results stays.
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M26.01`, list changes caused by installing external apps are outside 0.2; listing the built-in apps from the real registry with correct launch state stays. For `M26.04`, another user's private results are checked only in development boots, and checking them in the release boot image is outside 0.2 because 0.2 has one user. Filtering other unauthorized private results, including those of another profile of the same user, stays.
 
 **Linux acceptance work.** Prove real app availability/install/launch state and lexical/permission-filtered queries with AI off, stale/cancel rejection and typed actions in Linux UI.
 
