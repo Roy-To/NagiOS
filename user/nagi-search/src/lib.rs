@@ -45,3 +45,6 @@ mod tests;
 
 #[cfg(test)]
 mod read_boundary_tests;
+
+#[cfg(test)]
+mod temporal_query_tests;
