@@ -50,6 +50,8 @@ holds part of a record, or has other text joined to it, also fails the run. A
 damaged line therefore fails a run that had no relaunch and no Identity exit.
 Output that the serial port lost is not detected this way.
 
+Identity must have logged `starting` and `ready` once, and no other state.
+
 The quiet time is all that is observed. A relaunch that comes later, just as the
 runner presses the key, cannot be told from the launch that the key asks for.
 

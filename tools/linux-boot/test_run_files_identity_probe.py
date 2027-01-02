@@ -174,8 +174,10 @@ class CrashTests(unittest.TestCase):
 
     def test_files_and_identity_must_outlive_the_crashes(self):
         self.assertEqual(self.failed(PASSING - {"idprobe-finished"}), {self.REOPENED})
-        for events in ((), ("starting",), ("starting", "ready", "crashed"),
-                       ("starting", "ready", "starting", "ready")):
+        for events in ((), ("starting",), ("starting", "ready", "starting", "ready"),
+                       *(("starting", "ready", end) for end in (
+                           "stopped", "crashed", "exit_unknown", "quarantined", "retired",
+                           "retirement_unresolved"))):
             with self.subTest(events=events):
                 self.assertEqual(self.failed(lines=[*identity(*events), *app_launches()]), {self.IDENTITY})
 
@@ -184,7 +186,7 @@ class CrashTests(unittest.TestCase):
         self.assertIn('"nagi-init: release app launch={} {}"', source)
         for end in ("stopped", "killed", "crashed", "exit_unknown"):
             self.assertIn(f'"exit={end}"', source)
-        for event in re.search(r"event=\(\?:([a-z_|]+)\)", subject.SERVICE_LINE.pattern)[1].split("|"):
+        for event in re.search(r"event=\(([a-z_|]+)\)", subject.SERVICE_LINE.pattern)[1].split("|"):
             self.assertIn(f'=> "{event}"', source)
         desktop = (REPO / "user/nagi-init/src/linux_release_desktop.rs").read_text()
         # The start line comes before the only call that launches an app.

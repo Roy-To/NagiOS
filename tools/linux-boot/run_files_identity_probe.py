@@ -43,8 +43,8 @@ APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) "
                       r"(?:(start)|exit=(stopped|crashed|killed|exit_unknown))")
 # Observation::line() in the same file, for any service.
 SERVICE_LINE = re.compile(
-    r"nagi-init: service-lifecycle service=\S+ catalog_generation=[0-9]+ launch_generation=[0-9]+ "
-    r"event=(?:starting|ready|stopped|crashed|exit_unknown|quarantined|retired|retirement_unresolved)")
+    r"nagi-init: service-lifecycle service=(\S+) catalog_generation=[0-9]+ launch_generation=[0-9]+ "
+    r"event=(starting|ready|stopped|crashed|exit_unknown|quarantined|retired|retirement_unresolved)")
 # A line with a part of one of these, which is not the record alone, is damaged.
 APP_PART = re.compile(r"release app l|(?<![a-z_])launch=")
 # PID 1 writes a record in one call, so only the kernel can write inside it, and
@@ -159,11 +159,14 @@ def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[
     crashed = (recorded == set(range(CRASHES)) and len(ends) == ended
                and ends[-CRASHES:] == ["crashed"] * CRASHES and "crashed" not in ends[:-CRASHES])
     identity = identity_lifecycle("".join(f"{line}\n" for line in lines))
+    # identity_lifecycle() skips the states that it does not know, such as retired.
+    services = [match.groups() for line in lines if (match := SERVICE_LINE.fullmatch(line.strip()))]
+    only_ready = [event for service, event in services if service == "nagi.identity"] == ["starting", "ready"]
     return dict(zip(CRASH_CHECKS, (
         crashed,
         in_turn and not unprompted and not damaged(lines, APP_PART, APP_LINE),
         crashed and FINISHED in inside,
-        crashed and identity == {"ready": True, "terminal": None}
+        crashed and only_ready and identity == {"ready": True, "terminal": None}
         and not damaged(lines, SERVICE_PART, SERVICE_LINE),
     ), strict=True))
 
