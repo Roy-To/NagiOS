@@ -785,7 +785,8 @@ class HomePublicResultTests(unittest.TestCase):
                     "scope": "development_guest", "scenario": scenario, "locale": "en", "source": SOURCE,
                     "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
                     "recorded": {"Home search manifest sha256": "a" * 64, "private": "/tmp/fixture.raw",
-                                 "Home search after relogin reboot media": ["system", "data"]},
+                                 "Home search after relogin reboot media": ["system", "data"],
+                                 "Home search refusal reboot media": ["system", "data"]},
                     "artifacts": {"kernel.bzImage": "b" * 64, "system.raw": "c" * 64},
                     "steps": [{"screen": "private-screen.ppm"}],
                 }
@@ -795,18 +796,21 @@ class HomePublicResultTests(unittest.TestCase):
                     "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
                     "home_manifest_sha256": "a" * 64, "kernel_sha256": "b" * 64,
                 }
-                if scenario == "home-search-setup":
-                    expected["after_relogin_media"] = ["system", "data"]
+                if scenario == "home-search-refusals":
+                    expected["not_covered"] = list(scenarios.HOME_PUBLIC_NOT_COVERED[scenario])
+                recorded_name, public_name = scenarios.HOME_REBOOT_MEDIA.get(scenario, (None, None))
+                if public_name:
+                    expected[public_name] = ["system", "data"]
                 self.assertEqual(public, expected)
-                if scenario == "home-search-setup":
+                if public_name:
                     for recorded in (
                         {"Home search manifest sha256": "a" * 64},
-                        {**raw["recorded"], "Home search after relogin reboot media": ["system"]},
+                        {**raw["recorded"], recorded_name: ["system"]},
                     ):
                         with self.subTest(recorded=recorded):
                             failed = scenarios.home_public_result(scenario, SOURCE, {**raw, "recorded": recorded})
                             self.assertFalse(failed["passed"])
-                            self.assertNotIn("after_relogin_media", failed)
+                            self.assertNotIn(public_name, failed)
                 for invalid in (
                     {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
                     {"release_accepted": True}, {"error": "/tmp/fixture.raw"},

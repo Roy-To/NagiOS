@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{self, catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,63 @@ use crate::localization::Locale;
 /// Workers one provider may have running, counting those of older requests that
 /// were given up on but have not ended.
 const MAX_PROVIDER_WORKERS: usize = 8;
+
+thread_local! {
+    static SUPPRESS_PROVIDER_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+static PROVIDER_PANIC_HOOK_INSTALLED: Once = Once::new();
+
+#[cfg(test)]
+static PANIC_HOOK_LAYER_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+struct ProviderPanicHookGuard(bool);
+
+impl ProviderPanicHookGuard {
+    fn enter() -> Self {
+        Self(SUPPRESS_PROVIDER_PANIC_HOOK.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for ProviderPanicHookGuard {
+    fn drop(&mut self) {
+        SUPPRESS_PROVIDER_PANIC_HOOK.with(|flag| flag.set(self.0));
+    }
+}
+
+fn catch_provider_unwind<T>(
+    operation: impl FnOnce() -> T,
+) -> Result<T, Box<dyn std::any::Any + Send>> {
+    // Rust's default panic hook runs before catch_unwind. Keep its existing
+    // behavior for other panics, but do not let provider panic payloads reach
+    // stderr or the application's records.
+    let _guard = ProviderPanicHookGuard::enter();
+    catch_unwind(AssertUnwindSafe(operation))
+}
+
+fn ensure_provider_panic_hook() -> bool {
+    // Install one wrapper atomically around the host hook that is active at
+    // first use. Hosts should install their hook before starting Home search.
+    // update_hook keeps the current hook installed while replacing it, so a
+    // concurrent first search cannot fall through to the default hook during
+    // registration. Once prevents repeated searches from stacking wrappers.
+    if thread::panicking() {
+        return false;
+    }
+    PROVIDER_PANIC_HOOK_INSTALLED.call_once(|| {
+        panic::update_hook(|previous_hook, info| {
+            #[cfg(test)]
+            PANIC_HOOK_LAYER_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
+            let suppress = SUPPRESS_PROVIDER_PANIC_HOOK
+                .try_with(|flag| flag.get())
+                .unwrap_or(false);
+            if !suppress {
+                previous_hook(info);
+            }
+        });
+    });
+    PROVIDER_PANIC_HOOK_INSTALLED.is_completed()
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ProviderId(String);
@@ -442,6 +500,16 @@ impl SearchCoordinator {
         false
     }
 
+    /// Runs a search and isolates provider panics from the host's panic log.
+    ///
+    /// The first nonempty search installs one process panic-hook wrapper. The
+    /// host hook active at that time still receives ordinary panics, while
+    /// provider panic payloads are suppressed. An embedding host should
+    /// register its hook before the first search. If it later changes the
+    /// process hook, it must delegate to the previous hook (for example, with
+    /// `std::panic::update_hook`) so this provider-panic suppression remains in
+    /// the hook chain; replacing the hook outright drops it. A search attempted
+    /// while the thread is already unwinding does not call providers.
     pub fn search(
         &self,
         query: SearchQuery,
@@ -459,11 +527,29 @@ impl SearchCoordinator {
             });
         }
 
+        if !ensure_provider_panic_hook() {
+            return Ok(SearchResponse {
+                request_id: query.request_id,
+                results: Vec::new(),
+                provider_issues: Vec::new(),
+            });
+        }
+
         let mut issues = Vec::new();
         let mut seen_providers = BTreeSet::new();
         let mut eligible = Vec::new();
         for provider in providers {
-            let descriptor = provider.descriptor();
+            let descriptor = match catch_provider_unwind(|| provider.descriptor()) {
+                Ok(descriptor) => descriptor,
+                Err(_) => {
+                    issues.push(ProviderIssue {
+                        provider_id: ProviderId::new("unknown")
+                            .expect("the generic provider ID is valid"),
+                        kind: ProviderIssueKind::Failed(ProviderError::Failed),
+                    });
+                    continue;
+                }
+            };
             if !query.provider_selection.includes(&descriptor.id) {
                 continue;
             }
@@ -511,7 +597,7 @@ impl SearchCoordinator {
                 } else {
                     // A crash is an answer too: without one the caller would
                     // wait for the deadline and report a timeout.
-                    catch_unwind(AssertUnwindSafe(|| provider.answer(&provider_query)))
+                    catch_provider_unwind(|| provider.answer(&provider_query))
                         .unwrap_or(Err(ProviderError::Failed))
                 };
                 drop(slot);
@@ -529,7 +615,8 @@ impl SearchCoordinator {
         }
         drop(sender);
 
-        let deadline = Instant::now() + self.provider_timeout;
+        let deadline = Instant::now().checked_add(self.provider_timeout);
+        let poll_interval = Duration::from_millis(10);
         let mut candidates = Vec::new();
         while !pending.is_empty() {
             if query.cancellation.is_cancelled() {
@@ -540,11 +627,12 @@ impl SearchCoordinator {
                 return Err(SearchError::StaleRequest);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let wait = remaining.min(Duration::from_millis(10));
+            let wait = deadline
+                .map(|deadline| deadline.saturating_duration_since(now).min(poll_interval))
+                .unwrap_or(poll_interval);
             match receiver.recv_timeout(wait) {
                 Ok((descriptor, Ok(answer))) => {
                     pending.remove(&descriptor.id);

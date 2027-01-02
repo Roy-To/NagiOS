@@ -48,6 +48,15 @@ REFUSED_REQUESTS = (
 )
 
 
+def expected_check_names() -> set[str]:
+    return {
+        *(f"refused: {request}" for request in REFUSED_REQUESTS),
+        *(f"channel ended without an answer after a forged {field}" for field in FORGED_CALLER_FIELDS),
+        "the Files root holds only the probe records",
+        "no probe name outside the Files root",
+    }
+
+
 def probe_paths(data: Path, **options) -> tuple[set[str], set[str], list[str]]:
     """Names in the Files root, probe names anywhere else, and e2fsck repairs."""
     with read_data_tree(data, **options) as (tree, _, fixed):
@@ -160,7 +169,8 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, receipt_tool
             raise ValueError("QEMU did not confirm a clean quit")
         require_one_running_pid1(guest.lines())
         installed = read_installed_inventory(
-            data, bundle / "system.raw", public_key, receipt_tool, expected_data_identity=before,
+            data, bundle / "system.raw", public_key, receipt_tool, guest.lines(),
+            expected_data_identity=before,
         )[FILES_ID]
         inside, elsewhere, fixed = probe_paths(data, expected_identity=before)
         if fixed:
