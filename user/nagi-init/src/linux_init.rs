@@ -12772,7 +12772,7 @@ impl InitBackend for UnconnectedBackend {
                                         );
                                         BackendError::Unavailable
                                     })?;
-                                    let (app_owner, app_persistence) =
+                                    let packages =
                                         linux_task24_endpoint_launch::restore_release_system_packages(
                                             product_key,
                                             system,
@@ -12784,8 +12784,8 @@ impl InitBackend for UnconnectedBackend {
                                             );
                                         })?;
                                     let login = linux_task24_endpoint_launch::VerifiedLoginChild::load_release(
-                                        &app_owner,
-                                        &app_persistence,
+                                        &packages.system,
+                                        &packages.system_store,
                                     )?;
                                     linux_task24_endpoint_launch::run_release_login(
                                         &authenticated,
@@ -12798,7 +12798,7 @@ impl InitBackend for UnconnectedBackend {
                                         pending_identity
                                             .as_ref()
                                             .ok_or(BackendError::Unavailable)?,
-                                        &app_persistence,
+                                        &packages,
                                         &mut data.storage,
                                         &mut self.startup_stop,
                                         #[cfg(nagi_dev_local_ai)]
