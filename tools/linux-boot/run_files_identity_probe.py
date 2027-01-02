@@ -48,6 +48,15 @@ REFUSED_REQUESTS = (
 )
 
 
+def expected_check_names() -> set[str]:
+    return {
+        *(f"refused: {request}" for request in REFUSED_REQUESTS),
+        *(f"channel ended without an answer after a forged {field}" for field in FORGED_CALLER_FIELDS),
+        "the Files root holds only the probe records",
+        "no probe name outside the Files root",
+    }
+
+
 def probe_paths(data: Path, **options) -> tuple[set[str], set[str], list[str]]:
     """Names in the Files root, probe names anywhere else, and e2fsck repairs."""
     with read_data_tree(data, **options) as (tree, _, fixed):
