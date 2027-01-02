@@ -1,10 +1,46 @@
+## M05.05 Home and notifications in the release composition — 2027-01-02
+
+Status: `PARTIAL`. The release PID 1 now includes Home without a development
+switch. It keeps the approved manifest (`apps.discover`, `apps.launch`); file
+and note search from Home and local AI stay out. An image built with
+`--include-home` runs that same PID 1 configuration. Host tests pass and the
+PID 1 links with a throwaway key; no guest has run it. Notifications are in the
+same composition: PID 1 stores its own sign-in notice, and Home shows it only
+after the user turns notifications on.
+See [release image composition](architecture/release-image-composition-0.2.md).
+
+## M13.02 repeated app crashes — 2027-01-02
+
+The product restarts nothing by itself, so there is no service to connect the
+restart budget to. What can be shown now is that a crashing app does not loop.
+The Files identity probe has three more launches that crash in a row; its runner
+checks that PID 1 launches no app in the 15 seconds after each crash, that Files
+opens again when asked, and that Identity stays ready. PID 1 now writes when it
+launches a desktop app and how the app ended, without naming it. Host tests only; no guest has
+run the crash part. M13.02 stays PARTIAL.
+See [Files identity probe](architecture/files-identity-probe.md).
+
+## M19 Search query filter bounds — 2027-01-02
+
+Status: `PARTIAL`. Search queries now use the existing metadata limits for
+tag count/bytes and attribute count/key/value bytes. A regression first
+reproduced that `MAX_TAGS + 1` tags returned a successful empty response;
+after validation was added, the focused regression and the full
+`nagi-search` Host suite passed (82 unit, 15 integration; 1 ignored in each
+target). The targeted `cargo fmt --check` passed. An all-target Clippy attempt
+stopped before analysis because the local xcrun/SDK architecture mismatch
+prevented a build script from linking; no Clippy result is claimed. No product
+target or guest run was performed. The query-limit change is published in
+[Draft PR #1735](https://github.com/Roy-To/NagiOS/pull/1735); M19 remains
+`PARTIAL`.
+
 ## M08 / M10 Files identity probe — 2027-01-02
 
 Status: `PARTIAL`. A development image mode replaces the Files executable
 with a client that sends forged caller fields and locations outside its
 root over the normal owner channel. One boot is judged from stopped Data.
-Host tests pass; no guest has run it. Files only: ten other checklist
-items are left out with reasons.
+Host tests pass, and one development boot passed all 15 checks (run
+53283611004). Files only: the other checklist items are left out with reasons.
 See [Files identity probe](architecture/files-identity-probe.md).
 
 ## M15.04 / M15.06 development A/B Identity recovery — 2027-01-01
@@ -547,6 +583,28 @@ x86-64 Linux when it or a local dependency changes, and fails if fewer tests
 pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
+
+## Start reserve on a full Data volume — 2027-01-02
+
+Status: **PARTIAL; draft for boundary review, because this changes PID 1 and how
+Data is mounted.** Refs #1119, plan D. Design:
+`docs/architecture/data-start-reserve.md`.
+
+- PID 1 keeps a preallocated file, `start-reserve.v1`, on Data. A start that
+  finds too little space empties it before anything else is written. A later
+  start fills it again once there is plenty of space.
+- The threads that save for Files, Notes, Calendar and Settings drop
+  `CAP_SYS_RESOURCE`, and Data is mounted with `resuid=65534`, so ext4 refuses
+  them its reserved blocks. Moving a Files item to the trash and deleting it for
+  good may still use them.
+
+App saves on a 128 MiB volume are now refused at about 9 MiB left. No existing
+file format and no condition for stopping a start changes.
+
+Not run: the ext4 test that needs root and a loop device (ignored; adding it to
+the live PID 1 guest needs a workflow change), and the boot scenarios
+`data-full-delete` and `data-full` on product Linux. The known failures at 0 free
+blocks stay listed until those pass.
 
 ## Recovery of an unfinished last C3 journal record — 2026-12-24
 

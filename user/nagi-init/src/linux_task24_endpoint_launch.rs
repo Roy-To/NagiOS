@@ -201,20 +201,12 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
         "calendar.xapp",
         include_bytes!("../manifests/org.nagi.calendar.manifest"),
     ),
-    #[cfg(all(
-        nagi_dev_home_input_acceptance,
-        not(nagi_dev_home_search_acceptance),
-        feature = "linux-home-app"
-    ))]
+    #[cfg(all(not(nagi_dev_home_search_acceptance), feature = "linux-home-app"))]
     (
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.manifest"),
     ),
-    #[cfg(all(
-        nagi_dev_home_input_acceptance,
-        nagi_dev_home_search_acceptance,
-        feature = "linux-home-app"
-    ))]
+    #[cfg(all(nagi_dev_home_search_acceptance, feature = "linux-home-app"))]
     (
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.search-dev.manifest"),

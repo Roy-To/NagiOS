@@ -84,6 +84,21 @@ mod linux_c1_runtime_admission_correlation;
 ))]
 #[path = "linux_c3_boot_launch.rs"]
 mod linux_c3_boot_launch;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(nagi_release_build), allow(dead_code))]
+#[path = "linux_data_start_reserve.rs"]
+mod linux_data_start_reserve;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(all(nagi_dev_local_ai, feature = "linux-home-app"), test)
+))]
+#[cfg_attr(
+    not(all(nagi_dev_local_ai, feature = "linux-home-app")),
+    allow(dead_code)
+)]
+#[path = "linux_local_ai_memory.rs"]
+mod linux_local_ai_memory;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -979,15 +994,60 @@ fn ensure_pid1_proc_and_sysfs() {
     }
 }
 
+/// Writes a line and its end in one call, so that other serial output is less
+/// likely to land inside it. The kernel can still interrupt the console, so a
+/// reader must check the whole line. Does not allocate; a line that does not
+/// fit is written in pieces.
+fn write_pid1_line(
+    out: &mut impl std::io::Write,
+    line: std::fmt::Arguments<'_>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut buffer = [0_u8; 512];
+    let mut rest = &mut buffer[..];
+    if rest.write_fmt(line).is_ok() && rest.write_all(b"\n").is_ok() {
+        let length = 512 - rest.len();
+        return out.write_all(&buffer[..length]);
+    }
+    let written = out.write_fmt(line);
+    out.write_all(b"\n").and(written)
+}
+
 /// PID 1 diagnostics are best effort: a closed stderr must not unwind the
 /// fail-closed wait or the cleanup-unknown panic boundary.
 fn log_pid1_stderr(arguments: std::fmt::Arguments<'_>) {
-    use std::io::Write as _;
-
     let stderr = std::io::stderr();
-    let mut stderr = stderr.lock();
-    let _ = stderr.write_fmt(arguments);
-    let _ = stderr.write_all(b"\n");
+    let _ = write_pid1_line(&mut stderr.lock(), arguments);
+}
+
+#[cfg(test)]
+mod pid1_line_tests {
+    #[test]
+    fn a_line_and_its_end_are_one_write() {
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Writes(Vec::new());
+        super::write_pid1_line(&mut out, format_args!("nagi-init: launch={} start", 7)).unwrap();
+        assert_eq!(out.0, [b"nagi-init: launch=7 start\n"]);
+
+        // 511 bytes and the line end fill the buffer. Longer lines stay whole.
+        for length in [511, 512, 2000] {
+            let text = "x".repeat(length);
+            let mut out = Writes(Vec::new());
+            super::write_pid1_line(&mut out, format_args!("{text}")).unwrap();
+            assert_eq!(out.0.concat(), format!("{text}\n").into_bytes());
+            assert_eq!(out.0.len() == 1, length == 511);
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -12146,6 +12206,12 @@ impl ReleaseIdentityData {
         let selection = DataBootSelection::verify_release(&bytes)
             .map_err(|_| "data_selection_verification_failed")?;
         let (mount, root) = linux_mount_prerequisites::mount_release_data(&selection)?;
+        // Before anything writes to Data. Without the reserve, a start with
+        // enough space still works, and one without stops as it did before.
+        match linux_data_start_reserve::prepare(&root.as_fd()) {
+            Ok(reserve) => pid1_log!("nagi-init: Data start reserve {reserve}"),
+            Err(error) => pid1_log!("nagi-init: Data start reserve unavailable ({error})"),
+        }
         Ok(Self {
             storage: crate::profile_volume_notes_owner::pending_with_verified_data_root(root),
             _mount: mount,

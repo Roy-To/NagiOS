@@ -70,8 +70,12 @@ fn run() -> Result<(), String> {
             |path| path.display().to_string()
         )
     );
-    println!("Only the explicit --allow rights are granted inside this sandbox.");
-    print_help();
+    println!(
+        "{}",
+        localization::text(locale, "files.preview.rights_notice")
+            .unwrap_or("Only the explicit --allow rights are granted inside this sandbox.")
+    );
+    print_help(locale);
     loop {
         render(&app, locale);
         print!("{}> ", app.state.location);
@@ -88,16 +92,25 @@ fn run() -> Result<(), String> {
         if line.is_empty() {
             continue;
         }
+        let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if command == "open" {
+            match open_preview_item(&mut service, &mut app, rest, locale, &mut uncertain_saves) {
+                Ok(Some(output)) => println!("{output}"),
+                Ok(None) => {}
+                Err(error) => report_preview_error(&mut app, locale, &error, false),
+            }
+            continue;
+        }
         let common_result = preview_cli::dispatch_input_line(
             line,
             &mut service,
             &mut app,
             |result| {
-                if result.action_id == "files.open" {
-                    for resource in &result.affected {
-                        uncertain_saves.remove(resource);
-                    }
-                }
+                clear_uncertain_saves_for_open(
+                    result.action_id,
+                    &result.affected,
+                    &mut uncertain_saves,
+                );
                 report_operation(result);
             },
             |contents| println!("{contents}"),
@@ -114,11 +127,10 @@ fn run() -> Result<(), String> {
             }
             continue;
         }
-        let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
         let result = match command {
             "quit" | "exit" => break,
             "help" => {
-                print_help();
+                print_help(locale);
                 continue;
             }
             "clear" => {
@@ -214,14 +226,74 @@ fn render_breadcrumbs(items: &[LocationItem], locale: Locale) -> String {
         .join(" / ")
 }
 
-fn print_help() {
+fn print_help(locale: Locale) {
     println!(
-        "Commands: ls | cd <relative-path> | up | select <n> | select-add <n> | next | previous | clear | toggle-inspector\n\
+        "{} ls | cd <relative-path> | up | select <n> | select-add <n> | next | previous | clear | toggle-inspector\n\
          mkdir <name> | save <text> | rename <n> <name> | copy <n> <destination> [name]\n\
          move <n> <destination> [name] | duplicate <n> | trash <n> | trash-list\n\
          restore <trash-index> | delete-permanently <trash-index> | tags <n> <tag,tag>\n\
-         open [<n>] | search <text> | context | help | quit"
+         open [<n>] | search <text> | context | help | quit",
+        localization::text(locale, "files.preview.commands_label").unwrap_or("Commands:")
     );
+}
+
+// Keep this adapter in the preview binary so it can localize binary output
+// without changing the shared dispatch_input_line API used by other callers.
+fn open_preview_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    app: &mut FilesApp,
+    value: &str,
+    locale: Locale,
+    uncertain_saves: &mut BTreeSet<ResourceId>,
+) -> Result<Option<String>, FilesError> {
+    let entry = if value.is_empty() {
+        let focused = app
+            .state
+            .focused
+            .filter(|id| app.state.selected.contains(id))
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
+        app.state
+            .entries
+            .iter()
+            .find(|entry| entry.id == focused)
+            .cloned()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
+    } else {
+        app.state
+            .entries
+            .get(preview_cli::parse_index(value, app.state.entries.len())?)
+            .cloned()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
+    };
+    if entry.kind == nagi_files::EntryKind::Folder {
+        return app.navigate(service, entry.child_location()).map(|()| None);
+    }
+
+    let (contents, result) = service.open_file(&entry, Actor::User)?;
+    clear_uncertain_saves_for_open(result.action_id, &result.affected, uncertain_saves);
+    report_operation(&result);
+    Ok(Some(localized_opened_contents(&contents, locale)))
+}
+
+fn clear_uncertain_saves_for_open(
+    action_id: &str,
+    affected: &[ResourceId],
+    uncertain_saves: &mut BTreeSet<ResourceId>,
+) {
+    if action_id == "files.open" {
+        for resource in affected {
+            uncertain_saves.remove(resource);
+        }
+    }
+}
+
+fn localized_opened_contents(contents: &[u8], locale: Locale) -> String {
+    match std::str::from_utf8(contents) {
+        Ok(text) => text.to_owned(),
+        Err(_) => localization::text(locale, "files.preview.binary_file")
+            .unwrap_or("Binary file ({bytes} bytes).")
+            .replace("{bytes}", &contents.len().to_string()),
+    }
 }
 
 fn save_selected<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthorizer>(
@@ -507,7 +579,12 @@ fn localized_error(locale: Locale, error: &FilesError) -> String {
     localization::error_message(locale, error)
 }
 
-fn report_preview_error(app: &mut FilesApp, locale: Locale, error: &FilesError, save_command: bool) {
+fn report_preview_error(
+    app: &mut FilesApp,
+    locale: Locale,
+    error: &FilesError,
+    save_command: bool,
+) {
     if error.kind == FilesErrorKind::PartialFailure {
         app.state.navigate_to(app.state.location.clone());
         app.state.load_state = nagi_files::ViewLoadState::Error(error.kind);
@@ -584,7 +661,75 @@ mod tests {
             },
         ];
 
-        assert_eq!(render_breadcrumbs(&items, Locale::JaJp), "ホーム / 保存資料");
+        assert_eq!(
+            render_breadcrumbs(&items, Locale::JaJp),
+            "ホーム / 保存資料"
+        );
         assert_eq!(render_breadcrumbs(&items, Locale::EnUs), "Home / 保存資料");
+    }
+
+    #[test]
+    fn preview_open_localizes_binary_notice_without_rewriting_text_content() {
+        assert_eq!(
+            localized_opened_contents(&[0xff, 0xfe], Locale::EnUs),
+            "Binary file (2 bytes)."
+        );
+        assert_eq!(
+            localized_opened_contents(&[0xff, 0xfe], Locale::JaJp),
+            "UTF-8形式でないデータ (2 bytes) です。"
+        );
+        assert_eq!(
+            localized_opened_contents(b"Binary file (2 bytes).", Locale::JaJp),
+            "Binary file (2 bytes)."
+        );
+    }
+
+    #[test]
+    fn host_preview_open_returns_localized_binary_output_for_the_child_path() {
+        let mut provider = InMemoryProvider::new();
+        let location = Location::parse("binary.dat").unwrap();
+        provider.insert_file(&location, &[0xff, 0xfe]).unwrap();
+        let rights = CapabilitySet::from_grants([
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Enumerate),
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Read),
+        ]);
+        let mut service = FilesService::new(provider, rights);
+        let mut app = FilesApp::new(Location::root());
+        app.refresh(&mut service).unwrap();
+
+        let mut uncertain_saves = BTreeSet::new();
+        uncertain_saves.insert(app.state.entries[0].id);
+        let output = open_preview_item(
+            &mut service,
+            &mut app,
+            "1",
+            Locale::JaJp,
+            &mut uncertain_saves,
+        )
+        .unwrap();
+
+        assert_eq!(
+            output.as_deref(),
+            Some("UTF-8形式でないデータ (2 bytes) です。")
+        );
+        assert_eq!(app.state.entries.len(), 1);
+        assert_eq!(app.state.entries[0].child_location(), location);
+        assert!(uncertain_saves.is_empty());
+    }
+
+    #[test]
+    fn only_successful_open_actions_clear_affected_uncertain_saves() {
+        let opened = ResourceId(1);
+        let untouched = ResourceId(2);
+        let mut uncertain_saves = BTreeSet::new();
+        uncertain_saves.insert(opened);
+        uncertain_saves.insert(untouched);
+
+        clear_uncertain_saves_for_open("files.rename", &[opened], &mut uncertain_saves);
+        assert!(uncertain_saves.contains(&opened));
+
+        clear_uncertain_saves_for_open("files.open", &[opened], &mut uncertain_saves);
+        assert!(!uncertain_saves.contains(&opened));
+        assert!(uncertain_saves.contains(&untouched));
     }
 }

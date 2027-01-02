@@ -19,7 +19,7 @@ SAMPLES = [f"nagi-m28-ai: sample mem_available_kib=7654321 engine_rss_kib=234567
 STOP = f"{STOPPED}\nnagi-m28-ai: memory phase=after-reap mem_available_kib=7654321\n"
 RECORDS = [BEFORE_LOAD, READY + "\n", *SAMPLES, STOP]
 STORED = dict.fromkeys(("notes", "calendar", "files"), True)
-# log_pid1_stderr writes its message and the newline in two calls.
+# log_pid1_stderr writes a message of 512 bytes or more and its newline in separate calls.
 PID1_MESSAGE, PID1_NEWLINE = b"nagi-init: fixture message", b"\n"
 
 HARNESS = r"""

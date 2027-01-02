@@ -1,7 +1,8 @@
-# Files identity probe: one boot for the caller and Profile boundary
+# Files identity probe: one boot for the caller, Profile and crash boundary
 
-Status: the image mode, client, runner and Host tests exist. **No guest has run
-them yet.** A pass is development evidence, not 0.2 acceptance.
+Status: the caller and Profile part passed on a development guest (run
+53283611004, source `6b3129e4`, 15 checks). **No guest has run the crash part
+yet.** A pass is development evidence, not 0.2 acceptance.
 
 ## What it does
 
@@ -25,8 +26,34 @@ PID 1 gives every Files process. In each of four launches it:
 
 The channel must end in step 4 without an answer. Only then does the client end
 its window, and only then can the runner open Files again. A record of the next
-launch is therefore evidence that the channel ended. A fifth launch creates
-`idprobe-finished`.
+launch is therefore evidence that the channel ended.
+
+The next three launches crash one after another. Each creates
+`idprobe-crash-N` and aborts two seconds later. Once PID 1 has reported the
+crash, the runner presses nothing for 15 seconds. An app launch in that time
+fails the run. An eighth launch creates `idprobe-finished` and stays open.
+
+PID 1 writes `nagi-init: release app launch=N start` before each attempt to
+launch a desktop app, and
+`nagi-init: release app launch=N exit=stopped|crashed|killed|exit_unknown` once
+it has reaped it. The lines name no app. `killed` is SIGKILL, which PID 1 also
+uses to end an app, so it is not counted as a crash. The judge needs eight
+starts with consecutive numbers and the exits of the first seven, the last three
+`crashed`.
+
+The kernel writes to the same serial console and can cut a PID 1 line in two.
+PID 1 writes each line with its end in one call, so only the kernel can write
+inside it. The judge removes the kernel's lines, which start with the time, and
+joins the rest. If a launch, exit or lifecycle record appears that was not whole
+before, it had been cut, and the run fails however often it was cut. A line that
+holds part of a record, or has other text joined to it, also fails the run. A
+damaged line therefore fails a run that had no relaunch and no Identity exit.
+Output that the serial port lost is not detected this way.
+
+Identity must have logged `starting` and `ready` once, and no other state.
+
+The quiet time is all that is observed. A relaunch that comes later, just as the
+runner presses the key, cannot be told from the launch that the key asks for.
 
 An ended channel does not say why it ended. Three things narrow it down: step 3
 was answered on the same channel just before, no item from the forged request
@@ -59,6 +86,9 @@ check uses.
 | M10.04 | A request body that names another caller is not carried out on the Files channel | Other channels and the common IPC |
 | M08.01 | A Files process cannot name a location outside its own Profile's root | Reading with a second Profile present: the product creates only one |
 | M10.06 | Real service calls from an installed app, accepted and refused | Services other than Files |
+| M13.01 | An app crash is told apart from a normal stop in the record of the same launch | The stop and crash of a system service |
+| M13.02 | An app that crashes three times in a row is not started again in the 15 seconds after each crash, and opens when the user asks | A service that PID 1 restarts: the product has none, so the restart budget stays test-only |
+| M28.07 | Identity and the Files storage keep working after three app crashes | A crash and restart of a system service |
 
 The client reports the refusals itself. The judge checks the outcomes that Data
 can show independently: no folder from a forged or outside request exists.
@@ -72,8 +102,8 @@ can show independently: no folder from a forged or outside request exists.
 | M08.06 | The base image starts no AI or background job that holds a caller identity |
 | M10.01 | Apps get fixed channels at launch. There is no public discovery call for them to use |
 | M11.02, M11.03 | The Settings request names no scope or Profile, and the Files client has no Settings channel. A Settings client would be a separate probe of the saved content |
-| M13.01 | Start and ready are already confirmed on the guest. Nothing in the product makes Identity stop or crash on request |
-| M13.02 | Only tests use the Linux restart budget; product supervision is not connected to it. Needs the implementation first |
+| M13.01 (services) | Start and ready are already confirmed on the guest. Nothing in the product makes Identity stop or crash on request |
+| M13.02 (services) | PID 1 restarts nothing: it stops safely when Login or Identity ends, and only the user opens an app. The restart budget is to be connected with the first service that may restart by itself |
 | M13.03 | An app cannot make a service that others depend on fail |
 | M13.06 | PID 1 and the apps do not use the job scheduler yet, so there is no product entry that queues or resumes a job |
 

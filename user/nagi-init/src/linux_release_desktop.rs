@@ -66,6 +66,22 @@ impl ApplicationLaunch {
     }
 }
 
+/// Runs the thread that carries out one app's saves. If the thread cannot be
+/// kept out of the Data start reserve, it ends and the app's channel closes.
+#[cfg(any(
+    feature = "linux-files-app",
+    feature = "linux-notes-app",
+    feature = "linux-calendar-app",
+    feature = "linux-settings-surface"
+))]
+fn serve_app_saves(serve: impl FnOnce()) {
+    if let Err(error) = super::linux_data_start_reserve::serve_app_saves(serve) {
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: app saves are off; could not protect the Data start reserve ({error})"
+        ));
+    }
+}
+
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -369,6 +385,10 @@ pub(super) fn run(
                         placement_id = placement_id
                             .checked_add(1)
                             .ok_or(BackendError::Unavailable)?;
+                        super::log_pid1_stderr(format_args!(
+                            "{}",
+                            super::linux_service_lifecycle_log::app_start_line(placement_id)
+                        ));
                         #[cfg(all(
                             feature = "linux-home-app",
                             feature = "linux-notification-owner",
@@ -2166,6 +2186,16 @@ fn launch(
         );
         if !display_cleared {
             display_cleared = clear_surface_view(console).is_ok();
+        }
+        if let Ok(Some(status)) = &retired {
+            super::log_pid1_stderr(format_args!(
+                "{}",
+                super::linux_service_lifecycle_log::app_exit_line(
+                    placement_id,
+                    status.exit_code,
+                    status.signal,
+                )
+            ));
         }
         if !display_cleared {
             return Err(AppLaunchError::DisplayUnavailable);

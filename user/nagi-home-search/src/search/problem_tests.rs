@@ -1,7 +1,7 @@
 //! What a caller is told when a provider breaks, stops early or never ends.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,36 @@ fn provider(
         id,
         answer: Box::new(answer),
     })
+}
+
+struct DescriptorPanics(&'static str);
+
+impl SearchProvider for DescriptorPanics {
+    fn descriptor(&self) -> ProviderDescriptor {
+        panic!("{}", self.0)
+    }
+
+    fn search(&self, _: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        unreachable!("a provider with a panicking descriptor is never started")
+    }
+}
+
+#[derive(Debug)]
+struct ProviderPanicPayload;
+
+#[derive(Debug)]
+struct OrdinaryPanicPayload;
+
+struct DescriptorPanicsWithNonStringPayload;
+
+impl SearchProvider for DescriptorPanicsWithNonStringPayload {
+    fn descriptor(&self) -> ProviderDescriptor {
+        std::panic::panic_any(ProviderPanicPayload)
+    }
+
+    fn search(&self, _: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        unreachable!("a provider with a panicking descriptor is never started")
+    }
 }
 
 fn note(title: &str, tags: &[&str]) -> SearchCandidate {
@@ -149,6 +179,252 @@ fn a_provider_that_stops_by_itself_is_not_an_empty_answer() {
         problems(&response),
         [("files", ProviderIssueKind::Failed(ProviderError::Cancelled))]
     );
+}
+
+#[test]
+fn descriptor_panic_is_generic_and_keeps_other_provider_results() {
+    const DESCRIPTOR_PANIC_PAYLOAD: &str = "descriptor panic payload must stay private";
+    const SECOND_DESCRIPTOR_PANIC_PAYLOAD: &str =
+        "second descriptor panic payload must stay private";
+    const ANSWER_PANIC_PAYLOAD: &str = "answer panic payload must stay private";
+
+    let descriptor_panics: Arc<dyn SearchProvider> =
+        Arc::new(DescriptorPanics(DESCRIPTOR_PANIC_PAYLOAD));
+    let second_descriptor_panics: Arc<dyn SearchProvider> =
+        Arc::new(DescriptorPanics(SECOND_DESCRIPTOR_PANIC_PAYLOAD));
+    let answer_panics = provider("activity", |_| panic!("{ANSWER_PANIC_PAYLOAD}"));
+    let unknown_id_result = provider("unknown", |_| {
+        Ok(vec![SearchCandidate {
+            identity: SearchIdentity::Object(ObjectId(2)),
+            ..note("plan from unknown-id provider", &[])
+        }])
+    });
+    let healthy = provider("notes", |_| {
+        Ok(vec![SearchCandidate {
+            identity: SearchIdentity::Object(ObjectId(3)),
+            ..note("plan from notes", &[])
+        }])
+    });
+
+    let response = search(
+        &coordinator(5_000),
+        "plan",
+        &[
+            descriptor_panics,
+            second_descriptor_panics,
+            answer_panics,
+            unknown_id_result,
+            healthy,
+        ],
+    );
+
+    assert_eq!(
+        problems(&response),
+        [
+            ("activity", ProviderIssueKind::Failed(ProviderError::Failed)),
+            ("unknown", ProviderIssueKind::Failed(ProviderError::Failed)),
+            ("unknown", ProviderIssueKind::Failed(ProviderError::Failed)),
+        ]
+    );
+    assert!(response
+        .results
+        .iter()
+        .any(|result| result.provider_id.as_str() == "unknown"));
+    assert!(response
+        .results
+        .iter()
+        .any(|result| result.provider_id.as_str() == "notes"));
+
+    let public_record = format!("{response:?}");
+    assert!(!public_record.contains(DESCRIPTOR_PANIC_PAYLOAD));
+    assert!(!public_record.contains(SECOND_DESCRIPTOR_PANIC_PAYLOAD));
+    assert!(!public_record.contains(ANSWER_PANIC_PAYLOAD));
+}
+
+#[test]
+fn provider_panic_payloads_do_not_reach_stderr() {
+    const CHILD_ENV: &str = "NAGI_HOME_SEARCH_TEST_PANIC_HOOK_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let host_hook_calls = Arc::new(AtomicUsize::new(0));
+        let private_payload_seen = Arc::new(AtomicBool::new(false));
+        let ordinary_non_string_payload_seen = Arc::new(AtomicBool::new(false));
+        let calls_from_hook = Arc::clone(&host_hook_calls);
+        let private_from_hook = Arc::clone(&private_payload_seen);
+        let ordinary_from_hook = Arc::clone(&ordinary_non_string_payload_seen);
+        std::panic::set_hook(Box::new(move |info| {
+            calls_from_hook.fetch_add(1, Ordering::SeqCst);
+            if info.payload().is::<ProviderPanicPayload>() {
+                private_from_hook.store(true, Ordering::SeqCst);
+            }
+            if info.payload().is::<OrdinaryPanicPayload>() {
+                ordinary_from_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let panic_barrier = Arc::new(Barrier::new(2));
+        let first_barrier = Arc::clone(&panic_barrier);
+        let first_provider = provider("activity", move |_| {
+            first_barrier.wait();
+            std::panic::panic_any(ProviderPanicPayload)
+        });
+        let second_barrier = Arc::clone(&panic_barrier);
+        let second_provider = provider("notes", move |_| {
+            second_barrier.wait();
+            std::panic::panic_any(ProviderPanicPayload)
+        });
+        PANIC_HOOK_LAYER_INVOCATIONS.store(0, Ordering::SeqCst);
+        let first_search =
+            thread::spawn(move || search(&coordinator(5_000), "plan", &[first_provider]));
+        let second_search =
+            thread::spawn(move || search(&coordinator(5_000), "plan", &[second_provider]));
+        let _ = first_search.join().unwrap();
+        let _ = second_search.join().unwrap();
+        assert_eq!(PANIC_HOOK_LAYER_INVOCATIONS.load(Ordering::SeqCst), 2);
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 0);
+        assert!(!private_payload_seen.load(Ordering::SeqCst));
+
+        let descriptor_panics: Arc<dyn SearchProvider> =
+            Arc::new(DescriptorPanicsWithNonStringPayload);
+        let answer_panics = provider("activity", |_| std::panic::panic_any(ProviderPanicPayload));
+        let _ = search(
+            &coordinator(5_000),
+            "plan",
+            &[descriptor_panics, answer_panics],
+        );
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 0);
+        assert!(!private_payload_seen.load(Ordering::SeqCst));
+
+        for _ in 0..64 {
+            let _ = search(&coordinator(5_000), "plan", &[healthy()]);
+        }
+        PANIC_HOOK_LAYER_INVOCATIONS.store(0, Ordering::SeqCst);
+        let _ = std::panic::catch_unwind(|| {
+            std::panic::panic_any(OrdinaryPanicPayload);
+        });
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 1);
+        assert!(!private_payload_seen.load(Ordering::SeqCst));
+        assert!(ordinary_non_string_payload_seen.load(Ordering::SeqCst));
+        assert_eq!(PANIC_HOOK_LAYER_INVOCATIONS.load(Ordering::SeqCst), 1);
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "search::problem_tests::provider_panic_payloads_do_not_reach_stderr",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("the isolated panic-hook test process should start");
+    assert!(
+        output.status.success(),
+        "child test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.is_empty(),
+        "provider panic hook wrote to stderr: {stderr}"
+    );
+}
+
+#[test]
+fn first_search_during_unwind_fails_closed_before_provider_callbacks() {
+    const CHILD_ENV: &str = "NAGI_HOME_SEARCH_TEST_UNWINDING_FIRST_USE_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        struct OrdinaryPanicPayload;
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let host_hook_calls = Arc::new(AtomicUsize::new(0));
+        let private_payload_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_calls = Arc::clone(&host_hook_calls);
+        let private_seen = Arc::clone(&private_payload_seen);
+        std::panic::set_hook(Box::new(move |info| {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            if info.payload().is::<ProviderPanicPayload>() {
+                private_seen.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let calls = Arc::clone(&provider_calls);
+        let crashing = provider("notes", move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any(ProviderPanicPayload)
+        });
+        let providers = [crashing];
+        let coordinator = coordinator(5_000);
+        let observed = Mutex::new(None);
+
+        struct SearchDuringUnwind<'a> {
+            coordinator: &'a SearchCoordinator,
+            providers: &'a [Arc<dyn SearchProvider>],
+            observed: &'a Mutex<Option<SearchResponse>>,
+        }
+
+        impl Drop for SearchDuringUnwind<'_> {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    *self.observed.lock().unwrap() =
+                        Some(search(self.coordinator, "plan", self.providers));
+                }
+            }
+        }
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _search_during_unwind = SearchDuringUnwind {
+                coordinator: &coordinator,
+                providers: &providers,
+                observed: &observed,
+            };
+            std::panic::panic_any(OrdinaryPanicPayload);
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 1);
+        assert!(!private_payload_seen.load(Ordering::SeqCst));
+        assert_eq!(PANIC_HOOK_LAYER_INVOCATIONS.load(Ordering::SeqCst), 0);
+        let response = observed.lock().unwrap().take().unwrap();
+        assert!(response.results.is_empty());
+        assert!(response.provider_issues.is_empty());
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "search::problem_tests::first_search_during_unwind_fails_closed_before_provider_callbacks",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("the isolated unwind test process should start");
+    assert!(
+        output.status.success(),
+        "child test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "provider panic hook wrote to stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn maximum_provider_timeout_does_not_overflow() {
+    let response = search(
+        &SearchCoordinator::new(Duration::MAX, 100),
+        "plan",
+        &[healthy()],
+    );
+
+    assert_eq!(response.results.len(), 1);
+    assert!(response.provider_issues.is_empty());
 }
 
 #[test]

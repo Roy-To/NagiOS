@@ -2,6 +2,7 @@
 """Host tests for build_main_image.py (no Cargo or QEMU)."""
 
 import json
+import re
 import subprocess
 import tempfile
 import struct
@@ -583,7 +584,7 @@ class HomeImageTests(unittest.TestCase):
                             self.assertEqual("nagi_dev_home_focus_witness" in cargo.call_args.args[5],
                                              enabled)
 
-    def test_home_package_and_pid1_switch_are_only_used_for_the_five_app_image(self):
+    def test_home_image_uses_the_release_pid1_configuration(self):
         repo = Path(__file__).resolve().parents[2]
         for include_home, notification_reboot, home_notification_display in (
             (False, False, False), (True, False, False), (True, True, False), (True, False, True)
@@ -608,9 +609,16 @@ class HomeImageTests(unittest.TestCase):
                                  include_home)
                 init = cargo.call_args.args
                 self.assertEqual("linux-home-app" in init[3].split(","), include_home)
-                self.assertEqual("nagi_dev_home_input_acceptance" in init[5], include_home)
-                self.assertEqual("linux-notification-owner" in init[3].split(","),
-                                 notification_reboot or home_notification_display)
+                if include_home:
+                    # Home and notices need no development switch: the image runs
+                    # the PID 1 configuration that the release script builds.
+                    release = (repo / "tools/linux-boot/build_task24_acceptance_elf.sh").read_text()
+                    common = re.search(r"^features=(\S+)$", release, re.M)[1]
+                    added = re.search(r"^else\n    features\+=,(\S+)$", release, re.M)[1]
+                    self.assertEqual(set(init[3].split(",")), {*common.split(","), *added.split(",")})
+                    self.assertEqual([cfg for cfg in init[5] if cfg.startswith("nagi_dev_")],
+                                     ["nagi_dev_notification_reboot"] if notification_reboot else [])
+                self.assertEqual("linux-notification-owner" in init[3].split(","), include_home)
                 self.assertEqual("nagi_dev_notification_reboot" in init[5], notification_reboot)
         manifest = repo / "user/nagi-init/manifests/org.nagi.home.manifest"
         self.assertEqual([line for line in manifest.read_text().splitlines()

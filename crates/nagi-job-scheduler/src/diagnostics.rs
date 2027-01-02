@@ -123,7 +123,7 @@ pub enum ProgressError {
     StoreUnavailable,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobDiagnosticEvent {
     schema_version: u16,
@@ -135,6 +135,46 @@ pub struct JobDiagnosticEvent {
     correlation: Option<JobId>,
     reason: Option<JobEventReason>,
     progress: Option<ProgressSummary>,
+}
+
+impl<'de> Deserialize<'de> for JobDiagnosticEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawJobDiagnosticEvent {
+            schema_version: u16,
+            timestamp: TimestampMillis,
+            code: JobEventCode,
+            job_id: Option<JobId>,
+            handler: Option<HandlerRef>,
+            attempt: Option<u8>,
+            correlation: Option<JobId>,
+            reason: Option<JobEventReason>,
+            progress: Option<ProgressSummary>,
+        }
+
+        let raw = RawJobDiagnosticEvent::deserialize(deserializer)?;
+        if raw.schema_version != JOB_EVENT_SCHEMA_VERSION {
+            return Err(serde::de::Error::custom(
+                "unsupported job event schema version",
+            ));
+        }
+
+        Ok(Self {
+            schema_version: raw.schema_version,
+            timestamp: raw.timestamp,
+            code: raw.code,
+            job_id: raw.job_id,
+            handler: raw.handler,
+            attempt: raw.attempt,
+            correlation: raw.correlation,
+            reason: raw.reason,
+            progress: raw.progress,
+        })
+    }
 }
 
 #[derive(Default)]
