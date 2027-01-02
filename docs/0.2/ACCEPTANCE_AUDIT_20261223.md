@@ -27,7 +27,7 @@
 - 根拠は run の番号と試験名で書きます。Actions の run で実行の記録が見つからない試験は、手元で通っていても「ある」の根拠にしません（12/24〜12/26 の手元実行 L・H だけで「ある」にしていた項目は、同じ試験名の run を探し直し、見つからないものは「一部」にしました）。
 - 試験ファイルがあるだけの行には「実行記録なし」と書きます。
 - 起動した Minagi（QEMU）で確かめたものと、Host だけで確かめたものを「確かめた場所」の列で分けます。QEMU の起動試験は、どれも PID 1 を開発用の設定（`linux_dev_*` などの feature、`scope: development_*`、`release_accepted=false`）で作った起動イメージを使うので、すべて「QEMU（開発用）」と書きます。開発用の起動は正式な受入ではありません。項目が target での確認を求める場合、開発用の起動だけでは「ある」にしていません。
-- 「ある」にするのは、項目の文が求める範囲を満たし、さらに対応表のその章の「Linux acceptance work」がその項目に当たる確認を Linux・target・実際の（fixture でない）提供者や画面で求めている場合は、その確認まで済んでいるときだけです。その確認は正式な（リリース設定の）起動イメージで行うもので、開発用の起動や Host の試験では足りません。正式な起動イメージはまだなく、作るには実装が要る（M05.05）ので、該当する項目はすべて「一部」で、残りの種類に (b) が入ります。Host の試験・fixture・CI・版の文書そのものを求める項目（例: M01、M02.01〜M02.05、M03.02〜M03.05、M12.01〜M12.03、M17.02〜M17.05）は、Host の試験で「ある」にしています。この基準は 1/2 のレビューを受けてそろえたもので、12/24〜1/2 の版より厳しく、前の版で Host の試験（と開発用の起動）だけで「ある」だった27項目を「一部」にしました（3章）。
+- 「ある」にするのは、項目の文が求める範囲を満たし、さらに対応表のその章の「Linux acceptance work」がその項目に当たる確認を Linux・target・実際の（fixture でない）提供者や画面で求めている場合は、その確認まで済んでいるときだけです。その確認は正式な（リリース設定の）起動イメージで行うもので、開発用の起動や Host の試験では足りません。正式な起動イメージはまだなく、作るには実装が要る（M05.05）ので、該当する項目はすべて「一部」で、残りの種類に (b) が入ります。Host の試験・fixture・CI・版の文書そのものを求める項目（例: M01、M02.01〜M02.05、M03.02〜M03.05、M12.01〜M12.03、M17.02〜M17.05）は、Host の試験で「ある」にしています。この基準は 1/2 のレビューを受けてそろえたもので、12/24〜1/2 の版より厳しく、前の版で Host の試験（と開発用の起動）だけで「ある」だった31項目を「一部」にしました（3章）。
 - QEMU の run の版が今の `main` より古く、その後に関係するファイルが変わったものは「版が古い」と書きます。
 - 「残りの種類」の列は、「ある」になるまでに要るものを3つに分けます。(a) 起動して確かめるだけ（製品コードを変えずに、試験の実行・起動試験の追加・Actions での実行で済む）、(b) 実装が要る、(c) 本人の判断が要る。正式な起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので (b) を付けています。6章にまとめます。
 
@@ -84,29 +84,32 @@
 
 | 判定 | 項目数（2027-01-02） | 前の版（1/2 の追補まで） |
 | --- | --- | --- |
-| ある | 46 | 77 |
-| 一部 | 149 | 107 |
+| ある | 42 | 77 |
+| 一部 | 153 | 107 |
 | ない | 7 | 18 |
 | 対象外 | 1 | 1 |
 | 合計 | 203 | 203 |
 
 「推測」と書いた項目は7件で、上の数に含まれます。
 
-「ある」の46件の確かめた場所は、Host だけが40件、QEMU（開発用）と Host が1件、文書が5件です。どれも、項目の文と対応表の Linux acceptance work が Host の試験・fixture・CI・文書そのものを求めるものです。起動した Minagi での確認で「ある」にした項目はありません。正式な（リリース設定の）起動イメージがまだないため、target での確認を求める項目はすべて「一部」です（1章）。
+「ある」の42件の確かめた場所は、Host だけが36件、QEMU（開発用）と Host が1件、文書が5件です。どれも、項目の文と対応表の Linux acceptance work が Host の試験・fixture・CI・文書そのものを求めるものです。起動した Minagi での確認で「ある」にした項目はありません。正式な（リリース設定の）起動イメージがまだないため、target での確認を求める項目はすべて「一部」です（1章）。
 
-### 判定を変えた項目（48件）
+### 判定を変えた項目（52件）
 
-前の版で Host の試験（と開発用の起動）だけで「ある」だったもののうち27件は、対応表の Linux acceptance work が target での確認を求めるため、1章の基準で「一部」にしました。理由の欄に「1章の基準」と書いた行です。
+前の版で Host の試験（と開発用の起動）だけで「ある」だったもののうち31件は、対応表の Linux acceptance work が target での確認を求めるため、1章の基準で「一部」にしました。理由の欄に「1章の基準」と書いた行です。
 
 | 項目 | 前 → 今 | 理由 |
 | --- | --- | --- |
 | M00.02 | 一部 → ある | `M00_MIGRATION_LEDGER.md` が 0.1.0・0.1.1 の版と `SHA256SUMS` のハッシュを記録しており、Releases のタグの版と取り直した `SHA256SUMS` のハッシュが一致した（文書）。不変の参照は台帳の commit SHA とハッシュ |
 | M01.06 | 一部 → ある | #785 の試験が、新しく作った別の作業場所に commit した state だけから再開できることを確かめ、run 53252357377 で通った。実際に別の人が再開した記録ではなく、試験で作った別の作業場所で対応表の「second developer」を満たすとみなした（厳しく読めば一部） |
 | M03.01 | ある → 一部 | 根拠が手元実行だけだった。リポジトリ全体の `nagi-legal check --root` は PR #1657 の run 53111074598 でしか動いておらず、その後 main で変わった |
+| M04.01 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M04.02 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M04.06 | ない → 一部 | #1502 の `notes_activity_readback_requires_a_typed_edit_record` が run 53252357377 で通った。Notes 以外と target はまだ |
 | M05.04 | ある → 一部 | 根拠の `test_main_image_evidence.py` は手元実行だけで、Actions の記録がない |
+| M06.01 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M06.04 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
+| M07.01 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M07.02 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M07.04 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M08.03 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
@@ -116,6 +119,7 @@
 | M11.01 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M11.04 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M12.05 | ない → 一部 | 0.1.1 の XAPP v1 を書き換えずに受け入れる試験が run 53252357377 で通った。0.1 形式からの移行の要否は本人の判断 |
+| M13.04 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M13.05 | ある → 一部 | Host の試験は通っているが、対応表の Linux acceptance work が target での確認を求める（1章の基準） |
 | M13.07 | ない → 一部（推測） | 開発用の起動でのアプリ起動（run 52162854085）と、Host での背景 worker の起動（run 53252357415）がある |
 | M14.02 | ない → 一部 | 開発用の起動で通知の発行と再起動後の保存を確かめた（run 52407300282、版が古い） |
@@ -154,7 +158,7 @@
 ### 大きく足りないところ
 
 1. **正式な（リリース設定の）起動イメージでの受入が、どの項目にもない。** 起動試験はどれも開発用の PID 1 で、`release_accepted=false` です。Home と Terminal は開発用の設定を付けたときだけ起動イメージに入ります。
-2. **起動試験の多くは版が古い。** 今の main に近い起動の記録は `0deb13f5`（1/2 の毎日の試験と Home の横断検索）と `b3b0cfbd`（E-4）だけで、その後 #1668 で起動試験の仕組みと PID 1 の Home の表示が変わりました。
+2. **起動試験の多くは版が古い。** 点検した時点の main（`4c35407d`）に近い起動の記録は `0deb13f5`（1/2 の毎日の試験と Home の横断検索）と `b3b0cfbd`（E-4）だけで、その後 #1668 で起動試験の仕組みと PID 1 の Home の表示が変わりました。
 3. **M16.04 のローカル AI は、開発用の起動で10トークンの回答が出たところまで。** 回答の中身は人が画面で確かめる前提で、正式な E-4 ではありません。
 4. **M12 のマニフェストが1つにまとまっていない。** 0.1 形式からの移行の要否も決まっていません。
 5. **M11 の共通 Settings サービスがない。** Settings アプリの保存は丈夫ですが、言語・通知・モデルが共通サービスを使う形になっていません。
@@ -170,7 +174,7 @@
 
 | 項目 | 判定 | 確かめた場所 | 根拠 | 残りの作業 | 残りの種類 |
 | --- | --- | --- | --- | --- | --- |
-| M00.01 | ある | Host | 今の main `4c35407d` の Nagi CI ubuntu-host（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)）の `./nagi dev verify` が `PASS development state: 32 registered workstreams, 25 state files validated; branch main at 4c35407d…`。同じ job の `./nagi test --acceptance --host-only --ci` も `PASS=2 FAIL=0` | なし | — |
+| M00.01 | ある | Host | 点検した時点の main `4c35407d` の Nagi CI ubuntu-host（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)）の `./nagi dev verify` が `PASS development state: 32 registered workstreams, 25 state files validated; branch main at 4c35407d…`。同じ job の `./nagi test --acceptance --host-only --ci` も `PASS=2 FAIL=0` | なし | — |
 | M00.02 | ある | 文書 | `docs/0.2/M00_MIGRATION_LEDGER.md` が v0.1.0（`712d904b`）と v0.1.1（`fb259400`、`release/0.1`）の版と `SHA256SUMS` の SHA-256、v0.1.1 の再取得の控えの SHA-256 を記録。2027-01-02 に GitHub Releases（gh api の GET）で v0.1.0・v0.1.1 の公開物（各 Release に16件、計32件）と、タグが同じ版を指すこと、`SHA256SUMS` を取り直した SHA-256（`3d5b82e8…`、`25e29191…`）が文書と一致することを確かめた。試験の実行はない（文書と公開物で確かめる項目） | なし（対応表の「immutable reference」には、台帳に記録した commit SHA と `SHA256SUMS` の SHA-256 を当てた。GitHub の Release は `immutable: false` で、タグも動かせるため、Release やタグ自体は不変の参照にならない） | — |
 | M00.03 | 一部（推測） | 文書 | `docs/0.2/M00_0_1_REGRESSION_INVENTORY.md` と `M00_MIGRATION_LEDGER.md`。目録の `tests/acceptance/registry.tsv`・`m0_doctor.sh`・`m0_launcher.sh`・`tools/linux-boot/boot_acceptance.py`・`task24_interactive_acceptance.py`・`run_qemu_child.py` は今の main でも v0.1.0 の blob と同じ（2027-01-02 に git で照合）。0.1 の回帰 `M0-DOCTOR`・`M0-LAUNCHER` は [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)（`4c35407d`）で PASS | 0.1 の受入の条件を弱めた変更がないことを機械的に確かめる試験（目録の blob との照合など）を足す。`release/0.1` は GitHub の branch の API で `protected: false`（台帳は「保護する」と書く）で、保護するかを決める | (a)(c) |
 | M00.04 | ある | 文書 | `docs/0.2/M00_WORKSTREAM_CHECKPOINTS.md`（Integration Owner が 2026-12-17 にレーン A〜G の開始を承認）。試験の実行はない（承認の文書で確かめる項目） | なし（`.dev/workstreams/integration-next-phase/state.json` は 2026-09-26 の IN_PROGRESS のままで古い） | — |
@@ -212,7 +216,7 @@
 
 | 項目 | 判定 | 確かめた場所 | 根拠 | 残りの作業 | 残りの種類 |
 | --- | --- | --- | --- | --- | --- |
-| M04.01 | ある | Host | `tools/nagi-cli/src/diagnostics.rs` の `event_rendering_redacts_sensitive_fields_and_inline_credentials`、`secret_json_members_cover_normalized_keys_and_complete_values` ほか（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし | — |
+| M04.01 | 一部 | Host | `tools/nagi-cli/src/diagnostics.rs` の `event_rendering_redacts_sensitive_fields_and_inline_credentials`、`secret_json_members_cover_normalized_keys_and_complete_values` ほか（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | 対応表の M04 の Linux acceptance work は、障害の注入・伏せ字・上限のある出力先を Linux で示すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M04.02 | 一部 | Host | `json_lines_sink_propagates_writer_failures_without_panicking`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)）、`crates/nagi-job-scheduler` の `diagnostic_sink_panic_is_best_effort_after_claim`・`diagnostic_sink_panic_during_progress_does_not_fail_provider_outcome`（Nagi Job Scheduler host [run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415/job/164912343382)、`4c35407d`） | 対応表の M04 の Linux acceptance work は、障害の注入・伏せ字・上限のある出力先を Linux で示すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M04.03 | 一部 | Host | 大きさの上限は `json_lines_sink_writes_one_bounded_redacted_record_per_event`・`crash_record_validation_enforces_event_and_recovery_bounds`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)）。頻度の上限は部品ごと: Scheduler の `progress_is_rate_limited_bounded_and_redacted_by_construction`・`progress_rate_limit_uses_elapsed_time_near_the_maximum_timestamp`・`diagnostic_dispatch_queue_is_bounded_while_sink_blocks`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415/job/164912343382)、#1379・#1509）、通知の `diagnostics_events_are_rate_limited_to_a_bounded_window`（[run 53247555688](https://github.com/Roy-To/NagiOS/actions/runs/53247555688/job/164897046228)、`8b4f7762`） | 共通の診断経路（`tools/nagi-cli/src/diagnostics.rs`）に頻度の上限を入れ、その試験を足す | (b) |
 | M04.04 | 一部 | Host | #1507 の `tools/nagi-cli/tests/host_crash_snapshot.rs` の `host_child_abort_produces_readable_crash_and_health_snapshots`（子の異常終了から crash と health のスナップショットを作って読み戻す。Ubuntu の [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`）。`diagnostics/state.json` は PARTIAL | 起動した Minagi の中で crash と health のスナップショットを作り、残す（#1507 自身がゲストでの取得と製品での保存を未了と書く） | (b) |
@@ -234,17 +238,17 @@
 
 | 項目 | 判定 | 確かめた場所 | 根拠 | 残りの作業 | 残りの種類 |
 | --- | --- | --- | --- | --- | --- |
-| M06.01 | ある | Host | `crates/nagi-i18n` の `localizer::tests::resolves_first_class_english_and_japanese_messages`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし | — |
-| M06.02 | ある | Host | `english_fallback_is_used_when_a_selected_entry_is_missing`、`missing_key_is_diagnosed_and_never_exposes_the_raw_key`、#1387 の `blank_selected_entry_falls_back_without_trimming_nonblank_text`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`。Terminal 側は Terminal host tests [run 53247555497](https://github.com/Roy-To/NagiOS/actions/runs/53247555497/job/164897045898)、`8b4f7762`） | なし | — |
-| M06.03 | ある | Host | `catalog::tests::rejects_invalid_locale_schema_keys_and_placeholders` ほか（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし | — |
+| M06.01 | 一部 | Host | `crates/nagi-i18n` の `localizer::tests::resolves_first_class_english_and_japanese_messages`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | 対応表の M06 の Linux acceptance work は、実際の英日の画面の簡易試験と、Settings の言語がほかのアプリに伝わることを Linux で確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
+| M06.02 | ある | Host | `english_fallback_is_used_when_a_selected_entry_is_missing`、`missing_key_is_diagnosed_and_never_exposes_the_raw_key`、#1387 の `blank_selected_entry_falls_back_without_trimming_nonblank_text`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`。Terminal 側は Terminal host tests [run 53247555497](https://github.com/Roy-To/NagiOS/actions/runs/53247555497/job/164897045898)、`8b4f7762`） | なし（対応表の M06 の Linux acceptance work は、実際の画面の簡易試験と Settings の伝わり方を Linux で求め、fallback・壊れたカタログ・ID の不変は「plus」として並べている。この項目はその後半に当たるカタログと契約の性質と読み、Host の試験で確かめた。実際の画面の確認は M06.01 と M06.04 の残り） | — |
+| M06.03 | ある | Host | `catalog::tests::rejects_invalid_locale_schema_keys_and_placeholders` ほか（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし（対応表の M06 の Linux acceptance work は、実際の画面の簡易試験と Settings の伝わり方を Linux で求め、fallback・壊れたカタログ・ID の不変は「plus」として並べている。この項目はその後半に当たるカタログと契約の性質と読み、Host の試験で確かめた。実際の画面の確認は M06.01 と M06.04 の残り） | — |
 | M06.04 | 一部 | QEMU（開発用）と Host | QEMU（すべて開発用の PID 1）: 毎日の main boot check [run 53218519566](https://github.com/Roy-To/NagiOS/actions/runs/53218519566/job/164803421133)（`0deb13f5`）で `run_main_image_flow.py` と edits・power-cut・fast-typing が英語・日本語とも合格。pinned candidate [run 52761773303](https://github.com/Roy-To/NagiOS/actions/runs/52761773303/job/163305657738)（候補 `0c10b4b4`、FIVE_APP_INPUT・HOME_NOTIFICATION_DISPLAY・PROFILE_SETTINGS）で英語・日本語の Home の通知の字形をキーとポインターの両方で照合して合格。E-4 [run 53227330378](https://github.com/Roy-To/NagiOS/actions/runs/53227330378/job/164831963081)（`b3b0cfbd`）で日本語の質問（`question_locale: ja`）。英日のデスクトップ画面の比較は audit checks [run 51514918140](https://github.com/Roy-To/NagiOS/actions/runs/51514918140)（`7ba7d76b`、版が古い）。Host: `localized_product_screen_renders_japanese_storage_state`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)）、Desktop の `saved_settings_change_the_language_and_theme_but_not_the_focus`（[job 164912405547](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405547)）、`search_renders_notes_and_files_results_in_both_locales_at_bounded_sizes`（[run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498)） | 対応表の M06 の Linux acceptance work は、実際の英日の画面の簡易試験と、Settings の言語がほかのアプリに伝わることを Linux で確かめることを求める。Settings で変えた言語が全アプリに伝わることは、起動した Minagi ではまだ確かめていない。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
-| M06.05 | ある | Host | `cross_app_internal_ids_remain_locale_neutral`（#1184。Home Search host contracts [run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498) の first-party-integration、`9961d185`。その後 main まで不変）、`missing_message_diagnostic_preserves_id_across_display_locales`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし（Host のみ） | — |
+| M06.05 | ある | Host | `cross_app_internal_ids_remain_locale_neutral`（#1184。Home Search host contracts [run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498) の first-party-integration、`9961d185`。その後 main まで不変）、`missing_message_diagnostic_preserves_id_across_display_locales`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし（対応表の M06 の Linux acceptance work は、実際の画面の簡易試験と Settings の伝わり方を Linux で求め、fallback・壊れたカタログ・ID の不変は「plus」として並べている。この項目はその後半に当たるカタログと契約の性質と読み、Host の試験で確かめた。実際の画面の確認は M06.01 と M06.04 の残り） | — |
 
 ### M07 UI デザインシステム
 
 | 項目 | 判定 | 確かめた場所 | 根拠 | 残りの作業 | 残りの種類 |
 | --- | --- | --- | --- | --- | --- |
-| M07.01 | ある | Host | Desktop の `shell_painter_matches_the_shared_focus_outline_reference`（[run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498)、`9961d185`）、Files の `surface_canvas::tests::files_painter_matches_the_shared_focus_outline_reference`・`files_selection_moves_the_same_focus_outline_to_the_selected_row`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | なし（Host のみ。実画面は M07 全体の受入で確かめる） | — |
+| M07.01 | 一部 | Host | Desktop の `shell_painter_matches_the_shared_focus_outline_reference`（[run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498)、`9961d185`）、Files の `surface_canvas::tests::files_painter_matches_the_shared_focus_outline_reference`・`files_selection_moves_the_same_focus_outline_to_the_selected_row`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、`4c35407d`） | 対応表の M07 の Linux acceptance work は、共通の部品・焦点・アクセシビリティを、実際のシェルとアプリで英日とも確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M07.02 | 一部 | QEMU（開発用）と Host | QEMU（開発用）: pinned candidate [run 53220084270](https://github.com/Roy-To/NagiOS/actions/runs/53220084270/job/164808361226)（`0deb13f5`、英語のみ）の `home-search-setup` が Tab でデスクトップの Sign out に焦点を移し、焦点枠の画素を確かめる（`home-signout-focused`）。[run 52761773303](https://github.com/Roy-To/NagiOS/actions/runs/52761773303/job/163305657738) でキー入力だけの経路で5アプリを英日とも操作。版が古い: その後 #1668 で `run_main_image_scenarios.py` が少し変わった（焦点の判定は不変）。Host: `nagi-ui` の `focus::tests::focus_cannot_be_assigned_to_disabled_targets`・`modal_focus_scope_contains_tab_traversal_and_restores_the_opener`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)）、Desktop の `focus_border_follows_the_selected_tile`（[job 164912405547](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405547)） | 対応表の M07 の Linux acceptance work は、共通の部品・焦点・アクセシビリティを、実際のシェルとアプリで英日とも確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M07.03 | 一部 | QEMU（開発用）と Host | Host: Home/Search `search_renders_notes_and_files_results_in_both_locales_at_bounded_sizes`（[run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498)）、Calendar `japanese_and_unbroken_text_wrap_inside_the_surface`・`narrow_details_keep_whole_glyphs_out_of_the_right_gutter`（[run 53247555528](https://github.com/Roy-To/NagiOS/actions/runs/53247555528/job/164897045863)）、Notes `key_hints_are_readable_on_a_narrow_surface`・Files `long_resource_rows_keep_distinct_name_endings_and_hit_targets`・Albert `a_cut_japanese_title_stays_inside_its_tab`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)）、Terminal `narrow_terminal_preserves_error_markers_without_drawing_partial_cells`（[run 53247555497](https://github.com/Roy-To/NagiOS/actions/runs/53247555497/job/164897045898)）。Settings の `long_english_status_wraps_inside_the_surface_without_overlapping_rows`・`japanese_long_status_stays_complete_within_the_three_line_area` は実行記録なし。QEMU（開発用）: [run 52761773303](https://github.com/Roy-To/NagiOS/actions/runs/52761773303/job/163305657738) で Home の固定 320×200 の通知2行を英日で照合 | 試験のない画面（Settings の長文、Desktop のログイン・Unlock、Activity など（推測））を狭い幅と長い英日の文で確かめ、Settings の上の2件を Actions で動かす。起動した Minagi で残りの画面が収まることを確かめる | (a)(b) |
 | M07.04 | 一部 | Host | Home の `surface::home_tests::each_app_has_a_role_a_name_and_its_reason`、Search の `surface::tests::field_metadata_matches_the_drawn_field`（[run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894254)、`9961d185`）、`search_components_expose_accessibility_metadata_and_roving_focus`（[job 164897894498](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498)） | 対応表の M07 の Linux acceptance work は、共通の部品・焦点・アクセシビリティを、実際のシェルとアプリで英日とも確かめることを求める。支援技術に伝わることも確かめる。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
@@ -257,7 +261,7 @@
 | M08.02 | 一部 | Host | Identity の `service::durable_store_failure_tests::confirmed_expiry_reclaims_its_profile_root`、`contract::durable_expiry_stays_revoked_after_restart`、`contract::issued_identity_and_profile_handle_expire_without_a_fresh_resolve`、`contract::storage_handle_is_profile_and_session_scoped_and_stale_use_is_denied`、`runtime_durable_auth_tests::actual_account_record_authenticates_a_durable_c1_session_and_logout_revokes_it`（[run 53122425543](https://github.com/Roy-To/NagiOS/actions/runs/53122425543)、58a14242、版が古い）。capability の `evaluator::tests::session_grant_is_bound_to_the_named_session_and_expiry_is_enforced`（[run 53247555686](https://github.com/Roy-To/NagiOS/actions/runs/53247555686)、8b4f7762）。PID 1 の `settings_owner::tests::a_lost_session_or_child_never_gets_an_applied_reply`（[run 53247555514](https://github.com/Roy-To/NagiOS/actions/runs/53247555514) の release-desktop job、8b4f7762、job は成功） | 実サービスの要求で期限切れ・無効な Session が拒否されることを起動した Minagi で確かめる。今の main で Identity Session を実行して通す。正式な起動イメージは M05.05 の実装が要る | (a)(b) |
 | M08.03 | 一部 | Host | `evaluator::tests::unknown_capabilities_and_unrequested_access_are_denied_by_default`、`evaluator::tests::explicit_deny_takes_precedence_over_a_matching_allow`、`seeded_fault_sequences_match_authoritative_serialized_policy`（[run 53247555686](https://github.com/Roy-To/NagiOS/actions/runs/53247555686)、8b4f7762、capability 47件成功。その後 main でこのクレートは変わっていない） | 対応表の M08 の Linux acceptance work は、実サービスの要求で、アプリをまたいだ権限の強制を Linux で試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M08.04 | 一部 | Host | `user/nagi-clipboard` の `tests::attenuation_never_strengthens_rights`、`tests::chained_endpoint_attenuation_retains_only_the_requested_subset`、`user/nagi-posix` の `process::tests::native_spawn_rights_only_attenuate`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d、ubuntu-host）。いずれも個別の部品の試験 | Linux の共通の権限経路で、委任後に権限を強められないことの試験を足し、起動した Minagi で確かめる | (a)(b) |
-| M08.05 | 一部 | Host | `contract::guest_cleanup_only_targets_its_ephemeral_profile`、`contract::restart_retries_guest_cleanup_without_restoring_session_authority`、`contract::pending_guest_cleanup_can_retry_after_the_same_caller_starts_another_session`、`contract::cleaned_guest_profile_id_cannot_be_reassigned_to_a_persistent_owner`（[run 53122425543](https://github.com/Roy-To/NagiOS/actions/runs/53122425543)、58a14242 で成功）。今の main の依存では通った記録がない: 8b4f7762 の [run 53247555592](https://github.com/Roy-To/NagiOS/actions/runs/53247555592) は clippy の段で `nagi-job-scheduler` の `src/model.rs:923` E0063（`pre_execution_authorization_unavailable` の欠落）で失敗。#1683 の修正後は、workflow の path 条件に `crates/nagi-job-scheduler` が無いため再実行されていない | 今の main で Identity Session を実行して同じ試験名が通った記録を残す | (a) |
+| M08.05 | 一部 | Host | `contract::guest_cleanup_only_targets_its_ephemeral_profile`、`contract::restart_retries_guest_cleanup_without_restoring_session_authority`、`contract::pending_guest_cleanup_can_retry_after_the_same_caller_starts_another_session`、`contract::cleaned_guest_profile_id_cannot_be_reassigned_to_a_persistent_owner`（[run 53122425543](https://github.com/Roy-To/NagiOS/actions/runs/53122425543)、58a14242 で成功）。今の main の依存では通った記録がない: 8b4f7762 の [run 53247555592](https://github.com/Roy-To/NagiOS/actions/runs/53247555592) は clippy の段で `nagi-job-scheduler` の `src/model.rs:923` E0063（`pre_execution_authorization_unavailable` の欠落）で失敗。#1683 の修正後は、workflow の path 条件に `crates/nagi-job-scheduler` が無いため再実行されていない | 今の main で Identity Session を実行して同じ試験名が通った記録を残す。対応表の M08 の Linux acceptance work はゲストの片付けも Linux の強制の試験に含めるので、正式な起動イメージ（M05.05 の実装が要る）での確認も要る | (a)(b) |
 | M08.06 | 一部 | Host | capability の `tests::principal_supports_ai_and_other_common_actor_kinds`（[run 53247555686](https://github.com/Roy-To/NagiOS/actions/runs/53247555686)、8b4f7762）。ジョブの `stale_authorization_denial_preserves_record_events_and_new_cancel_control`、`current_denial_prevents_the_registered_worker_from_starting`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415)、4c35407d）。Identity の `contract::local_ai_reply_requires_the_original_live_desktop_lease`、`service::durable_store_failure_tests::local_ai_queue_inserts_the_exact_lease_and_refuses_starts_after_logout`（[run 53122425543](https://github.com/Roy-To/NagiOS/actions/runs/53122425543)、58a14242、版が古い）。E-4 の [run 53227330378](https://github.com/Roy-To/NagiOS/actions/runs/53227330378)（開発用）のログには権限の上げ下げの観測はない | AI と背景ジョブが自分で権限を上げられないことを起動した Minagi で確かめる。正式な起動イメージは M05.05 の実装が要る | (a)(b) |
 | M08.07 | 一部 | Host | Identity の `service::durable_store_failure_tests::interactive_context_binds_effect_and_profile_root_to_same_caller_and_profile`（[run 53122425543](https://github.com/Roy-To/NagiOS/actions/runs/53122425543)、58a14242、版が古い）。`crates/nagi-peer-authenticated-connection` の `tests::proof_matches_only_the_socket_whose_kernel_credentials_were_read` ほか12件（[run 53247555686](https://github.com/Roy-To/NagiOS/actions/runs/53247555686)、8b4f7762）。PID 1 の `profile_volume_notes_owner::c1_session_binding_tests::revalidation_binding_includes_exact_session_and_profile_scope`、`profile_volume_notes_owner::tests::missing_app_session_lease_fails_closed_without_test_fixture_override`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d、ubuntu-host） | 代表サービスすべてで要求を認証済みの呼び出し元と Session に結びつけ、起動した Minagi で確かめる | (a)(b) |
 
@@ -310,7 +314,7 @@
 | M13.01 | 一部 | QEMU（開発用）と Host | QEMU: [run 52162854085](https://github.com/Roy-To/NagiOS/actions/runs/52162854085)（493933c6、開発用、`release_accepted=false`）の job ログの完了票で `identity_lifecycle` が英日・キー／ポインター・初回と同じ Data の再起動の8件すべて `ready: true`、`terminal: null`。停止とクラッシュの終端は観測していない。その後 `tools/linux-boot/pinned_candidate_receipt.py` が変わり版が古い。Host: `linux_service_lifecycle_log::tests::exact_exit_is_distinguished_from_an_unknown_result`、`linux_service_lifecycle_log::tests::events_keep_the_same_identity_fields`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d、ubuntu-host） | Linux の監督で停止とクラッシュの終端を同じ実行へ結び付けて起動した Minagi で観測する。正式な起動イメージは M05.05 の実装が要る | (a)(b) |
 | M13.02 | 一部 | Host | `linux_service_restart_budget::restart_budget::tests::the_deadline_is_exclusive_and_latches` ほか4件、`user/libnagi` の `service::tests::restart_budget_ends_in_crash_loop`、`service::tests::one_service_crash_loop_does_not_disturb_a_peers_restart_state`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377)、4c35407d）。製品側は `linux_init.rs` で `linux_service_restart_budget` が `#[cfg(test)]` の中だけにあり、実サービスの監督へ接続していない。`main.rs` の登録は `RestartPolicy::Never` のまま | restart budget を実サービスの監督に接続し、クラッシュの繰り返しを止めることを起動した Minagi で試す | (b) |
 | M13.03 | 一部 | Host | `cancelling_prerequisite_observes_dependent_failure_policies`、`store::linux_development::tests::reopened_runtime_keeps_cancelled_prerequisite_policies`、`failed_host_worker_follows_dependent_failure_policies`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415)、4c35407d、Nagi Job Scheduler host）。`crates/nagi-system-service-launch` の `c3_launch_failure_stops_before_c1_recovery` は実行記録なし（CI は `system_metadata` の試験だけを選ぶ） | サービスの依存失敗をアプリ監督でも明示し、試験を Actions で実行した記録を残す | (a)(b) |
-| M13.04 | ある | Host | `tests::retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit`、`tests::cancellation_propagates_to_child_work_and_timeout_uses_virtual_time`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415)、4c35407d、183件成功。[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377) の ubuntu-host でも成功） | なし（Host のみ） | — |
+| M13.04 | 一部 | Host | `tests::retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit`、`tests::cancellation_propagates_to_child_work_and_timeout_uses_virtual_time`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415)、4c35407d、183件成功。[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377) の ubuntu-host でも成功） | 対応表の M13 の Linux acceptance work は、実際の管理アプリと背景ジョブで、仮想時計での再試行・取消・再起動を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M13.05 | 一部 | Host | `cancelling_paused_job_is_terminal_idempotent_and_blocks_resume`、`cancelling_a_registered_host_worker_reaps_it_before_the_job_settles`、`cancelled_registered_worker_is_settled_only_after_exact_reap`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415)、4c35407d） | 対応表の M13 の Linux acceptance work は、実際の管理アプリと背景ジョブで取消と再起動を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M13.06 | 一部 | Host | `queued_start_rechecks_handler_authority_without_invoking_provider`、`resume_requires_current_authorization_before_dispatch`、`store::linux_development::tests::reopened_runtime_checks_current_authority_for_the_persisted_profile`、`queued_registered_host_worker_does_not_start_after_authority_is_denied`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415)、4c35407d）。Session の所有は Identity の `contract::registered_worker::queued_worker_keeps_its_registration_session_across_same_profile_relogin`（[run 53122425543](https://github.com/Roy-To/NagiOS/actions/runs/53122425543)、58a14242、版が古い） | 背景ジョブを実 C1 Session に結び付け、起動した Minagi で能力と Session の所有を迂回できないことを確かめる。今の main で Identity Session を通す | (a)(b) |
 | M13.07 | 一部（推測） | QEMU（開発用）と Host | QEMU: 開発用の起動で署名済みの一人称アプリを起動して操作（[run 52162854085](https://github.com/Roy-To/NagiOS/actions/runs/52162854085)、493933c6 の完了票の `package_inventory` と `input_observations` の opened/acted/returned）。背景ジョブを target で起動した記録はない。Host: `host_manager_starts_a_background_worker_and_observes_completion`、`registered_host_worker_reaps_its_exact_child_and_does_not_replay_after_reopen`（[run 53252357415](https://github.com/Roy-To/NagiOS/actions/runs/53252357415)、4c35407d） | 参照用の管理アプリと背景ジョブを target で起動する試験を足し、リリース設定で通す | (a)(b) |
@@ -341,7 +345,7 @@
 | M15.05 | 一部 | Host | `directory_source_rejects_symlinks`、`corrupt_inventory_and_symlinked_package_sources_fail_closed`、`unsafe_virtual_paths_and_destination_conflicts_are_rejected`、`symlinked_package_parent_cannot_redirect_writes_or_cleanup_outside_root`、`user/nagi-package` の `rejects_traversal_and_unsigned_install_without_developer_mode`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d） | 対応表の M15 の Linux acceptance work は、実際の参照パッケージの導入と起動で安全なパスを確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M15.06 | 一部 | QEMU（開発用）と Host | アプリ: `sdk_update_retains_app_data_and_keeps_inventory_aligned_with_the_active_package`、`inventory_round_trip_keeps_apps_isolated_and_uninstall_preserves_user_data`、`interrupted_committed_uninstall_finishes_package_cleanup_but_keeps_user_data`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d）。System: 開発用の A/B の起動で、合成 Data の目印ファイルが4回の切替後も同じ SHA-256 で読めた（[run 52760105470](https://github.com/Roy-To/NagiOS/actions/runs/52760105470/job/163298429046)、aca8feab、版が古い） | アプリ更新と System 更新の後に利用者のデータが残ることを、正式な起動イメージで確かめる。正式な起動イメージは M05.05 の実装が要る | (a)(b) |
 | M15.07 | 一部 | QEMU（開発用）と Host | Host: `inventory_finishes_a_committed_sdk_update_after_process_exit`、`inventory_reopens_a_committed_sdk_uninstall_without_touching_peer_data`、`install_plan_is_read_only_and_fresh_install_commits_inventory_atomically`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d）。開発用の起動: 停止後の Data から署名済み組込みの在庫を読み戻して一致（PACKAGE_INVENTORY、[run 52162854085](https://github.com/Roy-To/NagiOS/actions/runs/52162854085/job/161299622675)、493933c6、版が古い）。SDK 見本の導入世代を停止後の Data から読み戻して一致（[run 53247555540](https://github.com/Roy-To/NagiOS/actions/runs/53247555540/job/164897045874)、8b4f7762） | 製品の在庫を、通常の導入・更新・削除の後に正式な起動イメージで取得し、保存された状態と照合する。正式な起動イメージは M05.05 の実装が要る | (a)(b) |
-| M15.08 | 一部 | QEMU（開発用） | `user/nagi-init-package-provider/examples/installed_package_receipt.rs` の `receipt_reports_the_reopened_generation_and_rejects_missing_authority` は手元の実行（旧表の H）だけで、Actions での実行記録なし（`cargo test` は example の試験を走らせない）。同じ example を道具として使い、開発用の起動後の Data から SDK 見本の導入世代と実行ファイルの SHA-256 を報告させ、作った ELF と一致した（[run 53247555540](https://github.com/Roy-To/NagiOS/actions/runs/53247555540/job/164897045874)、8b4f7762） | `receipt_reports_the_reopened_generation_and_rejects_missing_authority`（別鍵・権限欠損の拒否を含む）を Actions で実行した記録を残す | (a) |
+| M15.08 | 一部 | QEMU（開発用） | `user/nagi-init-package-provider/examples/installed_package_receipt.rs` の `receipt_reports_the_reopened_generation_and_rejects_missing_authority` は手元の実行（旧表の H）だけで、Actions での実行記録なし（`cargo test` は example の試験を走らせない）。同じ example を道具として使い、開発用の起動後の Data から SDK 見本の導入世代と実行ファイルの SHA-256 を報告させ、作った ELF と一致した（[run 53247555540](https://github.com/Roy-To/NagiOS/actions/runs/53247555540/job/164897045874)、8b4f7762） | `receipt_reports_the_reopened_generation_and_rejects_missing_authority`（別鍵・権限欠損の拒否を含む）を Actions で実行した記録を残す。対応表の M15 の Linux acceptance work は実際の参照パッケージで来歴を確かめることを求めるので、正式な起動イメージ（M05.05 の実装が要る）での確認も要る | (a)(b) |
 
 ### M16 モデル実行 / モデル置き場
 
@@ -375,7 +379,7 @@
 | M18.04 | 一部 | Host | `user/nagi-history` の `redacts_sensitive_metadata_and_never_copies_payload_bytes`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d）、`crates/nagi-wayback` の `sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit`（[run 53247555686](https://github.com/Roy-To/NagiOS/actions/runs/53247555686/job/164897046323)、8b4f7762） | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M18.05 | 一部 | Host | 製品の Notes の保存先（`user/nagi-notes/src/store/profile_object.rs` の `ProfileNotesObjectStore`）で、保存した版へ戻して開き直す `profile_store_restores_one_revision_and_preserves_the_recovery_point`、`restore_refuses_an_unavailable_source_without_writing`、`restore_returns_unknown_when_the_provider_cannot_confirm_the_write`。Notes の `revision_restore_is_reversible_and_restore_as_copy_gets_new_object_ids`、`restoring_an_earlier_revision_can_be_undone_by_restoring_the_later_one`（以上 [run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d）。Wayback の `checkpoint_record_references_backend_state_and_queries_by_workspace_time_and_object` も同じ run | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 | M18.06 | 一部 | Host | `profile_store_restores_one_revision_and_preserves_the_recovery_point` は、戻す前の最新の版を開き直した後も読めることを確かめる。`a_refused_restore_keeps_the_current_note_and_both_saved_revisions`、`interrupted_in_place_restore_recovers_the_pre_attempt_workspace`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d） | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
-| M18.07 | 一部 | Host | 実際の Notes アプリの復元で Activity が残る `notes_restore_keeps_its_activity_and_exact_saved_revision`、`notes_restore_activity_is_searchable_only_in_its_time_window`（[run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498)、9961d185）。ただし保存先は Host 用の `HostPreviewStore`。`user/nagi-history` の `mock_restore_success_updates_state_and_records_restore_activity`（模擬）、`incomplete_restore_with_extended_targets_is_rejected_before_append`（#1666）（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d） | 製品の保存先（`ProfileNotesObjectStore` など）での復元が Activity を記録することを確かめる | (a) |
+| M18.07 | 一部 | Host | 実際の Notes アプリの復元で Activity が残る `notes_restore_keeps_its_activity_and_exact_saved_revision`、`notes_restore_activity_is_searchable_only_in_its_time_window`（[run 53247818259](https://github.com/Roy-To/NagiOS/actions/runs/53247818259/job/164897894498)、9961d185）。ただし保存先は Host 用の `HostPreviewStore`。`user/nagi-history` の `mock_restore_success_updates_state_and_records_restore_activity`（模擬）、`incomplete_restore_with_extended_targets_is_rejected_before_append`（#1666）（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d） | 製品の保存先（`ProfileNotesObjectStore` など）での復元が Activity を記録することを確かめる。対応表の M18 の Linux acceptance work は実際の提供者で復元の Activity を記録することを求めるので、正式な起動イメージ（M05.05 の実装が要る）での確認も要る | (a)(b) |
 | M18.08 | 一部 | Host | `irreversible_unknown_failed_and_conditional_actions_do_not_offer_unsafe_undo`、Files の `owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint`（[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377/job/164912405660)、4c35407d） | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする | (a)(b) |
 
 ### M19 Search / Index / Workspace
@@ -509,7 +513,7 @@
 | M29.02 | ある | 文書 | [Package と SDK の契約版表](PACKAGE_SDK_CONTRACT_VERSIONS.md)（今の main）に独立した公開契約18件の版と互換条件を記載 | なし | — |
 | M29.03 | ある | 文書 | [0.2 の参照環境と既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md) の「Known limits of the development evidence」（#1401、12/31 の `c274e327` で更新） | なし | — |
 | M29.04 | 一部 | Host | [run 53111074598](https://github.com/Roy-To/NagiOS/actions/runs/53111074598)（Release source legal candidates、#1657 の head `dc872dac`、取り込み済み、job 164464928136）で `tools/legal` の sbom と notice が候補を作り、「PASS: no structural inventory or SPDX profile errors」、SHA256SUMS の確認が OK。同じログに「License expressions unknown, malformed, or conflicting: 378」「Components without located NOTICE reference: 368」。その後 main で Cargo.toml が変わった（`20295048`）ので版が古い。main の push ではこの workflow は動かない（PR とタグだけ） | 固定のリリースのコミットと同梱物で候補を作り直す。未判定のライセンス 378 件と NOTICE の参照のない 368 件を判定する | (a)(c) |
-| M29.05 | ない | 文書 | 今の main（`4c35407d`）の [安全面の一覧](SECURITY_AUTHORITY_DISPOSITIONS.md) の8行（AUTH-01〜03、APP-01、NOTIFY-01、CONTRACT-01、KERNEL-01、RELEASE-01）はすべて OPEN で、冒頭に「OPEN; release-blocking」。[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377) の `test_security_authority_dispositions`（例: `test_reassignment_does_not_clear_an_open_blocker`）は文書の整合を確かめるだけ | 各行の「Release condition」を満たす修正と否定の試験・target の試験を揃える。リリースのコミットで安全の担当者が非公開の報告が残っていないことを記録する | (a)(b)(c) |
+| M29.05 | ない | 文書 | 点検した時点の main（`4c35407d`）の [安全面の一覧](SECURITY_AUTHORITY_DISPOSITIONS.md) の8行（AUTH-01〜03、APP-01、NOTIFY-01、CONTRACT-01、KERNEL-01、RELEASE-01）はすべて OPEN で、冒頭に「OPEN; release-blocking」。[run 53252357377](https://github.com/Roy-To/NagiOS/actions/runs/53252357377) の `test_security_authority_dispositions`（例: `test_reassignment_does_not_clear_an_open_blocker`）は文書の整合を確かめるだけ | 各行の「Release condition」を満たす修正と否定の試験・target の試験を揃える。リリースのコミットで安全の担当者が非公開の報告が残っていないことを記録する | (a)(b)(c) |
 | M29.06 | ある | 文書 | [0.2 仕様 §5.1〜5.2](Nagi_OS_0.2_Codex_Implementation_Spec.md#51-physical-hardware-policy) と [DEC-102](../product-decisions/DEC-102-hardware-support-staged-multidevice-linux-drivers.md) が、幅広い実機への対応を 0.2 のリリース条件から外している | なし（選定機器での検証は M29.07） | — |
 | M29.07 | 一部 | 文書 | [0.2 の参照環境と既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md) の「Hardware boundary checks」が計画を書き、「A second configuration and the fixed release evidence are still required」と明記。起動試験の記録は同じ QEMU 構成（q35、4 vCPU、8 GiB）だけ（例: [run 52761773303](https://github.com/Roy-To/NagiOS/actions/runs/52761773303)） | 別の構成か選定した実機で、同じ上位サービスの契約とデータの読み戻しを比べる。正式な起動イメージは M05.05 の実装が要る | (a)(b) |
 
@@ -543,24 +547,24 @@
 
 限界:
 
-- `0deb13f5` の後、#1668 で `run_main_image_flow.py`・`run_main_image_scenarios.py`・`build_main_image.py`・`main_image_evidence.py` と PID 1 の Home の表示が変わりました。今の main（`4c35407d`）で起動試験を実行した記録はまだありません。
+- `0deb13f5` の後、#1668 で `run_main_image_flow.py`・`run_main_image_scenarios.py`・`build_main_image.py`・`main_image_evidence.py` と PID 1 の Home の表示が変わりました。点検した時点の main（`4c35407d`）で起動試験を実行した記録はありません。
 - 多くの起動試験は結果を artifact にだけ書き、job のログには確認の項目が出ません。この点検では artifact を読めなかったため、job の成否と試験の作りから読んだ行があります（4章の各行に書いています）。
 - pinned candidate の入力のうち `FILES_SEARCH_CONSENT_REBOOT`、`HOME_FOCUS_CYCLE`、`NOTIFICATION_DISMISSAL_REBOOT` は、追加されてから一度も実行されていません。
 
 ## 6. あと何があれば「ある」になるか
 
-「一部」と「ない」の156項目を、4章の「残りの種類」で3つに分けました。複数の種類が要る項目は、(c) → (b) → (a) の順で先に当たる表に入れ、「種類」の列にすべてを書いています。種類の見立ては、4章の行に「推測」とあるものを含みます。
+「一部」と「ない」の160項目を、4章の「残りの種類」で3つに分けました。複数の種類が要る項目は、(c) → (b) → (a) の順で先に当たる表に入れ、「種類」の列にすべてを書いています。種類の見立ては、4章の行に「推測」とあるものを含みます。
 
 正式な（リリース設定の）起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので、(b) に入れています。
 
-(b) の138項目のうち113項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。
+(b) の145項目のうち120項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。
 
 | 分け方 | 項目数 |
 | --- | --- |
-| (a) 起動して確かめるだけ | 7 |
-| (b) 実装が要る（(c) は要らない） | 138 |
+| (a) 起動して確かめるだけ | 4 |
+| (b) 実装が要る（(c) は要らない） | 145 |
 | (c) 本人の判断が要る | 11 |
-| 合計 | 156 |
+| 合計 | 160 |
 
 ### (a) 起動して確かめるだけ
 
@@ -568,10 +572,7 @@
 | --- | --- | --- | --- |
 | M03.01 | 一部 | (a) | 今の main で `nagi-legal check --root .` を Actions で実行した記録を残す（main の CI に入れる、または同じ workflow を main で動かす） |
 | M05.04 | 一部 | (a) | `test_main_image_evidence.py` を今の main で Actions で実行した記録を残す（#1668 で 205 行変わっている） |
-| M08.05 | 一部 | (a) | 今の main で Identity Session を実行して同じ試験名が通った記録を残す |
 | M12.04 | 一部 | (a) | 0.2 で追加の実装はない（決定済み）。#1477 の Host 試験を今の main で実行した記録を残す |
-| M15.08 | 一部 | (a) | `receipt_reports_the_reopened_generation_and_rejects_missing_authority`（別鍵・権限欠損の拒否を含む）を Actions で実行した記録を残す |
-| M18.07 | 一部 | (a) | 製品の保存先（`ProfileNotesObjectStore` など）での復元が Activity を記録することを確かめる |
 | M30.08 | 一部 | (a) | リリースのコミットで、0.3 の予定を 0.2 の機能と書いていないかを点検し直す |
 
 ### (b) 実装が要る
@@ -580,6 +581,7 @@
 | --- | --- | --- | --- |
 | M02.06 | 一部 | (b) | カーネル以外（rootfs、アプリ、パッチ、System・Data の image）も含め、0.2 の公開物から正確な入力までたどる仕組みと、その実行記録 |
 | M03.06 | 一部 | (a)(b) | リリースのタグ（または同等の固定版）で動かして候補を保存した記録を残す。候補は source だけなので、カーネル・rootfs・アプリ・モデルの条項を含める |
+| M04.01 | 一部 | (a)(b) | 対応表の M04 の Linux acceptance work は、障害の注入・伏せ字・上限のある出力先を Linux で示すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M04.02 | 一部 | (a)(b) | 対応表の M04 の Linux acceptance work は、障害の注入・伏せ字・上限のある出力先を Linux で示すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M04.03 | 一部 | (b) | 共通の診断経路（`tools/nagi-cli/src/diagnostics.rs`）に頻度の上限を入れ、その試験を足す |
 | M04.04 | 一部 | (b) | 起動した Minagi の中で crash と health のスナップショットを作り、残す（#1507 自身がゲストでの取得と製品での保存を未了と書く） |
@@ -588,7 +590,9 @@
 | M05.02 | 一部 | (b) | 電源を切る瞬間が書き込みの前か後かは毎回同じにならない（結果に記録される）。サービス単位の失敗注入を共通の基盤にする |
 | M05.05 | 一部 | (b) | 0.2 のリリース設定の起動イメージを、製品の契約を変えずに同じ QEMU の経路で動かせることを示す（今の main の起動試験は開発用の設定が要る） |
 | M05.06 | 一部 | (a)(b) | 0.2 のリリース用の実行を、取り消されない形で固定の source と成果物の記録に結び付け、実際に1回動かす |
+| M06.01 | 一部 | (a)(b) | 対応表の M06 の Linux acceptance work は、実際の英日の画面の簡易試験と、Settings の言語がほかのアプリに伝わることを Linux で確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M06.04 | 一部 | (a)(b) | 対応表の M06 の Linux acceptance work は、実際の英日の画面の簡易試験と、Settings の言語がほかのアプリに伝わることを Linux で確かめることを求める。Settings で変えた言語が全アプリに伝わることは、起動した Minagi ではまだ確かめていない。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
+| M07.01 | 一部 | (a)(b) | 対応表の M07 の Linux acceptance work は、共通の部品・焦点・アクセシビリティを、実際のシェルとアプリで英日とも確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M07.02 | 一部 | (a)(b) | 対応表の M07 の Linux acceptance work は、共通の部品・焦点・アクセシビリティを、実際のシェルとアプリで英日とも確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M07.03 | 一部 | (a)(b) | 試験のない画面（Settings の長文、Desktop のログイン・Unlock、Activity など（推測））を狭い幅と長い英日の文で確かめ、Settings の上の2件を Actions で動かす。起動した Minagi で残りの画面が収まることを確かめる |
 | M07.04 | 一部 | (a)(b) | 対応表の M07 の Linux acceptance work は、共通の部品・焦点・アクセシビリティを、実際のシェルとアプリで英日とも確かめることを求める。支援技術に伝わることも確かめる。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
@@ -596,6 +600,7 @@
 | M08.02 | 一部 | (a)(b) | 実サービスの要求で期限切れ・無効な Session が拒否されることを起動した Minagi で確かめる。今の main で Identity Session を実行して通す。正式な起動イメージは M05.05 の実装が要る |
 | M08.03 | 一部 | (a)(b) | 対応表の M08 の Linux acceptance work は、実サービスの要求で、アプリをまたいだ権限の強制を Linux で試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M08.04 | 一部 | (a)(b) | Linux の共通の権限経路で、委任後に権限を強められないことの試験を足し、起動した Minagi で確かめる |
+| M08.05 | 一部 | (a)(b) | 今の main で Identity Session を実行して同じ試験名が通った記録を残す。対応表の M08 の Linux acceptance work はゲストの片付けも Linux の強制の試験に含めるので、正式な起動イメージ（M05.05 の実装が要る）での確認も要る |
 | M08.06 | 一部 | (a)(b) | AI と背景ジョブが自分で権限を上げられないことを起動した Minagi で確かめる。正式な起動イメージは M05.05 の実装が要る |
 | M08.07 | 一部 | (a)(b) | 代表サービスすべてで要求を認証済みの呼び出し元と Session に結びつけ、起動した Minagi で確かめる |
 | M09.01 | 一部 | (a)(b) | 凍結した 0.1 の回帰一式を 0.2 の今の main で、リリース設定で通す。正式な起動イメージは M05.05 の実装が要る |
@@ -617,6 +622,7 @@
 | M13.01 | 一部 | (a)(b) | Linux の監督で停止とクラッシュの終端を同じ実行へ結び付けて起動した Minagi で観測する。正式な起動イメージは M05.05 の実装が要る |
 | M13.02 | 一部 | (b) | restart budget を実サービスの監督に接続し、クラッシュの繰り返しを止めることを起動した Minagi で試す |
 | M13.03 | 一部 | (a)(b) | サービスの依存失敗をアプリ監督でも明示し、試験を Actions で実行した記録を残す |
+| M13.04 | 一部 | (a)(b) | 対応表の M13 の Linux acceptance work は、実際の管理アプリと背景ジョブで、仮想時計での再試行・取消・再起動を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M13.05 | 一部 | (a)(b) | 対応表の M13 の Linux acceptance work は、実際の管理アプリと背景ジョブで取消と再起動を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M13.06 | 一部 | (a)(b) | 背景ジョブを実 C1 Session に結び付け、起動した Minagi で能力と Session の所有を迂回できないことを確かめる。今の main で Identity Session を通す |
 | M13.07 | 一部（推測） | (a)(b) | 参照用の管理アプリと背景ジョブを target で起動する試験を足し、リリース設定で通す |
@@ -633,6 +639,7 @@
 | M15.05 | 一部 | (a)(b) | 対応表の M15 の Linux acceptance work は、実際の参照パッケージの導入と起動で安全なパスを確かめることを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M15.06 | 一部 | (a)(b) | アプリ更新と System 更新の後に利用者のデータが残ることを、正式な起動イメージで確かめる。正式な起動イメージは M05.05 の実装が要る |
 | M15.07 | 一部 | (a)(b) | 製品の在庫を、通常の導入・更新・削除の後に正式な起動イメージで取得し、保存された状態と照合する。正式な起動イメージは M05.05 の実装が要る |
+| M15.08 | 一部 | (a)(b) | `receipt_reports_the_reopened_generation_and_rejects_missing_authority`（別鍵・権限欠損の拒否を含む）を Actions で実行した記録を残す。対応表の M15 の Linux acceptance work は実際の参照パッケージで来歴を確かめることを求めるので、正式な起動イメージ（M05.05 の実装が要る）での確認も要る |
 | M16.01 | 一部 | (a)(b) | 対応表の M16 の Linux acceptance work は、ダイジェストを確かめたモデル置き場と、実際の Granite の target 呼び出しで、時間切れと取消を示すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M16.02 | 一部 | (b) | target で、モデルの登録が再起動後も残ることを確かめる。起動イメージにモデル置き場の登録をつなぐ必要がある（推測） |
 | M16.03 | 一部 | (b) | 方針（許可・資源の上限）に沿った読み込みと解放を、正式な起動イメージで確かめる。ローカル AI は `nagi_dev_local_ai` の開発用の設定でしか入らない |
@@ -646,6 +653,7 @@
 | M18.04 | 一部 | (a)(b) | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M18.05 | 一部 | (a)(b) | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M18.06 | 一部 | (a)(b) | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
+| M18.07 | 一部 | (a)(b) | 製品の保存先（`ProfileNotesObjectStore` など）での復元が Activity を記録することを確かめる。対応表の M18 の Linux acceptance work は実際の提供者で復元の Activity を記録することを求めるので、正式な起動イメージ（M05.05 の実装が要る）での確認も要る |
 | M18.08 | 一部 | (a)(b) | 対応表の M18 の Linux acceptance work は、実際の提供者を通して Activity と checkpoint を保存し、復元の回復点・行為者と結果・伏せ字・取り消しのない操作を試すことを求める。Host の試験は通っている。正式な（リリース設定の）起動イメージ（M05.05 の実装が要る）でこの確認をする |
 | M19.01 | 一部 | (a)(b) | 日本語の題名・ファイル名の完全一致と、結果を開く操作を起動で確かめる。正式な起動イメージで確かめる。正式な起動イメージは M05.05 の実装が要る |
 | M19.02 | 一部 | (a)(b) | 見えない対象の存在が、件数・まとまり・エラーからも漏れないことを起動で確かめる。正式な起動イメージで確かめる。正式な起動イメージは M05.05 の実装が要る |
