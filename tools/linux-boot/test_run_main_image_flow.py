@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
-from home_focus_frames import FOCUS_LABEL, has_focus_setting
+from home_focus_frames import focus_label_bitmap, focus_label_text, has_focus_setting
 from home_search_frames import load_glyphs, text_pixels
 from main_image_data import DataError, ProfileSettings, SettingsReadback, profile_settings_from_tree
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
@@ -637,22 +637,25 @@ class HomeInputTests(unittest.TestCase):
                     self.assertFalse(flow.home_focus_frame(wrong, locale, focus_enabled=False))
 
     def test_profile_settings_focus_compares_the_complete_displayed_label(self):
-        for locale, enabled in FOCUS_LABEL:
-            with self.subTest(locale=locale, enabled=enabled):
-                pixels = bytearray(bytes((28, 39, 52)) * 320 * 200)
-                header = (4 * 320 + 315) * 3
-                pixels[header:header + 3] = bytes((11, 17, 26))
-                width, rows = FOCUS_LABEL[locale, enabled]
-                for y, row in enumerate(rows, 68):
-                    for x in range(width):
-                        if row & (1 << x):
-                            start = (y * 320 + 14 + x) * 3
-                            pixels[start:start + 3] = bytes((237, 243, 246))
-                header_ppm = b"P6\n320 200\n255\n"
-                self.assertTrue(has_focus_setting(header_ppm + pixels, locale, enabled))
-                self.assertFalse(has_focus_setting(header_ppm + pixels, locale, not enabled))
-                pixels[header:header + 3] = bytes((28, 39, 52))
-                self.assertFalse(has_focus_setting(header_ppm + pixels, locale, enabled))
+        self.assertEqual(focus_label_text("ja", True), "ホームの通知を隠す: オン")
+        self.assertEqual(focus_label_text("ja", False), "ホームの通知を隠す: オフ")
+        for locale in ("en", "ja"):
+            for enabled in (False, True):
+                with self.subTest(locale=locale, enabled=enabled):
+                    pixels = bytearray(bytes((28, 39, 52)) * 320 * 200)
+                    header = (4 * 320 + 315) * 3
+                    pixels[header:header + 3] = bytes((11, 17, 26))
+                    width, rows = focus_label_bitmap(locale, enabled)
+                    for y, row in enumerate(rows, 68):
+                        for x in range(width):
+                            if row & (1 << x):
+                                start = (y * 320 + 14 + x) * 3
+                                pixels[start:start + 3] = bytes((237, 243, 246))
+                    header_ppm = b"P6\n320 200\n255\n"
+                    self.assertTrue(has_focus_setting(header_ppm + pixels, locale, enabled))
+                    self.assertFalse(has_focus_setting(header_ppm + pixels, locale, not enabled))
+                    pixels[header:header + 3] = bytes((28, 39, 52))
+                    self.assertFalse(has_focus_setting(header_ppm + pixels, locale, enabled))
 
     def test_focus_witness_uses_a_private_serial_window(self):
         from notification_snapshot_receipt import FOCUS_PAINT_MARKER, read_focus_paint, redact_focus_paint
