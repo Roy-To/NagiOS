@@ -81,6 +81,23 @@ class IdentityTrialImageTests(unittest.TestCase):
 
 
 class UnsignedOutputProjectionTests(unittest.TestCase):
+    def test_m29_pid1_key_placeholder_replacement_is_exact(self):
+        placeholder = subject.M29_PID1_KEY_PLACEHOLDER
+        public_key = bytes(reversed(range(32)))
+        self.assertNotEqual(placeholder, public_key)
+        linked_image = b"prefix" + placeholder + b"middle" + placeholder + b"suffix"
+
+        replaced, occurrences = subject._replace_m29_pid1_key_placeholder(
+            linked_image, public_key,
+        )
+
+        self.assertEqual(occurrences, 2)
+        self.assertEqual(replaced, b"prefix" + public_key + b"middle" + public_key + b"suffix")
+        with self.assertRaisesRegex(RuntimeError, "placeholder is missing"):
+            subject._replace_m29_pid1_key_placeholder(b"no placeholder", public_key)
+        with self.assertRaisesRegex(ValueError, "distinct 32-byte"):
+            subject._replace_m29_pid1_key_placeholder(linked_image, placeholder)
+
     def test_initramfs_projection_omits_signed_payloads_and_keeps_unsigned_entries(self):
         files = [
             ("dev", 0o40755, b""),

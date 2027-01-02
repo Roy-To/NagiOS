@@ -29,9 +29,17 @@ unsigned package payloads and manifests that are packed into System.
 
 CI creates two complete base-image bundles from the same checkout and pinned
 v0.1.1 assets, using separate scratch/output directories and a shared Cargo
-target directory. The two fresh-key runs must produce identical projections.
-The signed `system.raw` files must differ, confirming that the comparison did
-not hold or reuse a signing key.
+target directory. To keep fresh signer keys from changing LTO-generated local
+target directory. Earlier failed runs showed different local LTO-generated
+symbol rows after the exact public-key bytes were zeroed in the projection.
+The M29-only PID 1 compile now uses one fixed 32-byte placeholder in both the
+build-script input and product-key input. After linking, the builder copies
+the ELF out of Cargo's target directory and replaces every exact placeholder
+occurrence with that run's fresh public key before packaging. It requires at
+least one occurrence and verifies the replacement count. Ordinary builds
+continue compiling the real fresh key directly. The two fresh-key runs must
+produce identical projections. The signed `system.raw` files must differ,
+confirming that the comparison did not hold or reuse a signing key.
 The existing M29 ext4 fixture separately checks deterministic normalization
 from equivalent staged files. These checks do not claim byte-for-byte
 reproducibility of `system.raw` or of the whole signed bundle, and they are not

@@ -82,6 +82,7 @@ DATA_TEMPLATE_BYTES = 128 * 1024 * 1024
 REPRO_TEST_EXT4_HASH_SEED = "c11970ee-60e2-4a06-81fb-eb50572333c9"
 SERVO_KEY_ENV = "NAGI_LINUX_DEVELOPMENT_SERVO_PUBLIC_KEY_HEX"
 SERVO_MEDIA_MARKERS = (b"NAGI_DEV_SERVO_MEDIA_VERIFIED", b"NAGI_DEV_SERVO_MEDIA_UNAVAILABLE")
+M29_PID1_KEY_PLACEHOLDER = hashlib.sha256(b"Nagi M29 PID 1 public-key placeholder v1\0").digest()
 
 
 def run(argv, **kwargs) -> subprocess.CompletedProcess:
@@ -90,6 +91,18 @@ def run(argv, **kwargs) -> subprocess.CompletedProcess:
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _replace_m29_pid1_key_placeholder(image: bytes, public_key: bytes) -> tuple[bytes, int]:
+    if len(public_key) != 32 or public_key == M29_PID1_KEY_PLACEHOLDER:
+        raise ValueError("M29 PID 1 test key must be a distinct 32-byte public key")
+    occurrences = image.count(M29_PID1_KEY_PLACEHOLDER)
+    if occurrences == 0:
+        raise RuntimeError("M29 PID 1 key placeholder is missing from the linked ELF")
+    replaced = image.replace(M29_PID1_KEY_PLACEHOLDER, public_key)
+    if M29_PID1_KEY_PLACEHOLDER in replaced or replaced.count(public_key) != occurrences:
+        raise RuntimeError("M29 PID 1 key placeholder replacement was not exact")
+    return replaced, occurrences
 
 
 class Signer:
@@ -577,23 +590,43 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         public = work / "test-public.raw"
         public.write_bytes(signer.public)
         build_target = (cargo_target_dir if cargo_target_dir is not None else work / "target").resolve()
+        build_public = public
+        if unsigned_projection_output is not None:
+            if cargo_target_dir is None:
+                raise ValueError("the M29 projection requires a shared Cargo target directory")
+            build_target.mkdir(parents=True, exist_ok=True)
+            build_public = build_target / "m29-pid1-compile-public.raw"
+            build_public.write_bytes(M29_PID1_KEY_PLACEHOLDER)
+            key_path.write_bytes(M29_PID1_KEY_PLACEHOLDER)
         executable_options = {}
         if cargo_target_dir is not None:
             executable_options["cargo_target_dir"] = build_target
-        built = build_executables(repo, work, public, include_home=include_home,
-                                  notification_reboot=notification_reboot,
-                                  home_notification_display=home_notification_display,
-                                  home_focus_witness=home_focus_witness,
-                                  package_bootstrap_interrupt=package_bootstrap_interrupt,
-                                  include_terminal=include_terminal, sdk_sample=sdk_sample,
-                                  optional_child_failure=optional_child_failure,
-                                  local_ai_media=local_ai_media is not None,
-                                  home_search_acceptance=home_search_acceptance,
-                                  reuse_builtin_apps=shared_apps is not None,
-                                  reuse_boot_identity=shared_identity is not None,
-                                  development_ab_identity=trial_identity_generation is not None,
-                                  servo_public_key=servo_signer.public if servo_signer else None,
-                                  **executable_options)
+        try:
+            built = build_executables(repo, work, build_public, include_home=include_home,
+                                      notification_reboot=notification_reboot,
+                                      home_notification_display=home_notification_display,
+                                      home_focus_witness=home_focus_witness,
+                                      package_bootstrap_interrupt=package_bootstrap_interrupt,
+                                      include_terminal=include_terminal, sdk_sample=sdk_sample,
+                                      optional_child_failure=optional_child_failure,
+                                      local_ai_media=local_ai_media is not None,
+                                      home_search_acceptance=home_search_acceptance,
+                                      reuse_builtin_apps=shared_apps is not None,
+                                      reuse_boot_identity=shared_identity is not None,
+                                      development_ab_identity=trial_identity_generation is not None,
+                                      servo_public_key=servo_signer.public if servo_signer else None,
+                                      **executable_options)
+        finally:
+            if unsigned_projection_output is not None:
+                key_path.write_bytes(signer.public)
+        if unsigned_projection_output is not None:
+            patched_init = work / "m29-init-test-key.elf"
+            shutil.copy2(built["init"], patched_init)
+            patched_bytes, _ = _replace_m29_pid1_key_placeholder(
+                patched_init.read_bytes(), signer.public,
+            )
+            patched_init.write_bytes(patched_bytes)
+            built["init"] = patched_init
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(build_target))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
