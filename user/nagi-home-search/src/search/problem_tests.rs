@@ -212,6 +212,46 @@ fn descriptor_panic_is_generic_and_keeps_other_provider_results() {
 }
 
 #[test]
+fn provider_panic_payloads_do_not_reach_stderr() {
+    const CHILD_ENV: &str = "NAGI_HOME_SEARCH_TEST_PANIC_HOOK_CHILD";
+    const DESCRIPTOR_PAYLOAD: &str = "private descriptor panic payload";
+    const ANSWER_PAYLOAD: &str = "private answer panic payload";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let descriptor_panics: Arc<dyn SearchProvider> =
+            Arc::new(DescriptorPanics(DESCRIPTOR_PAYLOAD));
+        let answer_panics = provider("activity", |_| panic!("{ANSWER_PAYLOAD}"));
+        let _ = search(
+            &coordinator(5_000),
+            "plan",
+            &[descriptor_panics, answer_panics],
+        );
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "search::problem_tests::provider_panic_payloads_do_not_reach_stderr",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("the isolated panic-hook test process should start");
+    assert!(
+        output.status.success(),
+        "child test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.is_empty(),
+        "provider panic hook wrote to stderr: {stderr}"
+    );
+}
+
+#[test]
 fn maximum_provider_timeout_does_not_overflow() {
     let response = search(
         &SearchCoordinator::new(Duration::MAX, 100),
