@@ -87,7 +87,7 @@ The 0.2 release scope includes:
 - Local AI with a Granite model, and search across apps.
 - Updated Files and Notes, Activity and Wayback, and Home and Search.
 - Installing apps, recovering an interrupted install, and rolling back a
-  failed switch to a new app version.
+  failed switch to a new version.
 
 Voice is outside the 0.2 scope. Notifications, the SDK, and the Writer, Sheets
 and Slides apps are candidates that will be decided later. An
