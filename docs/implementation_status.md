@@ -20,6 +20,20 @@ launches a desktop app and how the app ended, without naming it. Host tests only
 run the crash part. M13.02 stays PARTIAL.
 See [Files identity probe](architecture/files-identity-probe.md).
 
+## M19 Search query filter bounds — 2027-01-02
+
+Status: `PARTIAL`. Search queries now use the existing metadata limits for
+tag count/bytes and attribute count/key/value bytes. A regression first
+reproduced that `MAX_TAGS + 1` tags returned a successful empty response;
+after validation was added, the focused regression and the full
+`nagi-search` Host suite passed (82 unit, 15 integration; 1 ignored in each
+target). The targeted `cargo fmt --check` passed. An all-target Clippy attempt
+stopped before analysis because the local xcrun/SDK architecture mismatch
+prevented a build script from linking; no Clippy result is claimed. No product
+target or guest run was performed. The query-limit change is published in
+[Draft PR #1735](https://github.com/Roy-To/NagiOS/pull/1735); M19 remains
+`PARTIAL`.
+
 ## M08 / M10 Files identity probe — 2027-01-02
 
 Status: `PARTIAL`. A development image mode replaces the Files executable
