@@ -578,15 +578,17 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
             .map_err(map_io_error)
     }
 
-    /// The tagged resources at `path` and below it. Their IDs come from
-    /// inodes, which the filesystem gives to new files after a deletion.
+    /// The tagged resources at `path`, the trashed item `id`, and below it.
+    /// Their IDs come from inodes, which the filesystem gives to new files
+    /// after a deletion.
     fn tagged_in_tree(
         &self,
-        state: &OwnerScopedState,
+        tags: &BTreeMap<ResourceId, Vec<String>>,
         path: &Path,
+        id: ResourceId,
     ) -> std::io::Result<BTreeSet<ResourceId>> {
         let mut tagged = BTreeSet::new();
-        if state.tags.is_empty() {
+        if tags.is_empty() {
             return Ok(tagged);
         }
         let metadata = match self.root.metadata(path) {
@@ -594,10 +596,14 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tagged),
             Err(error) => return Err(error),
         };
+        // Linux may have renumbered the device since the item was trashed.
+        if tags.contains_key(&id) {
+            tagged.insert(id);
+        }
         let mut directories = Vec::new();
         let mut visit = |path: PathBuf, metadata: FilesRootMetadata| {
             let id = resource_id(metadata);
-            if state.tags.contains_key(&id) {
+            if tags.contains_key(&id) {
                 tagged.insert(id);
             }
             (metadata.kind == FilesRootEntryKind::Directory).then_some(path)
@@ -1469,31 +1475,49 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata)
                 .at(item.entry.original_location.clone()));
         }
-        let tagged = self
-            .tagged_in_tree(&state, &trash_path)
+        let gone = self
+            .tagged_in_tree(&state.tags, &trash_path, id)
             .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
-        let mut denied = None;
+        let previous_tags = state.tags.clone();
+        let mut refused = None;
         let mut committed = false;
         let removal = self.root.remove_path_with_admission(&trash_path, || {
             if let Err(error) = admit() {
-                denied = Some(error);
+                refused = Some(error);
                 return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            // Forget the tags before the files: once a file is gone, a tag
+            // still saved for its inode could show up on a new file.
+            if !gone.is_empty() {
+                state.tags.retain(|id, _| !gone.contains(id));
+                if let Err(error) = self.persist_tags(&state) {
+                    state.tags = previous_tags.clone();
+                    // The new index may be in place although its sync failed.
+                    let _ = self.persist_tags(&state);
+                    refused = Some(error.at(item.entry.original_location.clone()));
+                    return Err(std::io::ErrorKind::Other.into());
+                }
             }
             committed = true;
             Ok(())
         });
-        if let Some(error) = denied {
+        if let Some(error) = refused {
             return Err(error);
         }
         if let Err(error) = removal {
             if !committed {
                 return Err(map_io_error(error).at(item.entry.original_location));
             }
-            // Part of the tree may be gone. Keep the tags of what is left.
-            if let Ok(left) = self.tagged_in_tree(&state, &trash_path) {
-                state
-                    .tags
-                    .retain(|id, _| !tagged.contains(id) || left.contains(id));
+            // Part of the tree may be gone. Give back the tags of what is left.
+            let left = self
+                .tagged_in_tree(&previous_tags, &trash_path, id)
+                .unwrap_or_default();
+            if !left.is_empty() {
+                state.tags.extend(
+                    previous_tags
+                        .into_iter()
+                        .filter(|(id, _)| left.contains(id)),
+                );
                 let _ = self.persist_tags(&state);
             }
             return Err(
@@ -1502,22 +1526,12 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         }
         let mut next_trash = state.trash.clone();
         next_trash.remove(index);
-        let previous_tags = state.tags.clone();
-        state.tags.remove(&id);
-        state.tags.retain(|id, _| !tagged.contains(id));
         if self.persist_index(&state, &next_trash).is_err() {
-            state.tags = previous_tags;
             return Err(
                 FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
             );
         }
         state.trash = next_trash;
-        if self.persist_tags(&state).is_err() {
-            state.tags = previous_tags;
-            return Err(
-                FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
-            );
-        }
         Ok(())
     }
 }
@@ -3702,6 +3716,37 @@ mod tests {
                         .unwrap();
                     let child = trash_dir.join(&trashed_folder.name).join("nested/remove.txt");
                     assert_eq!(read_file(&view, &child).unwrap(), b"remove");
+                })
+                .unwrap();
+
+                // Nothing is deleted while the tags cannot be saved.
+                let blocker = internal_path(TEMP_TAG_INDEX_FILE);
+                let saved_tags = root
+                    .with_active_root(|view| {
+                        view.create_directory(&blocker).unwrap();
+                        read_file(&view, &internal_path(TAG_INDEX_FILE)).unwrap()
+                    })
+                    .unwrap();
+                with_files_service(root, rights.clone(), |files| {
+                    let confirmation = files.request_permanent_delete(folder_id).unwrap();
+                    files
+                        .confirm_permanent_delete(confirmation, Actor::User)
+                        .unwrap_err();
+                });
+                root.with_active_root(|view| {
+                    view.remove_path(&blocker).unwrap();
+                    let trash_dir = internal_path(TRASH_DIR);
+                    let entries = view.list(&trash_dir).unwrap();
+                    let folder = entries
+                        .iter()
+                        .find(|entry| resource_id(entry.metadata) == folder_id)
+                        .unwrap();
+                    let child = trash_dir.join(&folder.name).join("nested/remove.txt");
+                    assert_eq!(read_file(&view, &child).unwrap(), b"remove");
+                    assert_eq!(
+                        read_file(&view, &internal_path(TAG_INDEX_FILE)).unwrap(),
+                        saved_tags
+                    );
                 })
                 .unwrap();
 
