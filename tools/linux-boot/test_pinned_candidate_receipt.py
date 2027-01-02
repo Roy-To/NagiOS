@@ -1072,7 +1072,7 @@ class PinnedReceiptTests(unittest.TestCase):
             inventory = {f"org.nagi.{app}": dict(entry) for app in BASE_APPS}
             flows = {
                 locale: {"source": source, "artifacts": pins, "locale": locale,
-                         "scope": "development_guest", "passed": True,
+                         "scope": "development_guest", "passed": True, "boot_exit_codes": [0, 0],
                          "criteria": dict.fromkeys(REQUIRED_CRITERIA, True),
                          "package_inventory": {"initial_boot": deepcopy(inventory),
                                                "same_data_reboot": deepcopy(inventory)}}
@@ -1150,7 +1150,7 @@ class PinnedReceiptTests(unittest.TestCase):
 
             def flow(locale):
                 return {"source": source, "artifacts": pins, "locale": locale,
-                        "scope": "development_guest", "passed": True,
+                        "scope": "development_guest", "passed": True, "boot_exit_codes": [0, 0],
                         "criteria": dict.fromkeys(REQUIRED_CRITERIA, True)}
 
             flows = {"en": flow("en"), "ja": flow("ja")}

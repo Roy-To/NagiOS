@@ -1,6 +1,7 @@
 //! Composition-aware text editing boundary for browser chrome.
 
 use core::ops::Range;
+use std::borrow::Cow;
 
 pub const MAX_TEXT_BYTES: usize = 4096;
 
@@ -37,11 +38,12 @@ pub struct TextEntry {
 }
 
 impl TextEntry {
-    pub fn new(text: impl Into<String>) -> Result<Self, TextEditError> {
+    pub fn new<'a>(text: impl Into<Cow<'a, str>>) -> Result<Self, TextEditError> {
         let text = text.into();
         if text.len() > MAX_TEXT_BYTES {
             return Err(TextEditError::TooLong);
         }
+        let text = text.into_owned();
         let end = text.len();
         Ok(Self {
             text,
@@ -78,11 +80,12 @@ impl TextEntry {
         visible
     }
 
-    pub fn set_text(&mut self, text: impl Into<String>) -> Result<(), TextEditError> {
+    pub fn set_text<'a>(&mut self, text: impl Into<Cow<'a, str>>) -> Result<(), TextEditError> {
         let text = text.into();
         if text.len() > MAX_TEXT_BYTES {
             return Err(TextEditError::TooLong);
         }
+        let text = text.into_owned();
         let end = text.len();
         self.text = text;
         self.selection = end..end;
@@ -260,6 +263,33 @@ impl Default for TextEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
+
+    struct BorrowedText<'a> {
+        text: &'a str,
+        owned_conversions: &'a Cell<usize>,
+    }
+
+    impl AsRef<str> for BorrowedText<'_> {
+        fn as_ref(&self) -> &str {
+            self.text
+        }
+    }
+
+    impl From<BorrowedText<'_>> for String {
+        fn from(value: BorrowedText<'_>) -> Self {
+            value
+                .owned_conversions
+                .set(value.owned_conversions.get() + 1);
+            value.text.to_owned()
+        }
+    }
+
+    impl<'a> From<BorrowedText<'a>> for std::borrow::Cow<'a, str> {
+        fn from(value: BorrowedText<'a>) -> Self {
+            Self::Borrowed(value.text)
+        }
+    }
 
     #[test]
     fn composition_is_visible_but_committed_only_after_commit() {
@@ -299,6 +329,31 @@ mod tests {
             TextEntry::new("x".repeat(MAX_TEXT_BYTES + 1)),
             Err(TextEditError::TooLong)
         ));
+    }
+
+    #[test]
+    fn oversized_borrowed_text_is_rejected_before_owned_conversion() {
+        let text = "x".repeat(MAX_TEXT_BYTES + 1);
+        let owned_conversions = Cell::new(0);
+        assert!(matches!(
+            TextEntry::new(BorrowedText {
+                text: &text,
+                owned_conversions: &owned_conversions,
+            }),
+            Err(TextEditError::TooLong)
+        ));
+        assert_eq!(owned_conversions.get(), 0);
+
+        let mut entry = TextEntry::new("existing").unwrap();
+        assert_eq!(
+            entry.set_text(BorrowedText {
+                text: &text,
+                owned_conversions: &owned_conversions,
+            }),
+            Err(TextEditError::TooLong)
+        );
+        assert_eq!(owned_conversions.get(), 0);
+        assert_eq!(entry.text(), "existing");
     }
 
     #[test]

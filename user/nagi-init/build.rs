@@ -30,6 +30,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_home_focus_witness)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_package_bootstrap_interrupt)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_sdk_sample)");
+    println!("cargo:rustc-check-cfg=cfg(nagi_dev_optional_child_failure)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_local_ai)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_servo_media)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_ab_identity)");

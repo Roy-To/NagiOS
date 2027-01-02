@@ -8,10 +8,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from build_main_image import newc
 from main_image_evidence import (
-    BUNDLE_FILES, FOCUS_PAINT_MARKER, PACKAGE_LOGIN_WITNESS, evidence, input_acceptance_preflight, require_guest_check,
+    BUNDLE_FILES, FOCUS_PAINT_MARKER, OPTIONAL_CHILD_REAPED, PACKAGE_LOGIN_WITNESS, evidence, input_acceptance_preflight, require_guest_check,
     require_input_acceptance,
 )
 
@@ -51,6 +52,57 @@ class EvidenceTests(unittest.TestCase):
                             evidence(bundle, source, home_focus_cycle=requested)["artifacts"]["init"],
                             build["init"],
                         )
+
+    def test_optional_child_mode_is_bound_to_the_pinned_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            source = "a" * 40
+            for linked, recorded in ((True, True), (True, False), (False, True)):
+                with self.subTest(linked=linked, recorded=recorded):
+                    init = OPTIONAL_CHILD_REAPED.encode() if linked else b"init"
+                    build = {"source": source, "init": hashlib.sha256(init).hexdigest()}
+                    for name in BUNDLE_FILES:
+                        contents = (newc([("init", 0o100755, init)], {})
+                                    if name == "initramfs.cpio" else name.encode())
+                        (bundle / name).write_bytes(contents)
+                        build[name] = hashlib.sha256(contents).hexdigest()
+                    (bundle / "build.json").write_text(json.dumps(
+                        dict(build, optional_child_failure=recorded),
+                    ))
+                    if linked == recorded:
+                        self.assertIs(evidence(bundle, source)["optional_child_failure"], True)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "optional child receipt"):
+                            evidence(bundle, source)
+
+    def test_optional_child_receipt_cannot_mix_two_archive_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            archive = bundle / "initramfs.cpio"
+            source = "a" * 40
+            child_init = OPTIONAL_CHILD_REAPED.encode()
+            build = {
+                "source": source,
+                "init": hashlib.sha256(child_init).hexdigest(),
+                "optional_child_failure": True,
+            }
+            for name in BUNDLE_FILES:
+                contents = (newc([("init", 0o100755, b"ordinary init")], {})
+                            if name == archive.name else name.encode())
+                (bundle / name).write_bytes(contents)
+                build[name] = hashlib.sha256(contents).hexdigest()
+            (bundle / "build.json").write_text(json.dumps(build))
+            file_digest = hashlib.file_digest
+
+            def write_other_archive_after_hash(stream, algorithm):
+                digest = file_digest(stream, algorithm)
+                if Path(stream.name) == archive:
+                    archive.write_bytes(newc([("init", 0o100755, child_init)], {}))
+                return digest
+
+            with patch.object(hashlib, "file_digest", side_effect=write_other_archive_after_hash):
+                with self.assertRaisesRegex(ValueError, "optional child receipt"):
+                    evidence(bundle, source)
 
     def test_login_witness_capability_matches_the_pinned_init(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,6 +278,7 @@ class EvidenceTests(unittest.TestCase):
         identity = {"source": "a" * 40,
                     "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
         result = {**identity, "scope": "development_guest", "passed": True,
+                  "boot_exit_codes": [0, 0],
                   "criteria": {f"{stage}_{app}": True
                                for stage in ("reopened", "stored")
                                for app in ("notes", "calendar", "files")}}
@@ -238,6 +291,9 @@ class EvidenceTests(unittest.TestCase):
         invalid = dict(result["criteria"], stored_notes=False)
         with self.assertRaises(ValueError):
             require_guest_check({**result, "criteria": invalid}, identity)
+        for codes in (None, [], [0], [0, 0, 0], [0, -9], [-9, 0], [False, 0], [0, 0.0]):
+            with self.subTest(codes=codes), self.assertRaisesRegex(ValueError, "two clean QEMU exits"):
+                require_guest_check({**result, "boot_exit_codes": codes}, identity)
 
     def test_incomplete_observation_exits_unsuccessfully_and_saves_failure(self):
         from unittest.mock import patch
@@ -263,12 +319,156 @@ class EvidenceTests(unittest.TestCase):
                 patch("sys.argv", ["flow", str(bundle), str(output), "--locale", "en"]),
                 self.assertRaises(SystemExit) as termination,
             ):
+                guest.return_value.process.returncode = 0
                 flow.main()
             self.assertEqual(termination.exception.code, 1)
             self.assertEqual(guest.call_count, 2)
             saved = json.loads((output / "result.json").read_text())
             self.assertIs(saved["passed"], False)
             self.assertIn("guest criteria were not all observed", saved["error"])
+
+    def test_default_flow_rejects_byte_identical_data_replacement_between_boots(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            output = bundle / "output"
+            template = b"synthetic development Data"
+            (bundle / "data-template.raw").write_bytes(template)
+            identity = {"source": "a" * 40,
+                        "artifacts": dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)}
+            identity["artifacts"]["data-template.raw"] = hashlib.sha256(template).hexdigest()
+            persisted = dict.fromkeys(("notes", "calendar", "files"), True)
+            runner = flow.Flow(bundle, output, "en", source=identity["source"])
+
+            def replace_after_first_boot():
+                data = output / "run/data.raw"
+                replacement = data.with_name("replacement.raw")
+                replacement.write_bytes(data.read_bytes())
+                replacement.replace(data)
+
+            with (
+                patch.object(flow, "evidence", return_value=identity),
+                patch.object(flow, "Guest") as guest,
+                patch.object(runner, "first_boot"),
+                patch.object(runner, "second_boot", return_value=persisted) as reopen,
+                patch.object(flow, "saved_text", return_value=persisted) as readback,
+            ):
+                guest.return_value.process.returncode = 0
+                guest.return_value.stop.side_effect = replace_after_first_boot
+                result = runner.run()
+
+            self.assertFalse(result["passed"])
+            self.assertIn("original Data copy was replaced", result["error"])
+            guest.assert_called_once()
+            reopen.assert_not_called()
+            readback.assert_not_called()
+
+    def test_home_flow_rejects_data_replacement_during_boot_media_check(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        for replaced_boot in (1, 2):
+            with self.subTest(boot=replaced_boot), tempfile.TemporaryDirectory() as tmp:
+                bundle = Path(tmp)
+                template = b"synthetic development Data"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"source": "a" * 40,
+                            "artifacts": dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)}
+                identity["artifacts"]["data-template.raw"] = hashlib.sha256(template).hexdigest()
+                runner = flow.Flow(bundle, bundle / "output", "en", include_home=True,
+                                   source=identity["source"])
+
+                def check_media(_bundle):
+                    if guest.call_count == replaced_boot:
+                        data = runner.output / "run/data.raw"
+                        replacement = data.with_name("replacement.raw")
+                        replacement.write_bytes(template)
+                        replacement.replace(data)
+                    return ["system", "data"]
+
+                with (
+                    patch.object(flow, "input_acceptance_preflight", return_value=identity),
+                    patch.object(flow, "Guest") as guest,
+                    patch.object(runner, "first_boot") as register,
+                    patch.object(runner, "second_boot") as reopen,
+                    patch.object(flow, "saved_text") as readback,
+                ):
+                    guest.return_value.boot_media.side_effect = check_media
+                    guest.return_value.process.returncode = 0
+                    result = runner.run()
+
+                self.assertFalse(result["passed"])
+                self.assertIn("original Data copy was replaced", result["error"])
+                self.assertEqual(guest.call_count, replaced_boot)
+                self.assertEqual(guest.return_value.stop.call_count, replaced_boot)
+                self.assertEqual(result["boot_exit_codes"], [0] * replaced_boot)
+                self.assertEqual(register.call_count, replaced_boot - 1)
+                reopen.assert_not_called()
+                readback.assert_not_called()
+
+    def test_default_flow_records_abnormal_guest_exit_and_stops_before_readback(self):
+        from unittest.mock import Mock, patch
+        import run_main_image_flow as flow
+
+        for exit_codes in ([-9], [0, -9]):
+            with self.subTest(exit_codes=exit_codes), tempfile.TemporaryDirectory() as tmp:
+                bundle = Path(tmp)
+                template = b"synthetic development Data"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"source": "a" * 40,
+                            "artifacts": dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)}
+                identity["artifacts"]["data-template.raw"] = hashlib.sha256(template).hexdigest()
+                runner = flow.Flow(bundle, bundle / "output", "en", source=identity["source"])
+                saved = dict.fromkeys(("notes", "calendar", "files"), True)
+                guests = [Mock(process=Mock(returncode=code)) for code in exit_codes]
+                with (
+                    patch.object(flow, "evidence", return_value=identity),
+                    patch.object(flow, "Guest", side_effect=guests) as guest,
+                    patch.object(runner, "first_boot"),
+                    patch.object(runner, "second_boot", return_value=saved) as reopen,
+                    patch.object(flow, "saved_text", return_value=saved) as readback,
+                ):
+                    result = runner.run()
+
+                self.assertFalse(result["passed"])
+                self.assertIn(f"boot {len(exit_codes)} exited unsuccessfully", result["error"])
+                self.assertEqual(guest.call_count, len(exit_codes))
+                self.assertEqual(reopen.call_count, len(exit_codes) - 1)
+                for launched_guest in guests:
+                    launched_guest.stop.assert_called_once()
+                readback.assert_not_called()
+                receipt = json.loads((runner.output / "result.json").read_text())
+                self.assertEqual(receipt["boot_exit_codes"], exit_codes)
+
+    def test_default_flow_preserves_reaped_status_when_serial_is_missing(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            template = b"synthetic development Data"
+            (bundle / "data-template.raw").write_bytes(template)
+            identity = {"source": "a" * 40,
+                        "artifacts": dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)}
+            identity["artifacts"]["data-template.raw"] = hashlib.sha256(template).hexdigest()
+            runner = flow.Flow(bundle, bundle / "output", "en", source=identity["source"])
+            with (
+                patch.object(flow, "evidence", return_value=identity),
+                patch.object(flow, "Guest") as guest,
+                patch.object(runner, "first_boot", side_effect=flow.FlowError("boot failed")),
+                patch.object(runner, "second_boot") as reopen,
+            ):
+                guest.return_value.process.returncode = -9
+                guest.return_value.stop.side_effect = FileNotFoundError("missing serial")
+                result = runner.run()
+
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["error"], "boot failed")
+            self.assertEqual(result["cleanup_error"], "missing serial")
+            self.assertEqual(result["boot_exit_codes"], [-9])
+            reopen.assert_not_called()
 
     def test_failed_boot_preflight_writes_a_receipt_and_never_constructs_guest(self):
         from unittest.mock import patch
@@ -335,6 +535,7 @@ class EvidenceTests(unittest.TestCase):
                              side_effect=flow.FlowError("guest stopped before READY")),
                 patch.object(flow.Flow, "second_boot") as second_boot,
             ):
+                guest.return_value.process.returncode = None
                 guest.return_value.stop.side_effect = OSError("serial capture unavailable")
                 result = flow.Flow(bundle, base / "report", "en").run()
             guest.return_value.stop.assert_called_once_with()
@@ -342,6 +543,7 @@ class EvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertEqual(result["error"], "guest stopped before READY")
             self.assertEqual(result["cleanup_error"], "serial capture unavailable")
+            self.assertEqual(result["boot_exit_codes"], [])
 
     def test_inventory_readback_rejects_a_byte_identical_replacement_data_disk(self):
         from unittest.mock import patch
@@ -370,6 +572,7 @@ class EvidenceTests(unittest.TestCase):
                 patch.object(flow.Flow, "second_boot") as second_boot,
                 patch.object(flow, "read_installed_inventory") as readback,
             ):
+                guest.return_value.process.returncode = 0
                 guest.return_value.stop.side_effect = replace_after_stop
                 result = flow.Flow(bundle, output, "en", source=identity["source"],
                                    inventory_inputs=(base / "key.raw", base / "receipt")).run()

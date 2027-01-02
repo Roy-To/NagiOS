@@ -149,9 +149,12 @@ fn is_same_page(before: &str, after: &str) -> bool {
 /// The address the assistant may see, or `None` when there is none to give.
 ///
 /// Only web pages and the blank page have one: `data:` carries content and
-/// `file:` a private path. User name and password are removed. An address
-/// over the public limit would be cut there and name a different page.
+/// `file:` a private path. Addresses over the public byte limit are rejected
+/// before parsing; user name and password are removed from accepted web URLs.
 fn shareable_address(address: &str) -> Option<String> {
+    if address.len() > MAX_BROWSER_URL_BYTES {
+        return None;
+    }
     let mut url = Url::parse(address).ok()?;
     match url.scheme() {
         "http" | "https" => {
@@ -423,6 +426,14 @@ mod tests {
         );
         assert_eq!(shareable_address(&fits), Some(fits.clone()));
         assert_eq!(shareable_address(&format!("{fits}a")), None);
+    }
+
+    #[test]
+    fn oversized_raw_address_is_rejected_before_credentials_are_removed() {
+        let credentials = "u".repeat(MAX_BROWSER_URL_BYTES + 1);
+        let address = format!("https://{credentials}@example.net/");
+        assert!(address.len() > MAX_BROWSER_URL_BYTES);
+        assert_eq!(shareable_address(&address), None);
     }
 
     #[test]

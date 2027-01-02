@@ -215,3 +215,55 @@ impl fmt::Display for PolicyStoreError {
 }
 
 impl std::error::Error for PolicyStoreError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CapabilityScope;
+
+    #[test]
+    fn stored_legacy_network_origin_round_trips_above_current_input_limit() {
+        let origin = format!("https://{}", "a".repeat(505));
+        assert_eq!(origin.len(), 513);
+        assert!(CapabilityScope::NetworkOrigin {
+            origin: origin.clone()
+        }
+        .validate()
+        .is_err());
+
+        let stored = serde_json::json!({
+            "schema_version": POLICY_SCHEMA_VERSION,
+            "next_grant_id": 2,
+            "grants": [{
+                "id": 1,
+                "principal": "owner:alice",
+                "capability": "network.connect",
+                "effect": "allow",
+                "scope": { "kind": "network_origin", "origin": origin },
+                "lifetime": { "kind": "persistent" },
+                "source": "user",
+                "reason": null,
+                "granted_at": 1,
+                "expires_at": null,
+                "revoked_at": null,
+                "consumed_at": null
+            }]
+        });
+        let bytes = serde_json::to_vec(&stored).expect("serialize persisted fixture");
+
+        let document = PolicyDocument::from_json(&bytes)
+            .expect("legacy stored origin remains readable under stored validation");
+        let round_trip = document
+            .to_json()
+            .expect("persisted policy remains writable");
+        let reopened = PolicyDocument::from_json(round_trip.as_bytes())
+            .expect("legacy stored origin remains readable after rewrite");
+
+        assert_eq!(
+            reopened.grants()[0].scope,
+            CapabilityScope::NetworkOrigin {
+                origin: format!("https://{}", "a".repeat(505))
+            }
+        );
+    }
+}
