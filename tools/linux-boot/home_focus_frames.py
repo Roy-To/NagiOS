@@ -47,15 +47,42 @@ def _focus_glyphs():
 
     glyphs = dict(load_glyphs())
     source = SYSTEM_FONT_SOURCE.read_text(encoding="utf-8")
-    table_start = source.index("static NAGI_FONT_GLYPHS:")
-    table_end = source.index("];", table_start)
-    table = source[table_start:table_end]
-    for match in re.finditer(r"\[b'(.)',\s*((?:0x[0-9a-f]+,?\s*){7})\]", table):
+    for character, rows in _pid1_ascii_glyphs(source).items():
+        glyphs[character] = (6, 7, rows + (0, 0))
+    return glyphs
+
+
+def _pid1_ascii_glyphs(source: str) -> dict[str, tuple[int, ...]]:
+    """Parse the initializer, after the Rust type (which also contains `];`)."""
+    count_match = re.search(r"const GLYPH_COUNT:\s*usize\s*=\s*(\d+);", source)
+    table_match = re.search(
+        r"static\s+NAGI_FONT_GLYPHS\s*:[^=]+?=\s*\[(.*?)\n\];",
+        source,
+        re.DOTALL,
+    )
+    if count_match is None or table_match is None:
+        raise ValueError("missing PID 1 ASCII glyph initializer")
+
+    matches = list(
+        re.finditer(r"\[b'(.)',\s*((?:0x[0-9a-f]+,?\s*){7})\]", table_match.group(1))
+    )
+    expected_count = int(count_match.group(1))
+    if len(matches) != expected_count:
+        raise ValueError(
+            f"incomplete PID 1 ASCII glyph table: expected {expected_count}, found {len(matches)}"
+        )
+
+    glyphs = {}
+    for match in matches:
         character = match.group(1)
         rows = tuple(int(value, 16) for value in re.findall(r"0x[0-9a-f]+", match.group(2)))
         if len(rows) != 7 or any(row >= 1 << 6 for row in rows):
             raise ValueError(f"invalid PID 1 ASCII glyph: {character!r}")
-        glyphs[character] = (6, 7, rows + (0, 0))
+        if character in glyphs:
+            raise ValueError(f"duplicate PID 1 ASCII glyph: {character!r}")
+        glyphs[character] = rows
+    if not glyphs:
+        raise ValueError("empty PID 1 ASCII glyph initializer")
     return glyphs
 
 

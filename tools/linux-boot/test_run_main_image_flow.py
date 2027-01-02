@@ -11,7 +11,13 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
-from home_focus_frames import focus_label_bitmap, focus_label_text, has_focus_setting
+from home_focus_frames import (
+    _focus_glyphs,
+    _pid1_ascii_glyphs,
+    focus_label_bitmap,
+    focus_label_text,
+    has_focus_setting,
+)
 from home_search_frames import load_glyphs, text_pixels
 from main_image_data import DataError, ProfileSettings, SettingsReadback, profile_settings_from_tree
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
@@ -656,6 +662,98 @@ class HomeInputTests(unittest.TestCase):
                     self.assertFalse(has_focus_setting(header_ppm + pixels, locale, not enabled))
                     pixels[header:header + 3] = bytes((28, 39, 52))
                     self.assertFalse(has_focus_setting(header_ppm + pixels, locale, enabled))
+
+    def test_focus_glyph_parser_reads_pid1_initializer_and_fails_closed(self):
+        glyphs = _focus_glyphs()
+        self.assertEqual(glyphs["F"], (6, 7, (0x3e, 0x20, 0x20, 0x3c, 0x20, 0x20, 0x20, 0, 0)))
+        self.assertEqual(glyphs[":"], (6, 7, (0, 0x08, 0x08, 0, 0x08, 0x08, 0, 0, 0)))
+        self.assertEqual(glyphs[" "], (6, 7, (0, 0, 0, 0, 0, 0, 0, 0, 0)))
+        with self.assertRaisesRegex(ValueError, "missing PID 1 ASCII glyph initializer"):
+            _pid1_ascii_glyphs(
+                "const GLYPH_COUNT: usize = 1; "
+                "static NAGI_FONT_GLYPHS: [[u8; 8]; GLYPH_COUNT] = [];\n"
+            )
+        with self.assertRaisesRegex(ValueError, "incomplete PID 1 ASCII glyph table"):
+            _pid1_ascii_glyphs(
+                "const GLYPH_COUNT: usize = 1; "
+                "static NAGI_FONT_GLYPHS: [[u8; 8]; GLYPH_COUNT] = [\n];\n"
+            )
+
+    def test_profile_focus_matches_independent_fixed_english_and_japanese_frames(self):
+        # These fixed rasters are independent of focus_label_bitmap(), which is
+        # the recognizer under test. They lock both localized labels and the
+        # ASCII cells that PID 1 actually paints in each label.
+        fixed_rasters = {
+            ("en", False): (
+                105,
+                (
+                    0x3060E00000100000000000001F,
+                    0x811100107101C6C01E2238701,
+                    0x8111001089622540012244881,
+                    0x3C7910000F99225400E220488F,
+                    0x8111001009122540102204881,
+                    0x8111001089122540103244881,
+                    0x810E000071E1C4400F2C38701,
+                    0,
+                    0,
+                ),
+            ),
+            ("en", True): (
+                98,
+                (
+                    0xE00000100000000000001F,
+                    0x69100107101C6C01E2238701,
+                    0x991001089622540012244881,
+                    0x8910000F99225400E220488F,
+                    0x891001009122540102204881,
+                    0x891001089122540103244881,
+                    0x88E000071E1C4400F2C38701,
+                    0,
+                    0,
+                ),
+            ),
+            ("ja", False): (
+                124,
+                (
+                    0,
+                    0x100020000008000000000000,
+                    0x200010203F808388F20401000010,
+                    0x3F8FE0000FE2D83E2B8701F008000FE,
+                    0x300B00010303D88C294E82480800010,
+                    0x100300010383D87E2FCFF248483F854,
+                    0x1802C0000283F83A290FC2284C00096,
+                    0xC026000038398082B0AC238E400092,
+                    0x7030000018268483C88E190BE00018,
+                ),
+            ),
+            ("ja", True): (
+                124,
+                (
+                    0,
+                    0x100020000008000000000000,
+                    0x200010203F808388F20401000010,
+                    0x30FE0000FE2D83E2B8701F008000FE,
+                    0x220B00010303D88C294E82480800010,
+                    0x200300010383D87E2FCFF248483F854,
+                    0x1802C0000283F83A290FC2284C00096,
+                    0xC026000038398082B0AC238E400092,
+                    0x3830000018268483C88E190BE00018,
+                ),
+            ),
+        }
+        for (locale, enabled), (width, rows) in fixed_rasters.items():
+            with self.subTest(locale=locale, enabled=enabled):
+                pixels = bytearray(bytes((28, 39, 52)) * 320 * 200)
+                header = (4 * 320 + 315) * 3
+                pixels[header:header + 3] = bytes((11, 17, 26))
+                for y, row in enumerate(rows, 68):
+                    for x in range(width):
+                        if row & (1 << x):
+                            start = (y * 320 + 14 + x) * 3
+                            pixels[start:start + 3] = bytes((237, 243, 246))
+                fixed_frame = b"P6\n320 200\n255\n" + pixels
+                self.assertTrue(has_focus_setting(fixed_frame, locale, enabled))
+                self.assertFalse(has_focus_setting(fixed_frame, locale, not enabled))
 
     def test_focus_witness_uses_a_private_serial_window(self):
         from notification_snapshot_receipt import FOCUS_PAINT_MARKER, read_focus_paint, redact_focus_paint
