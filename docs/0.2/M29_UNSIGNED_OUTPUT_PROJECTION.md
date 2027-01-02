@@ -29,9 +29,10 @@ unsigned package payloads and manifests that are packed into System.
 
 CI creates two complete base-image bundles from the same checkout and pinned
 v0.1.1 assets, using separate scratch/output directories and a shared Cargo
-target directory. To keep fresh signer keys from changing LTO-generated local
-target directory. Earlier failed runs showed different local LTO-generated
-symbol rows after the exact public-key bytes were zeroed in the projection.
+target directory. This checks repeated assembly with a shared Cargo target; it
+does not establish reproducibility across independent clean targets. Earlier
+failed runs showed different local LTO-generated symbol rows after the exact
+public-key bytes were zeroed in the projection.
 The M29-only PID 1 compile now uses one fixed 32-byte placeholder in both the
 build-script input and product-key input. After linking, the builder copies
 the ELF out of Cargo's target directory and replaces every exact placeholder
