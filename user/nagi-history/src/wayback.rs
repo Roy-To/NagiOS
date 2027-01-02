@@ -118,11 +118,15 @@ impl CheckpointDraft {
     }
 
     pub fn with_object(mut self, object: CheckpointObject) -> Result<Self, CheckpointError> {
-        if self.objects[..self.object_count as usize]
-            .iter()
-            .any(|existing| existing.is_some_and(|item| item.object_id == object.object_id))
+        if let Some(existing) = self
+            .objects()
+            .find(|existing| existing.object_id == object.object_id)
         {
-            return Ok(self);
+            return if existing.revision_id == object.revision_id {
+                Ok(self)
+            } else {
+                Err(CheckpointError::InvalidScopeObjects)
+            };
         }
         if self.object_count as usize == MAX_CHECKPOINT_OBJECTS {
             return Err(CheckpointError::TooManyObjects);
@@ -238,6 +242,9 @@ impl CheckpointDraft {
     fn validate(self) -> Result<Self, CheckpointError> {
         if self.backend_ref.0 == 0 {
             return Err(CheckpointError::InvalidBackendReference);
+        }
+        for object in self.objects() {
+            RevisionId::new(object.revision_id.0).map_err(|_| CheckpointError::InvalidId)?;
         }
         if self.object_count == 0 {
             return Err(CheckpointError::EmptyCheckpoint);
@@ -738,6 +745,9 @@ impl RevisionDraft {
     }
 
     fn validate(self) -> Result<Self, RevisionError> {
+        if let Some(parent) = self.parent {
+            RevisionId::new(parent.0).map_err(|_| RevisionError::InvalidId)?;
+        }
         if self.backend_ref.0 == 0 {
             return Err(RevisionError::InvalidBackendReference);
         }
@@ -3420,6 +3430,68 @@ pub mod sandbox {
         }
 
         #[test]
+        fn checkpoint_drafts_reject_invalid_object_revision_ids_before_recording() {
+            let mut store = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            let checkpoint_id = CheckpointId::new(1).unwrap();
+            let base = CheckpointDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                CheckpointScope::Document,
+                CheckpointOrigin::User,
+                CheckpointReason::UserRequested,
+                SnapshotBackendRef(1),
+            );
+
+            for revision_id in [RevisionId(0), RevisionId(u64::MAX)] {
+                let invalid = base
+                    .with_object(CheckpointObject::new(ObjectId(7), revision_id))
+                    .unwrap();
+                assert_eq!(
+                    invalid.into_record(checkpoint_id),
+                    Err(CheckpointError::InvalidId)
+                );
+                assert_eq!(
+                    invalid.creation_activity(checkpoint_id),
+                    Err(CheckpointError::InvalidId)
+                );
+                assert_eq!(
+                    store.create(invalid, &mut activity),
+                    Err(CheckpointError::InvalidId)
+                );
+                assert!(store.is_empty());
+                assert!(activity.is_empty());
+            }
+        }
+
+        #[test]
+        fn checkpoint_drafts_only_deduplicate_identical_object_revisions() {
+            let base = CheckpointDraft::new(
+                time(1),
+                USER,
+                CONTEXT,
+                CheckpointScope::Document,
+                CheckpointOrigin::User,
+                CheckpointReason::UserRequested,
+                SnapshotBackendRef(1),
+            )
+            .with_object(CheckpointObject::new(ObjectId(7), RevisionId(2)))
+            .unwrap();
+
+            let duplicate = base
+                .with_object(CheckpointObject::new(ObjectId(7), RevisionId(2)))
+                .unwrap();
+            assert!(duplicate
+                .objects()
+                .eq([CheckpointObject::new(ObjectId(7), RevisionId(2))]));
+            assert_eq!(
+                base.with_object(CheckpointObject::new(ObjectId(7), RevisionId(3))),
+                Err(CheckpointError::InvalidScopeObjects)
+            );
+        }
+
+        #[test]
         fn checkpoint_record_references_backend_state_and_queries_by_workspace_time_and_object() {
             let mut sandbox = InMemoryRestoreSandbox::new();
             sandbox
@@ -4034,10 +4106,21 @@ pub mod sandbox {
                 parent = store.append_revision(child(parent, index)).unwrap();
             }
 
-            // A missing parent, including a reference to the pending ID itself,
-            // must not consume the last slot or advance the ID sequence.
+            // Invalid parent identifiers are rejected before lookup. A valid
+            // but missing parent, including a reference to the pending ID
+            // itself, must not consume the last slot or advance the ID sequence.
             let next = parent.0 + 1;
-            for missing in [RevisionId(0), RevisionId(next), RevisionId(u64::MAX)] {
+            for invalid in [RevisionId(0), RevisionId(u64::MAX)] {
+                assert_eq!(
+                    store.append_revision(child(invalid, next)),
+                    Err(RevisionError::InvalidId)
+                );
+                assert_eq!(store.len(), MAX_REVISIONS - 1);
+                assert!(store.can_append_revision());
+                assert!(store.get(RevisionId(next)).is_none());
+            }
+            {
+                let missing = RevisionId(next);
                 assert_eq!(
                     store.append_revision(child(missing, next)),
                     Err(RevisionError::MissingParent)
@@ -4066,6 +4149,24 @@ pub mod sandbox {
             assert_eq!(cursor, stored);
             assert_eq!(store.get(stored).unwrap().parent(), None);
             assert_eq!(store.get(stored).unwrap().object_id(), ObjectId(10));
+        }
+
+        #[test]
+        fn revision_draft_rejects_invalid_parent_ids_before_materializing() {
+            for parent in [RevisionId(0), RevisionId(u64::MAX)] {
+                let draft = RevisionDraft::new(
+                    ObjectId(3),
+                    Some(parent),
+                    time(4),
+                    USER,
+                    CONTEXT,
+                    SnapshotBackendRef(6),
+                );
+                assert_eq!(
+                    draft.into_record(RevisionId(31)),
+                    Err(RevisionError::InvalidId)
+                );
+            }
         }
 
         #[test]
