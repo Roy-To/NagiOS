@@ -60,6 +60,10 @@ How the Linux release boots, which signed inputs PID 1 verifies before
 starting services, and where system updates stand are described in
 [`boot-trust-and-system-updates.md`](boot-trust-and-system-updates.md).
 
+Which features the release PID 1 includes, and what the others still need, is
+recorded in
+[`release-image-composition-0.2.md`](release-image-composition-0.2.md) (Japanese).
+
 The owner account, sign-in, and the OS-owned consent dialog that turns an
 application's signed grant requests into user decisions are described in
 [`accounts-and-consent.md`](accounts-and-consent.md).
