@@ -317,17 +317,21 @@ fn drive_surface(
         // later than the Desktop's successful commit of the frame containing
         // this question. Socket receive/queue time cannot establish that.
         if let Some(restore) = &view.revision_restore {
-            let may_confirm = matches!(
-                event.kind,
+            let may_confirm = match event.kind {
                 SurfaceInputKind::Key {
                     code: INPUT_KEY_ENTER | INPUT_KEY_KEYPAD_ENTER,
                     pressed: true,
-                } | SurfaceInputKind::PointerButton {
+                } => true,
+                SurfaceInputKind::PointerButton {
                     button: SURFACE_PRIMARY_BUTTON,
                     pressed: true,
-                    ..
-                }
-            );
+                    x,
+                    y,
+                } => view.pointer_controls.iter().any(|control| {
+                    control.code == Some(INPUT_KEY_ENTER) && control.target.contains(x, y)
+                }),
+                _ => false,
+            };
             let follows_visible_question = restore.presented_frame_id.is_some_and(|prompt_frame| {
                 displayed_frame_id.is_some_and(|visible_frame| visible_frame >= prompt_frame)
                     && input_monotonic_ns.is_some_and(|input_at| {
@@ -3544,6 +3548,116 @@ mod tests {
             .revision_restore
             .as_ref()
             .is_some_and(|restore| restore.shown));
+        assert_eq!(store.load(id).unwrap().unwrap().revision, current.revision);
+    }
+
+    #[test]
+    fn restore_pointer_confirmation_without_trusted_input_context_fails_closed() {
+        use super::{received_input_without_context, RevisionRestore, INPUT_KEY_ENTER};
+
+        let store = Arc::new(InMemoryNoteStore::new());
+        let id = ObjectId(0x7c);
+        let previous = store
+            .commit(&NoteDocument::new(id, "Previous", Timestamp(1)), 0)
+            .unwrap();
+        let mut current = previous.clone();
+        current.title = "Current".to_owned();
+        let current = store.commit(&current, previous.revision).unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.revision_restore = Some(RevisionRestore {
+            preview: previous,
+            expected_revision: current.revision,
+            shown: false,
+            presented_frame_id: None,
+        });
+        let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+        view.draw(&mut canvas);
+        let restore = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ENTER))
+            .expect("restore prompt has a Restore control")
+            .target;
+        let event = SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence: 2,
+            kind: SurfaceInputKind::PointerButton {
+                button: super::SURFACE_PRIMARY_BUTTON,
+                pressed: true,
+                x: (restore.x + restore.width / 2) as u16,
+                y: (restore.y + restore.height / 2) as u16,
+            },
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Ok(Some(received_input_without_context(event))))
+            .unwrap();
+        drop(sender);
+
+        super::drive_surface(&mut view, &receiver, std::time::Instant::now, |view| {
+            view.draw(&mut canvas);
+            Ok(1)
+        })
+        .unwrap();
+
+        assert!(view.revision_restore.is_some());
+        assert_eq!(store.load(id).unwrap().unwrap().revision, current.revision);
+    }
+
+    #[test]
+    fn restore_cancel_pointer_remains_available_without_trusted_input_context() {
+        use super::{received_input_without_context, RevisionRestore, SURFACE_PRIMARY_BUTTON};
+
+        let store = Arc::new(InMemoryNoteStore::new());
+        let id = ObjectId(0x7b);
+        let previous = store
+            .commit(&NoteDocument::new(id, "Previous", Timestamp(1)), 0)
+            .unwrap();
+        let mut current = previous.clone();
+        current.title = "Current".to_owned();
+        let current = store.commit(&current, previous.revision).unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.revision_restore = Some(RevisionRestore {
+            preview: previous,
+            expected_revision: current.revision,
+            shown: false,
+            presented_frame_id: None,
+        });
+        let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+        view.draw(&mut canvas);
+        let cancel = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ESCAPE))
+            .expect("restore prompt has a Cancel control")
+            .target;
+        let event = SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence: 2,
+            kind: SurfaceInputKind::PointerButton {
+                button: SURFACE_PRIMARY_BUTTON,
+                pressed: true,
+                x: (cancel.x + cancel.width / 2) as u16,
+                y: (cancel.y + cancel.height / 2) as u16,
+            },
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Ok(Some(received_input_without_context(event))))
+            .unwrap();
+        drop(sender);
+
+        super::drive_surface(&mut view, &receiver, std::time::Instant::now, |view| {
+            view.draw(&mut canvas);
+            Ok(1)
+        })
+        .unwrap();
+
+        assert!(view.revision_restore.is_none());
         assert_eq!(store.load(id).unwrap().unwrap().revision, current.revision);
     }
 
