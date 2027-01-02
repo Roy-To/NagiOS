@@ -74,11 +74,16 @@ class FontconfigTest(unittest.TestCase):
         self.fonts = root / "data" / "fonts"
         self.fonts.mkdir(parents=True)
         self.cache = root / "cache" / "fontconfig"
+        (root / "shared").mkdir()
         self.env = {
             "PATH": os.environ["PATH"],
             "LC_ALL": "C",
             "HOME": str(root),
             "XDG_DATA_HOME": str(root / "data"),
+            # Fontconfig 2.15 also reads "fonts" under each XDG_DATA_DIRS
+            # entry for <dir prefix="xdg">, and falls back to
+            # /usr/local/share:/usr/share when the variable is unset.
+            "XDG_DATA_DIRS": str(root / "shared"),
             "XDG_CACHE_HOME": str(root / "cache"),
             "XDG_CONFIG_HOME": str(root / "config"),
             "FONTCONFIG_FILE": str(CONFIG),
