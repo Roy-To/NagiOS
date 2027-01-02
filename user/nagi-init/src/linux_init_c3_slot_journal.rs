@@ -1943,12 +1943,53 @@ impl C3SlotJournal {
         self.read_live_receipt_for_boot(scope, process_id, launch_operation, linux_boot_id()?)
     }
 
+    /// Read back the exact Live row that C1 recovery committed for this boot's
+    /// launch. Recovery appends rows with their own operation IDs, so the
+    /// pre-recovery receipt above can no longer match once it has succeeded.
+    #[cfg(any(nagi_dev_ab_identity, test))]
+    pub(super) fn read_recovered_boot_live_receipt(
+        &self,
+        scope: &RecoveryScopeSnapshot,
+        process_id: u32,
+        launch_operation: NonZeroU64,
+        recovered: &C3DurableSlotReceipt,
+    ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
+        if recovered.c1_operation_id.is_none() {
+            return Err(C3SlotJournalError::Rejected);
+        }
+        let receipt = self.read_live_row_for_boot(
+            scope,
+            process_id,
+            launch_operation,
+            recovered.operation_id,
+            linux_boot_id()?,
+        )?;
+        if receipt.durable_revision != recovered.durable_revision
+            || receipt.c1_operation_id != recovered.c1_operation_id
+        {
+            return Err(C3SlotJournalError::Rejected);
+        }
+        Ok(receipt)
+    }
+
     #[cfg(any(nagi_release_build, test))]
     fn read_live_receipt_for_boot(
         &self,
         scope: &RecoveryScopeSnapshot,
         process_id: u32,
         launch_operation: NonZeroU64,
+        boot: BootId,
+    ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
+        self.read_live_row_for_boot(scope, process_id, launch_operation, launch_operation, boot)
+    }
+
+    #[cfg(any(nagi_release_build, nagi_dev_ab_identity, test))]
+    fn read_live_row_for_boot(
+        &self,
+        scope: &RecoveryScopeSnapshot,
+        process_id: u32,
+        launch_operation: NonZeroU64,
+        row_operation: NonZeroU64,
         boot: BootId,
     ) -> Result<C3DurableSlotReceipt, C3SlotJournalError> {
         let _lock = self.lock_exclusive()?;
@@ -1962,7 +2003,7 @@ impl C3SlotJournal {
         if record.boot_id != Some(boot)
             || row.state != C3SlotState::Live
             || row.scope_snapshot.as_ref() != Some(scope)
-            || row.operation_id != launch_operation.get()
+            || row.operation_id != row_operation.get()
             || !row.launch_evidence.is_some_and(|evidence| {
                 !evidence.is_normal_exit()
                     && evidence.process_id() == process_id
@@ -4251,6 +4292,59 @@ mod tests {
         let receipt = try_recovery(&scope, 4107, operation).unwrap();
         assert_eq!(receipt.state(), C3SlotState::Live);
         assert_eq!(recovery_reached.get(), 1);
+    }
+
+    #[test]
+    fn recovered_boot_receipt_matches_only_the_row_c1_recovery_committed() {
+        let directory = TestDirectory::new();
+        let journal = C3SlotJournal::create(directory.journal_path(), SERVICE_ID).unwrap();
+        let scope = scope_snapshot(1);
+        let launch = reserved_live_launch(&journal, 1, || Ok(())).unwrap();
+        let operation = launch.operation_id();
+        let read = |scope: &RecoveryScopeSnapshot, process_id, operation, recovered: &_| {
+            journal.read_recovered_boot_live_receipt(scope, process_id, operation, recovered)
+        };
+
+        // The launch row carries no C1 operation, so it is not a recovery.
+        journal
+            .read_current_boot_live_receipt(&scope, 4107, operation)
+            .unwrap();
+        assert!(read(&scope, 4107, operation, &launch).is_err());
+
+        let claim = C1RecoveryOperationCorrelation::new(nonzero(77), scope.binding_digest);
+        let ((), recovered) = journal
+            .with_c1_correlated_live_receipt(
+                scope.catalog_generation,
+                scope.c3_launch_generation,
+                &scope.binding_digest,
+                claim,
+                || Ok(()),
+            )
+            .unwrap();
+        // The first B of the M15 Identity trial stopped here: it reused the
+        // check made before recovery on the row that recovery had replaced.
+        assert!(matches!(
+            journal.read_current_boot_live_receipt(&scope, 4107, operation),
+            Err(C3SlotJournalError::Rejected)
+        ));
+        read(&scope, 4107, operation, &recovered).unwrap();
+
+        let ((), continued) = journal
+            .with_c1_correlated_live_continuation_receipt(
+                scope.catalog_generation,
+                scope.c3_launch_generation,
+                &scope.binding_digest,
+                claim,
+                || Ok(()),
+            )
+            .unwrap();
+        let receipt = read(&scope, 4107, operation, &continued).unwrap();
+        assert_eq!(receipt.c1_operation_id(), Some(nonzero(77)));
+        assert_eq!(receipt.durable_revision(), continued.durable_revision());
+        assert!(read(&scope, 4107, operation, &recovered).is_err());
+        assert!(read(&scope_snapshot(2), 4107, operation, &continued).is_err());
+        assert!(read(&scope, 4108, operation, &continued).is_err());
+        assert!(read(&scope, 4107, nonzero(operation.get() + 1), &continued).is_err());
     }
 
     #[cfg(all(
