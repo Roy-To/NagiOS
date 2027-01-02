@@ -44,7 +44,9 @@ class PackageInventoryObservationTests(unittest.TestCase):
         lines = boot_log({"notes": b"n", "files": b"f"})
         self.assertEqual({name: entry["generation"] for name, entry in admitted_packages(lines).items()},
                          {"org.nagi.notes": 1, "org.nagi.files": 2})
-        for broken in (lines + lines[-1:], [*lines, f"{ADMITTED}org.nagi.home 0 {'a' * 64} {'b' * 64}"],
+        home = lambda generation: [*lines, f"{ADMITTED}org.nagi.home {generation} {'a' * 64} {'b' * 64}"]
+        self.assertEqual(admitted_packages(home(2**64 - 2))["org.nagi.home"]["generation"], 2**64 - 2)
+        for broken in (lines + lines[-1:], home(0), home(2**64 - 1), home(2**64),
                        [*lines, lines[-1].strip() + " extra"]):
             with self.subTest(lines=broken), self.assertRaisesRegex(DataError, "one exact line"):
                 admitted_packages(broken)
@@ -70,6 +72,8 @@ class PackageInventoryObservationTests(unittest.TestCase):
         for broken in (
             actual.replace("org.nagi.notes", "org.nagi.files"),
             actual.replace("generation=3", "generation=0"),
+            actual.replace("generation=3", f"generation={2**64 - 1}"),
+            actual.replace("generation=3", f"generation={2**64}"),
             actual.replace(hashlib.sha256(package).hexdigest(), "c" * 64),
             actual.replace("b" * 64, "d" * 64),
             actual + "unexpected=metadata\n",

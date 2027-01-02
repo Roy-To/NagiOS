@@ -28,6 +28,8 @@ BOOTSTRAP_STAGE = ".package-index-bootstrap.tmp"
 BOOTSTRAP_PAYLOAD = b"NGPKIDX1\x00"
 INDEX_NAME = "package-digest-index.v1"
 ADMITTED = "nagi-init: System package admitted "
+# The package owner never issues 0 or u64::MAX.
+GENERATIONS = range(1, 2**64 - 1)
 ADMITTED_LINE = re.compile(
     re.escape(ADMITTED) + r"(\S+) ([1-9][0-9]{0,19}) ([0-9a-f]{64}) ([0-9a-f]{64})"
 )
@@ -87,7 +89,7 @@ def admitted_packages(lines):
         if not line.startswith(ADMITTED):
             continue
         match = ADMITTED_LINE.fullmatch(line)
-        if match is None or match[1] in admitted:
+        if match is None or match[1] in admitted or int(match[2]) not in GENERATIONS:
             raise DataError("PID 1 did not log one exact line for each System package")
         admitted[match[1]] = {
             "generation": int(match[2]),
@@ -114,7 +116,7 @@ def package_receipt(stdout, identifier, package, public_key_digest, admitted=Non
     package_digest = hashlib.sha256(package).hexdigest()
     if (
         observed_identifier != identifier or not isinstance(version, str) or not version
-        or generation < 1 or not 0 < executable_size < len(package)
+        or generation not in GENERATIONS or not 0 < executable_size < len(package)
         or int(fields["signed_package_bytes"]) != len(package)
         or fields["signed_package_sha256"] != package_digest
         or not DIGEST.fullmatch(fields["executable_sha256"])
