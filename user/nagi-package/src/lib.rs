@@ -29,11 +29,13 @@ pub const TRUSTED_SIGNING_PUBLIC_KEY: [u8; 32] = [
 
 const HEADER_BYTES: usize = 24;
 const FORMAT_VERSION: u16 = 1;
+const SIGNED_FLAG: u16 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageError {
     InvalidMagic,
     UnsupportedVersion,
+    InvalidHeader,
     Truncated,
     Oversized,
     InvalidManifest,
@@ -251,6 +253,10 @@ impl<'a> PackageView<'a> {
         if read_u16(bytes, 4)? != FORMAT_VERSION {
             return Err(PackageError::UnsupportedVersion);
         }
+        let flags = read_u16(bytes, 6)?;
+        if flags & !SIGNED_FLAG != 0 || bytes[22] != 0 || bytes[23] != 0 {
+            return Err(PackageError::InvalidHeader);
+        }
         let manifest_length = usize::from(read_u16(bytes, 8)?);
         let executable_length =
             usize::try_from(read_u32(bytes, 10)?).map_err(|_| PackageError::Oversized)?;
@@ -258,6 +264,14 @@ impl<'a> PackageView<'a> {
         let schemas_length = usize::from(read_u16(bytes, 16)?);
         let license_length = usize::from(read_u16(bytes, 18)?);
         let signature_length = usize::from(read_u16(bytes, 20)?);
+        let expected_flags = if signature_length == SIGNATURE_BYTES {
+            SIGNED_FLAG
+        } else {
+            0
+        };
+        if !matches!(signature_length, 0 | SIGNATURE_BYTES) || flags != expected_flags {
+            return Err(PackageError::InvalidHeader);
+        }
         let total = HEADER_BYTES
             .checked_add(manifest_length)
             .and_then(|value| value.checked_add(executable_length))
@@ -640,6 +654,9 @@ pub fn build_xapp(
     {
         return Err(PackageError::Oversized);
     }
+    if !signature.is_empty() && signature.len() != SIGNATURE_BYTES {
+        return Err(PackageError::InvalidSignature);
+    }
     let total = HEADER_BYTES
         .checked_add(manifest.len())
         .and_then(|value| value.checked_add(executable.len()))
@@ -657,7 +674,11 @@ pub fn build_xapp(
     output[..total].fill(0);
     output[..4].copy_from_slice(b"XAPP");
     write_u16(output, 4, FORMAT_VERSION);
-    write_u16(output, 6, u16::from(!signature.is_empty()));
+    write_u16(
+        output,
+        6,
+        if signature.is_empty() { 0 } else { SIGNED_FLAG },
+    );
     write_u16(output, 8, manifest.len() as u16);
     write_u32(output, 10, executable.len() as u32);
     write_u16(output, 14, resources.len() as u16);
@@ -828,6 +849,66 @@ mod tests {
             .expect("install 0.1.1 XAPP");
         assert_eq!(installed.app_id, app_id);
         assert_eq!(service.info(app_id).unwrap().manifest.app_id(), app_id);
+    }
+
+    #[test]
+    fn rejects_noncanonical_xapp_v1_header_fields() {
+        let signed = signed_v01_fixture(1);
+
+        let mut unknown_flags = signed.clone();
+        unknown_flags[6..8].copy_from_slice(&2_u16.to_le_bytes());
+
+        let mut signature_without_signed_flag = signed.clone();
+        signature_without_signed_flag[6..8].copy_from_slice(&0_u16.to_le_bytes());
+
+        let (mut signed_flag_without_signature, unsigned_length) =
+            package_for_manifest(MANIFEST, false);
+        signed_flag_without_signature.truncate(unsigned_length);
+        signed_flag_without_signature[6..8].copy_from_slice(&1_u16.to_le_bytes());
+
+        let mut nonzero_reserved_byte = signed.clone();
+        nonzero_reserved_byte[22] = 1;
+
+        let mut short_signature = signed.clone();
+        short_signature.truncate(short_signature.len() - SIGNATURE_BYTES + 1);
+        short_signature[20..22].copy_from_slice(&1_u16.to_le_bytes());
+
+        let mut long_signature = signed;
+        long_signature.push(0);
+        long_signature[20..22].copy_from_slice(&65_u16.to_le_bytes());
+
+        for (name, bytes) in [
+            ("unknown flags", unknown_flags),
+            (
+                "signature without signed flag",
+                signature_without_signed_flag,
+            ),
+            (
+                "signed flag without signature",
+                signed_flag_without_signature,
+            ),
+            ("nonzero reserved byte", nonzero_reserved_byte),
+            ("short signature", short_signature),
+            ("long signature", long_signature),
+        ] {
+            assert_eq!(
+                PackageView::parse(&bytes).map(|_| ()),
+                Err(PackageError::InvalidHeader),
+                "{name} must be rejected",
+            );
+        }
+    }
+
+    #[test]
+    fn builder_rejects_noncanonical_signature_lengths_without_writing_output() {
+        for signature in [&[0xa5][..], &[0xa5; 63][..], &[0xa5; 65][..]] {
+            let mut output = vec![0xcc; 4096];
+            assert_eq!(
+                build_xapp(MANIFEST, b"ELF", b"", b"", b"", signature, &mut output),
+                Err(PackageError::InvalidSignature),
+            );
+            assert!(output.iter().all(|byte| *byte == 0xcc));
+        }
     }
 
     #[test]
