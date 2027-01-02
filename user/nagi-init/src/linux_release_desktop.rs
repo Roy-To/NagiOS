@@ -22,8 +22,6 @@ use crate::home_notification::{
 use crate::profile_volume_notes_owner::AppStorageOwners;
 #[cfg(feature = "linux-home-app")]
 use crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard;
-#[cfg(feature = "linux-settings-surface")]
-use crate::settings_store::preferences::ConfirmedSettingsCommit;
 use libnagi::launch::{LaunchPlacement, LaunchRecord};
 use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceFrame, SurfaceInputKind, SurfaceServer, SurfaceServerError,
@@ -403,7 +401,7 @@ pub(super) fn run(
                             console,
                             pointer,
                             #[cfg(feature = "linux-settings-surface")]
-                            settings.publisher(),
+                            &mut settings,
                             #[cfg(feature = "linux-home-app")]
                             allowed_notifications,
                             #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
@@ -756,9 +754,7 @@ fn launch(
     children: &mut AppLifecycle,
     console: &mut BootOwnerConsole,
     pointer: &mut Option<pointer::PointerDevice>,
-    #[cfg(feature = "linux-settings-surface")] settings_publisher: mpsc::SyncSender<
-        ConfirmedSettingsCommit,
-    >,
+    #[cfg(feature = "linux-settings-surface")] settings: &mut saved_settings::SessionSettings,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
     #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))] development_model_mount: Option<
         &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
@@ -1306,7 +1302,7 @@ fn launch(
                 Arc::clone(&worker_session),
                 channel.into_stream(),
                 child,
-                settings_publisher,
+                settings.publisher_for_new_owner(),
             ) {
                 Ok((broker, mirrors)) => (Some(broker), Some(mirrors), None),
                 Err(owner) => {
