@@ -891,7 +891,7 @@ class PinnedReceiptTests(unittest.TestCase):
                 "interrupted_boot", "initial_boot", "same_data_reboot",
             )}
             flags = {"index_staged_before_cut": True, "package_bootstrap_recovered": True,
-                     "same_data_inventory_preserved": True, "login_used_recovered_package": True}
+                     "same_data_inventory_preserved": True, "login_used_system_package": True}
             flow = {"scope": "development_package_bootstrap_interrupt", "source": source,
                     "artifacts": pins, "passed": True, "release_accepted": False,
                     "boot_media": media, **flags}
@@ -899,8 +899,8 @@ class PinnedReceiptTests(unittest.TestCase):
                 dict(flow, private_path="not for the receipt"),
                 dict(flow, source="3" * 40),
                 dict(flow, same_data_inventory_preserved=1),
-                {key: value for key, value in flow.items() if key != "login_used_recovered_package"},
-                dict(flow, login_used_recovered_package=False),
+                {key: value for key, value in flow.items() if key != "login_used_system_package"},
+                dict(flow, login_used_system_package=False),
                 dict(flow, boot_media={"initial_boot": ["system", "data"]}),
                 dict(flow, boot_media={**media, "same_data_reboot": ["file"]}),
             )
@@ -913,13 +913,13 @@ class PinnedReceiptTests(unittest.TestCase):
                          include_home=True, package_bootstrap_interrupt=True)
 
             legacy_build = {key: value for key, value in build.items() if key != "package_login_witness"}
-            legacy_flow = {key: value for key, value in flow.items() if key != "login_used_recovered_package"}
+            legacy_flow = {key: value for key, value in flow.items() if key != "login_used_system_package"}
             legacy_path = path / "legacy"
             legacy_path.mkdir()
             begin(legacy_path, source, "2" * 40, 121, 1)
             legacy = complete(legacy_path, 121, 1, "success", legacy_build,
                               {"package-interrupt": legacy_flow}, pins, package_bootstrap_interrupt=True)
-            self.assertNotIn("login_used_recovered_package", legacy["package_bootstrap_interrupt"])
+            self.assertNotIn("login_used_system_package", legacy["package_bootstrap_interrupt"])
             receipt = complete(path, 121, 1, "success", build, {"package-interrupt": flow}, pins,
                                package_bootstrap_interrupt=True)
             self.assertNotIn("extra", receipt)

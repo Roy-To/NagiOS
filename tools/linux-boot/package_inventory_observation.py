@@ -1,4 +1,9 @@
-"""Verify installed package evidence from a stopped development guest's Data copy."""
+"""Verify package evidence from a stopped development guest's System and Data.
+
+PID 1 runs the built-in apps from System. Their evidence is the signed package
+in the System image and the line PID 1 logs for each package it admits. Only an
+app installed on Data, such as the SDK sample, is read from the package store.
+"""
 
 import hashlib
 import json
@@ -21,6 +26,13 @@ RECEIPT_FIELDS = {
 DIGEST = re.compile("[0-9a-f]{64}")
 BOOTSTRAP_STAGE = ".package-index-bootstrap.tmp"
 BOOTSTRAP_PAYLOAD = b"NGPKIDX1\x00"
+INDEX_NAME = "package-digest-index.v1"
+ADMITTED = "nagi-init: System package admitted "
+# The package owner never issues 0 or u64::MAX.
+GENERATIONS = range(1, 2**64 - 1)
+ADMITTED_LINE = re.compile(
+    re.escape(ADMITTED) + r"(\S+) ([1-9][0-9]{0,19}) ([0-9a-f]{64}) ([0-9a-f]{64})"
+)
 
 
 def seed_bootstrap_residue(data):
@@ -63,10 +75,40 @@ def seed_bootstrap_residue(data):
         raise DataError("could not stage the exact package bootstrap bytes")
 
 
-def package_receipt(stdout, identifier, package, public_key_digest):
+def empty_index():
+    """The first index PID 1 publishes: its magic, a zero count and a checksum."""
+    header = b"NGPKIDX1" + bytes(4)
+    return header + hashlib.sha256(header).digest()
+
+
+def admitted_packages(lines):
+    """Read the System packages PID 1 admitted in one boot, by identifier."""
+    admitted = {}
+    for line in lines:
+        line = line.strip()
+        if not line.startswith(ADMITTED):
+            continue
+        match = ADMITTED_LINE.fullmatch(line)
+        if match is None or match[1] in admitted or int(match[2]) not in GENERATIONS:
+            raise DataError("PID 1 did not log one exact line for each System package")
+        admitted[match[1]] = {
+            "generation": int(match[2]),
+            "signed_package_sha256": match[3], "executable_sha256": match[4],
+        }
+    return admitted
+
+
+def package_receipt(stdout, identifier, package, public_key_digest, admitted=None):
+    """Check a receipt. A System package takes its generation from `admitted`."""
     fields = dict(line.split("=", 1) for line in stdout.splitlines())
-    if set(fields) != RECEIPT_FIELDS or len(stdout.splitlines()) != len(RECEIPT_FIELDS):
+    expected = RECEIPT_FIELDS if admitted is None else RECEIPT_FIELDS - {"generation"}
+    if set(fields) != expected or len(stdout.splitlines()) != len(expected):
         raise ValueError("unexpected installed package receipt fields")
+    if admitted is not None:
+        if any(fields[name] != admitted[name]
+               for name in ("signed_package_sha256", "executable_sha256")):
+            raise ValueError("the package PID 1 admitted differs from the System package")
+        fields["generation"] = str(admitted["generation"])
     observed_identifier = json.loads(fields["identifier"])
     version = json.loads(fields["version"])
     generation = int(fields["generation"])
@@ -74,7 +116,7 @@ def package_receipt(stdout, identifier, package, public_key_digest):
     package_digest = hashlib.sha256(package).hexdigest()
     if (
         observed_identifier != identifier or not isinstance(version, str) or not version
-        or generation < 1 or not 0 < executable_size < len(package)
+        or generation not in GENERATIONS or not 0 < executable_size < len(package)
         or int(fields["signed_package_bytes"]) != len(package)
         or fields["signed_package_sha256"] != package_digest
         or not DIGEST.fullmatch(fields["executable_sha256"])
@@ -101,10 +143,8 @@ def require_guest_package_store(image):
 
 def require_unpublished_bootstrap_index(data):
     """Validate stopped Data after interruption before publishing the first index."""
-    # The production empty index contains its magic, a zero count, and the
-    # SHA-256 checksum of that header. A fixture's partial header is not enough.
-    header = b"NGPKIDX1" + bytes(4)
-    expected = header + hashlib.sha256(header).digest()
+    # A fixture's partial header is not enough.
+    expected = empty_index()
 
     def verify_metadata(image):
         require_guest_package_store(image)
@@ -129,10 +169,15 @@ def require_unpublished_bootstrap_index(data):
                 raise DataError("first-index staging does not contain the synced empty index")
 
 
-def read_installed_inventory(data, system, public_key, receipt_tool, *,
+def read_installed_inventory(data, system, public_key, receipt_tool, lines, *,
                              include_home=False, require_bootstrap_recovery=False,
                              include_sdk_sample=False, expected_data_identity=None):
-    """Use the normal signed-store reader on extracted Data, for fixed built-ins."""
+    """Match each package of one stopped boot to System, its log and Data.
+
+    Only for a run that started with fresh Data. Data from a System that still
+    installed the built-in packages keeps those copies for a rollback, so this
+    check refuses it; package_trust.rs covers that case on the Host.
+    """
     with public_key.open("rb") as stream:
         key = stream.read(33)
     if len(key) != 32:
@@ -164,7 +209,15 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
             or set(recorded_packages) != {f"{app}.xapp" for app, _ in packages}
         ):
             raise DataError("build manifest differs from the fixed System package set")
+        admitted = admitted_packages(lines)
+        if set(admitted) != {identifier for app, identifier in packages if app != SDK_SAMPLE_PACKAGE}:
+            raise DataError("PID 1 did not admit exactly the fixed System packages")
+        if not include_sdk_sample and (
+            (store / INDEX_NAME).read_bytes() != empty_index() or any(store.glob("package-*.xapp"))
+        ):
+            raise DataError("a run with fresh Data must not install the built-in packages on it")
         for app, identifier in packages:
+            installed = app == SDK_SAMPLE_PACKAGE
             try:
                 package = subprocess.run(
                     ["debugfs", "-R", f"cat /{app}.xapp", str(system)],
@@ -172,14 +225,23 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
                 ).stdout
                 if not package:
                     raise DataError(f"the fixed System package is absent: {identifier}")
-                receipt = subprocess.run(
-                    [str(receipt_tool), str(store), str(store.stat().st_uid), str(public_key),
-                     identifier, str(len(packages))],
-                    check=True, capture_output=True, text=True, encoding="utf-8", timeout=20,
-                ).stdout
+                with tempfile.TemporaryDirectory(prefix="minagi-system-package-") as scratch:
+                    file = Path(scratch) / f"{app}.xapp"
+                    file.write_bytes(package)
+                    # The sample is the only package on Data.
+                    arguments = (
+                        [str(store), str(store.stat().st_uid), str(public_key), identifier, "1"]
+                        if installed else ["--system-package", str(file), str(public_key), identifier]
+                    )
+                    receipt = subprocess.run(
+                        [str(receipt_tool), *arguments],
+                        check=True, capture_output=True, text=True, encoding="utf-8", timeout=20,
+                    ).stdout
             except (subprocess.SubprocessError, UnicodeError) as error:
                 raise DataError(f"could not read the fixed package inventory: {identifier}") from error
-            observation = package_receipt(receipt, identifier, package, key_digest)
+            observation = package_receipt(
+                receipt, identifier, package, key_digest, None if installed else admitted[identifier],
+            )
             if recorded_packages is not None:
                 expected = {field: observation[field]
                             for field in ("signed_package_sha256", "executable_sha256")}
