@@ -22,13 +22,8 @@ impl Observation {
         }
     }
 
-    pub(super) fn line(
-        self,
-        service: &str,
-        catalog_generation: u64,
-        launch_generation: u64,
-    ) -> impl fmt::Display + '_ {
-        let event = match self {
+    const fn event(self) -> &'static str {
+        match self {
             Self::Starting => "starting",
             Self::Ready => "ready",
             Self::Stopped => "stopped",
@@ -37,13 +32,51 @@ impl Observation {
             Self::Quarantined => "quarantined",
             Self::Retired => "retired",
             Self::RetirementUnresolved => "retirement_unresolved",
-        };
+        }
+    }
+
+    pub(super) fn line(
+        self,
+        service: &str,
+        catalog_generation: u64,
+        launch_generation: u64,
+    ) -> impl fmt::Display + '_ {
         Line {
             service,
             catalog_generation,
             launch_generation,
-            event,
+            event: self.event(),
         }
+    }
+}
+
+/// How one desktop app launch ended. PID 1 ends an app with SIGKILL itself, so
+/// that signal alone does not say that the app failed. The line names no app.
+pub(super) fn app_exit_line(
+    launch: u64,
+    code: Option<i32>,
+    signal: Option<i32>,
+) -> impl fmt::Display {
+    const SIGKILL: i32 = 9;
+    let event = match (code, signal) {
+        (None, Some(SIGKILL)) => "killed",
+        _ => Observation::from_exit(code, signal).event(),
+    };
+    AppExitLine { launch, event }
+}
+
+struct AppExitLine {
+    launch: u64,
+    event: &'static str,
+}
+
+impl fmt::Display for AppExitLine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "nagi-init: release app launch={} exit={}",
+            self.launch, self.event
+        )
     }
 }
 
@@ -87,6 +120,23 @@ mod tests {
             Observation::from_exit(Some(0), Some(9)),
             Observation::ExitUnknown
         );
+    }
+
+    #[test]
+    fn an_app_ended_by_pid1_is_not_called_a_crash() {
+        for (code, signal, label) in [
+            (Some(0), None, "stopped"),
+            (Some(127), None, "crashed"),
+            (None, Some(6), "crashed"),
+            (None, Some(11), "crashed"),
+            (None, Some(9), "killed"),
+            (None, None, "exit_unknown"),
+        ] {
+            assert_eq!(
+                super::app_exit_line(7, code, signal).to_string(),
+                format!("nagi-init: release app launch=7 exit={label}")
+            );
+        }
     }
 
     #[test]

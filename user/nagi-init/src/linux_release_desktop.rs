@@ -2161,6 +2161,16 @@ fn launch(
         if !display_cleared {
             display_cleared = clear_surface_view(console).is_ok();
         }
+        if let Ok(Some(status)) = &retired {
+            super::log_pid1_stderr(format_args!(
+                "{}",
+                super::linux_service_lifecycle_log::app_exit_line(
+                    placement_id,
+                    status.exit_code,
+                    status.signal,
+                )
+            ));
+        }
         if !display_cleared {
             return Err(AppLaunchError::DisplayUnavailable);
         }
