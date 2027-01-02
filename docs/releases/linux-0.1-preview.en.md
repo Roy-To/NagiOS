@@ -101,7 +101,8 @@ All ten runs met the [five-second target](../product-decisions/DEC-116-performan
 The median was **1.646 seconds**, including the fifth cold boot, an outlier
 at 2.095 seconds. For the **0.1 release** we did not measure the time from
 power-on to the login screen, from a key press to a display update, or the
-launch time of each app. We plan to measure all three in 0.1.1.
+launch time of each app. We measured all three in 0.1.1 and published the
+results in the [v0.1.1 release notes](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1).
 
 ## Known limitations
 
@@ -120,7 +121,7 @@ launch time of each app. We plan to measure all three in 0.1.1.
   to the unlock screen after signing back in, closing Settings and signing
   out a second time. The issue did not recur in the next test of that
   candidate, in three diagnostic runs or in the acceptance test on `712d904b`.
-  The cause is unknown. We plan to investigate in 0.1.1.
+  It did not recur in the 0.1.1 checks either, and the cause is still unknown.
   The SHA-256 prefixes are `b7f14e09` for the serial log and `bdf42938` for
   the first diagnostic report.
 - The 9bab2b47 development run has serial PASS records for WS-10 steps 6–8

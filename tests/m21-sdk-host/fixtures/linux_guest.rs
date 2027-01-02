@@ -9,6 +9,9 @@ fn main() -> io::Result<()> {
     stream.write_all(&HELLO_APP_ID.0.to_le_bytes())?;
     let mut acknowledgment = [0];
     stream.read_exact(&mut acknowledgment)?;
+    if acknowledgment == [29] {
+        std::process::exit(29);
+    }
     if acknowledgment != [0] {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

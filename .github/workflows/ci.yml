@@ -155,6 +155,7 @@ jobs:
           python3 -m unittest discover -s tools/linux-boot -p 'test_live_serial.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_run_dev_image.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_calendar_l10_acceptance.py' -v
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_e4_media_output.py' -v
       - name: Linux System A/B acceptance helper tests (host-only)
         run: |
           command -v openssl
@@ -186,7 +187,7 @@ jobs:
           # These exact cases require real clone3, root-owned markers, or privileged mounts.
           # The next required step runs every listed case in a diskless guest.
           mapfile -t guest_only < <(python3 -c 'import json; from pathlib import Path; print(*json.loads(Path("tools/linux-boot/live_pid1_ci_tests.json").read_text()), sep=chr(10))')
-          test "${#guest_only[@]}" -eq 35
+          test "${#guest_only[@]}" -eq 36
           host_args=(--exact)
           for test_name in "${guest_only[@]}"; do host_args+=(--skip "$test_name"); done
           # The dedicated root verifier step below runs these exact cases.

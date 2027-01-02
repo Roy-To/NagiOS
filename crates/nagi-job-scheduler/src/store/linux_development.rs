@@ -7,7 +7,8 @@ use super::{
 use crate::authorization::{CallerRef, JobAuthorization};
 use crate::diagnostics::JobDiagnosticSink;
 use crate::model::{
-    decode_job_record, encode_job_record, JobId, JobRecord, JobRequest, JobState, TimestampMillis,
+    decode_persisted_job_record, encode_job_record, JobId, JobRecord, JobRequest, JobState,
+    TimestampMillis,
 };
 use crate::scheduler::{
     ClockUnavailable, DispatchResult, EnqueueResult, FallibleClock, JobProviderRegistry, Scheduler,
@@ -750,10 +751,11 @@ fn memory_from_payload(payload: &SnapshotPayload) -> Result<StoreInner, Developm
     let mut inner = StoreInner::default();
     let mut previous_id: Option<JobId> = None;
     for encoded in &payload.records {
-        let record =
-            decode_job_record(encoded.as_bytes()).map_err(|_| DevelopmentOpenError::Corrupt)?;
-        if encode_job_record(&record).map_err(|_| DevelopmentOpenError::Corrupt)?
-            != encoded.as_bytes()
+        let (record, dropped_legacy_progress) = decode_persisted_job_record(encoded.as_bytes())
+            .map_err(|_| DevelopmentOpenError::Corrupt)?;
+        if !dropped_legacy_progress
+            && encode_job_record(&record).map_err(|_| DevelopmentOpenError::Corrupt)?
+                != encoded.as_bytes()
         {
             return Err(DevelopmentOpenError::Corrupt);
         }
@@ -810,11 +812,9 @@ fn has_unresolved_execution(inner: &StoreInner) -> bool {
     inner.records.values().any(|record| {
         matches!(
             record.state(),
-            JobState::Running
-                | JobState::CancelRequested
-                | JobState::PauseRequested
-                | JobState::Interrupted
-        )
+            JobState::Running | JobState::CancelRequested | JobState::PauseRequested
+        ) || (matches!(record.state(), JobState::Interrupted)
+            && !record.pre_execution_authorization_unavailable())
     })
 }
 
@@ -1032,13 +1032,13 @@ mod tests {
     use crate::authorization::{
         AuthorizationError, CallerRef, JobAction, JobOwner, OwnerProfileRef, PrincipalRef,
     };
-    use crate::diagnostics::NoopJobDiagnosticSink;
+    use crate::diagnostics::{NoopJobDiagnosticSink, ProgressSummary};
     use crate::model::{
-        DependencyFailurePolicy, DependencyRef, HandlerRef, IdempotencyKey, JobFailureCode,
-        OpaqueRef, RecoveryPolicy,
+        decode_job_record, DependencyFailurePolicy, DependencyRef, HandlerRef, IdempotencyKey,
+        JobFailureCode, OpaqueRef, ProgressCode, RecoveryPolicy,
     };
     use crate::scheduler::{HandlerContext, HandlerOutcome, JobHandler};
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet, VecDeque};
     use std::sync::atomic::AtomicU64;
 
     static TEST_DIRECTORY_ID: AtomicU64 = AtomicU64::new(1);
@@ -1239,6 +1239,81 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_migrates_legacy_invalid_progress_and_preserves_other_records() {
+        let directory = TestDirectory::new();
+        let store = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        let legacy = insert_one(&store, "job-legacy-progress", "legacy-progress");
+        let healthy = insert_one(&store, "job-valid-progress", "valid-progress");
+        let mut healthy_with_progress = healthy.clone();
+        healthy_with_progress.set_progress(
+            ProgressSummary::new(ProgressCode::new("phase").unwrap(), 2, Some(3)).unwrap(),
+            TimestampMillis(1_001),
+        );
+        let healthy = store
+            .compare_and_swap(healthy.id(), healthy.revision(), healthy_with_progress)
+            .unwrap();
+        drop(store);
+
+        let snapshot_path = directory.0.join(SNAPSHOT_NAME);
+        let snapshot_bytes = fs::read(&snapshot_path).unwrap();
+        let mut envelope: SnapshotEnvelope = serde_json::from_slice(&snapshot_bytes).unwrap();
+        let legacy_index = envelope
+            .payload
+            .records
+            .iter()
+            .position(|encoded| {
+                serde_json::from_str::<serde_json::Value>(encoded).unwrap()["id"]
+                    == legacy.id().as_str()
+            })
+            .unwrap();
+        let old_record = &envelope.payload.records[legacy_index];
+        let old_encoded_progress = old_record.replace(
+            "\"progress\":null",
+            "\"progress\":{\"code\":\"phase\",\"completed\":11,\"total\":10}",
+        );
+        assert_ne!(old_encoded_progress, *old_record);
+        envelope.payload.records[legacy_index] = old_encoded_progress;
+        fs::write(&snapshot_path, encode_snapshot(&envelope.payload).unwrap()).unwrap();
+
+        let reopened = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        let restored_legacy = reopened.get(legacy.id()).unwrap().unwrap();
+        assert_eq!(restored_legacy.progress(), None);
+        assert_eq!(restored_legacy.owner(), legacy.owner());
+        assert_eq!(restored_legacy.state(), legacy.state());
+        assert_eq!(restored_legacy.attempt_count(), legacy.attempt_count());
+        assert_eq!(reopened.get(healthy.id()).unwrap(), Some(healthy.clone()));
+
+        let resaved = reopened
+            .compare_and_swap(legacy.id(), restored_legacy.revision(), restored_legacy)
+            .unwrap();
+        drop(reopened);
+        let persisted: SnapshotEnvelope =
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+        let persisted_legacy = persisted
+            .payload
+            .records
+            .iter()
+            .map(|encoded| decode_job_record(encoded.as_bytes()).unwrap())
+            .find(|record| record.id() == resaved.id())
+            .unwrap();
+        assert_eq!(persisted_legacy.progress(), None);
+        assert_eq!(persisted_legacy.revision(), resaved.revision());
+
+        let reopened_again = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        assert_eq!(reopened_again.get(legacy.id()).unwrap(), Some(resaved));
+        assert_eq!(reopened_again.get(healthy.id()).unwrap(), Some(healthy));
+    }
+
+    #[test]
     fn open_rejects_valid_unsupported_snapshot_version_without_overwriting_it() {
         let directory = TestDirectory::new();
         let store = open_store(
@@ -1377,6 +1452,60 @@ mod tests {
             FaultInjector::default(),
         ));
         assert_eq!(error, DevelopmentOpenError::RecoveryRequired);
+    }
+
+    #[test]
+    fn pre_execution_authorization_unavailable_reopens_same_data_without_fencing() {
+        let directory = TestDirectory::new();
+        let first_clock = stable_clock("00000000-0000-0000-0000-000000000001");
+        let store = open_store(&directory, first_clock);
+        let queued = insert_one(&store, "job-auth-unavailable", "auth-unavailable-key");
+        let mut blocked = queued.clone();
+        blocked
+            .set_state(JobState::Interrupted, TimestampMillis(1_001))
+            .unwrap();
+        blocked.mark_pre_execution_authorization_unavailable();
+        store
+            .compare_and_swap(queued.id(), queued.revision(), blocked)
+            .unwrap();
+        drop(store);
+
+        let reopened = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000002"),
+        );
+        let saved = reopened.get(queued.id()).unwrap().unwrap();
+        assert_eq!(saved.state(), &JobState::Interrupted);
+        assert!(saved.pre_execution_authorization_unavailable());
+        assert!(!reopened.has_unresolved_execution().unwrap());
+    }
+
+    #[test]
+    fn ordinary_interrupted_record_still_fences_reopen() {
+        let directory = TestDirectory::new();
+        let store = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        let queued = insert_one(&store, "job-interrupted", "interrupted-key");
+        let mut interrupted = queued.clone();
+        interrupted
+            .set_state(JobState::Interrupted, TimestampMillis(1_001))
+            .unwrap();
+        store
+            .compare_and_swap(queued.id(), queued.revision(), interrupted)
+            .unwrap();
+        drop(store);
+
+        assert_eq!(
+            open_error(SnapshotJobStore::open_with_clock(
+                &directory.0,
+                stable_clock("00000000-0000-0000-0000-000000000002"),
+                DEFAULT_MAX_SNAPSHOT_BYTES,
+                FaultInjector::default(),
+            )),
+            DevelopmentOpenError::RecoveryRequired
+        );
     }
 
     #[test]
@@ -1689,6 +1818,8 @@ mod tests {
     #[derive(Default)]
     struct TestAuthority {
         denied_profile: Option<OwnerProfileRef>,
+        handler_authorization_unavailable: bool,
+        unavailable_handler_names: Mutex<BTreeSet<String>>,
     }
 
     impl JobAuthorization for TestAuthority {
@@ -1722,8 +1853,17 @@ mod tests {
         fn authorize_handler(
             &self,
             owner: &JobOwner,
-            _handler: &HandlerRef,
+            handler: &HandlerRef,
         ) -> Result<(), AuthorizationError> {
+            if self.handler_authorization_unavailable
+                || self
+                    .unavailable_handler_names
+                    .lock()
+                    .map_err(|_| AuthorizationError::unavailable())?
+                    .contains(handler.name().as_str())
+            {
+                return Err(AuthorizationError::unavailable());
+            }
             if self
                 .denied_profile
                 .as_ref()
@@ -1742,6 +1882,26 @@ mod tests {
     impl JobHandler for CountingHandler {
         fn handler_ref(&self) -> HandlerRef {
             handler()
+        }
+
+        fn recovery_policy(&self, _record: &JobRecord) -> RecoveryPolicy {
+            RecoveryPolicy::NonIdempotent
+        }
+
+        fn execute(&self, _context: &mut HandlerContext) -> HandlerOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            HandlerOutcome::Succeeded
+        }
+    }
+
+    struct NamedCountingHandler {
+        handler: HandlerRef,
+        calls: AtomicU64,
+    }
+
+    impl JobHandler for NamedCountingHandler {
+        fn handler_ref(&self) -> HandlerRef {
+            self.handler.clone()
         }
 
         fn recovery_policy(&self, _record: &JobRecord) -> RecoveryPolicy {
@@ -2033,6 +2193,7 @@ mod tests {
 
         let reopened = open(TestAuthority {
             denied_profile: Some(revoked_profile),
+            ..TestAuthority::default()
         });
         let mut denied = Vec::new();
         for _ in 0..3 {
@@ -2083,6 +2244,178 @@ mod tests {
         }
         assert_eq!(readback.dispatch_one().unwrap(), DispatchResult::Idle);
         assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pre_execution_authorization_unavailable_reopens_runtime_and_resumes() {
+        let directory = TestDirectory::new();
+        let worker = Arc::new(CountingHandler {
+            calls: AtomicU64::new(0),
+        });
+        let open = |authority, boot_id| {
+            let providers = Arc::new(JobProviderRegistry::new());
+            providers.register(worker.clone()).unwrap();
+            LinuxDevelopmentRuntime::open_with_components(
+                &directory.0,
+                stable_clock(boot_id),
+                Arc::new(authority),
+                Arc::new(NoopJobDiagnosticSink),
+                providers,
+                SchedulerConfig::default(),
+                false,
+            )
+            .unwrap()
+        };
+        let caller =
+            CallerRef::from_authenticated_adapter(PrincipalRef::new("user.test").unwrap(), None);
+        let request = || {
+            JobRequest::new(handler())
+                .with_idempotency_key(IdempotencyKey::new("pre-effect-reopen").unwrap())
+        };
+        let runtime = open(
+            TestAuthority {
+                handler_authorization_unavailable: true,
+                ..TestAuthority::default()
+            },
+            "00000000-0000-0000-0000-000000000001",
+        );
+        let queued = runtime
+            .enqueue_idempotent(&caller, request())
+            .unwrap()
+            .record;
+        assert!(matches!(
+            runtime.dispatch_one(),
+            Err(SchedulerError::Authorization(error))
+                if error.code() == crate::authorization::AuthorizationErrorCode::Unavailable
+        ));
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+        let interrupted = runtime.store().get(queued.id()).unwrap().unwrap();
+        assert_eq!(interrupted.state(), &JobState::Interrupted);
+        assert!(interrupted.pre_execution_authorization_unavailable());
+        assert_eq!(interrupted.attempt_count(), 0);
+        drop(runtime);
+
+        let reopened = open(
+            TestAuthority::default(),
+            "00000000-0000-0000-0000-000000000002",
+        );
+        let persisted = reopened.store().get(queued.id()).unwrap().unwrap();
+        assert_eq!(persisted.state(), &JobState::Interrupted);
+        assert!(persisted.pre_execution_authorization_unavailable());
+        let DispatchResult::Completed(completed) = reopened.dispatch_one().unwrap() else {
+            panic!("the marked pre-effect record should resume after authorization returns");
+        };
+        assert_eq!(completed.id(), queued.id());
+        assert_eq!(completed.state(), &JobState::Succeeded);
+        assert!(!completed.pre_execution_authorization_unavailable());
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unavailable_authorization_after_reopen_does_not_starve_later_work() {
+        let directory = TestDirectory::new();
+        let blocked_handler_ref = HandlerRef::new(
+            OpaqueRef::new("provider.test").unwrap(),
+            OpaqueRef::new("reopen-blocked").unwrap(),
+            1,
+        )
+        .unwrap();
+        let later_handler_ref = HandlerRef::new(
+            OpaqueRef::new("provider.test").unwrap(),
+            OpaqueRef::new("reopen-later").unwrap(),
+            1,
+        )
+        .unwrap();
+        let blocked_provider = Arc::new(NamedCountingHandler {
+            handler: blocked_handler_ref.clone(),
+            calls: AtomicU64::new(0),
+        });
+        let later_provider = Arc::new(NamedCountingHandler {
+            handler: later_handler_ref.clone(),
+            calls: AtomicU64::new(0),
+        });
+        let authority = Arc::new(TestAuthority::default());
+        let caller = CallerRef::from_authenticated_adapter(
+            PrincipalRef::new("user.test").unwrap(),
+            Some(OwnerProfileRef::new("profile.test").unwrap()),
+        );
+        let open = |boot_id| {
+            let providers = Arc::new(JobProviderRegistry::new());
+            providers.register(blocked_provider.clone()).unwrap();
+            providers.register(later_provider.clone()).unwrap();
+            LinuxDevelopmentRuntime::open_with_components(
+                &directory.0,
+                stable_clock(boot_id),
+                authority.clone(),
+                Arc::new(NoopJobDiagnosticSink),
+                providers,
+                SchedulerConfig::default(),
+                false,
+            )
+            .unwrap()
+        };
+
+        let runtime = open("00000000-0000-0000-0000-000000000001");
+        let blocked = runtime
+            .enqueue_idempotent(
+                &caller,
+                JobRequest::new(blocked_handler_ref.clone())
+                    .with_idempotency_key(IdempotencyKey::new("reopen-blocked-key").unwrap()),
+            )
+            .unwrap()
+            .record;
+        let later = runtime
+            .enqueue_idempotent(
+                &caller,
+                JobRequest::new(later_handler_ref)
+                    .with_idempotency_key(IdempotencyKey::new("reopen-later-key").unwrap()),
+            )
+            .unwrap()
+            .record;
+        authority
+            .unavailable_handler_names
+            .lock()
+            .unwrap()
+            .insert(blocked_handler_ref.name().as_str().to_owned());
+
+        assert!(matches!(
+            runtime.dispatch_one(),
+            Err(SchedulerError::Authorization(error))
+                if error.code() == crate::authorization::AuthorizationErrorCode::Unavailable
+        ));
+        let blocked_record = runtime.store().get(blocked.id()).unwrap().unwrap();
+        assert_eq!(blocked_record.state(), &JobState::Interrupted);
+        assert!(blocked_record.pre_execution_authorization_unavailable());
+        assert_eq!(blocked_provider.calls.load(Ordering::SeqCst), 0);
+        drop(runtime);
+
+        let reopened = open("00000000-0000-0000-0000-000000000002");
+        let DispatchResult::Completed(later_completed) = reopened.dispatch_one().unwrap() else {
+            panic!("later authorized work should proceed while the first handler is unavailable");
+        };
+        assert_eq!(later_completed.id(), later.id());
+        assert_eq!(later_completed.state(), &JobState::Succeeded);
+        let blocked_record = reopened.store().get(blocked.id()).unwrap().unwrap();
+        assert_eq!(blocked_record.state(), &JobState::Interrupted);
+        assert!(blocked_record.pre_execution_authorization_unavailable());
+        assert_eq!(blocked_provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(later_provider.calls.load(Ordering::SeqCst), 1);
+        drop(reopened);
+
+        authority
+            .unavailable_handler_names
+            .lock()
+            .unwrap()
+            .remove(blocked_handler_ref.name().as_str());
+        let resumed = open("00000000-0000-0000-0000-000000000003");
+        let DispatchResult::Completed(blocked_completed) = resumed.dispatch_one().unwrap() else {
+            panic!("the pre-effect record should resume after authorization returns");
+        };
+        assert_eq!(blocked_completed.id(), blocked.id());
+        assert_eq!(blocked_completed.state(), &JobState::Succeeded);
+        assert!(!blocked_completed.pre_execution_authorization_unavailable());
+        assert_eq!(blocked_provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(later_provider.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

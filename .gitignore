@@ -25,6 +25,10 @@
 /.nagi-*
 /rustup-init.exe
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Local editor and OS files
 .DS_Store
 Thumbs.db

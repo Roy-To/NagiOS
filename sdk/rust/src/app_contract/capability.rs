@@ -32,8 +32,11 @@ pub fn resolve_capabilities(
     app_id: AppId,
     requested: &[CapabilityRequest<'_>],
 ) -> Result<CapabilityDecision, AppError> {
-    if requested.iter().any(|request| {
-        !valid_capability_id(request.id)
+    if requested.iter().enumerate().any(|(index, request)| {
+        requested[..index]
+            .iter()
+            .any(|previous| previous.id == request.id)
+            || !valid_capability_id(request.id)
             || request
                 .purpose_key
                 .is_some_and(|key| !super::manifest::valid_symbol(key))
@@ -85,6 +88,39 @@ mod tests {
         ) -> Result<CapabilityDecision, AppError> {
             Ok(self.0)
         }
+    }
+
+    struct CountingResolver(usize);
+
+    impl CapabilityResolver for CountingResolver {
+        fn resolve(
+            &mut self,
+            _app_id: AppId,
+            _requested: &[CapabilityRequest<'_>],
+        ) -> Result<CapabilityDecision, AppError> {
+            self.0 += 1;
+            Ok(CapabilityDecision::Resolved)
+        }
+    }
+
+    #[test]
+    fn duplicate_capability_requests_are_rejected_before_policy_resolution() {
+        let requests = [
+            CapabilityRequest {
+                id: "storage.read",
+                purpose_key: Some("files.read_purpose"),
+            },
+            CapabilityRequest {
+                id: "storage.read",
+                purpose_key: Some("notes.read_purpose"),
+            },
+        ];
+        let mut resolver = CountingResolver(0);
+        assert_eq!(
+            resolve_capabilities(&mut resolver, AppId(42), &requests),
+            Err(AppError::new(ErrorCode::InvalidManifest))
+        );
+        assert_eq!(resolver.0, 0, "invalid requests must not reach policy");
     }
 
     #[test]

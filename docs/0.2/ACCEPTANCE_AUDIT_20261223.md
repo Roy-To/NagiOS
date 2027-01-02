@@ -1,4 +1,4 @@
-# 0.2 受入対応表の全体点検（2026-12-23、12-24・12-26・12-29 に見直し）
+# 0.2 受入対応表の全体点検（2026-12-23、12-24・12-26・12-29 に見直し。2027-01-02 は M02.05・M09.05 を追補）
 
 状態: 点検メモ。マイルストーンの PASS を決めるものではありません。
 
@@ -39,6 +39,7 @@
 | 記号 | 実行 | コミット | 結果 | 主な中身 |
 | --- | --- | --- | --- | --- |
 | CI | [Nagi CI の ubuntu-host](https://github.com/Roy-To/NagiOS/actions/runs/51514099566/job/159202271785) | 7ba7d76 | 成功 | workspace 全体（`tools/nagi-cli`・`crates/nagi-i18n`・`crates/nagi-job-scheduler`・`user/nagi-history`・`user/nagi-ui` など）、`tools/legal`（32 件）、`tools/nagi-installer`（36 件）、`apps/nagi-files`、`user/nagi-notes`、`crates/nagi-search-core`、`crates/nagi-desktop-surface-contract`（24 件）、`./nagi dev verify`（登録 32 件、状態ファイル 25 件） |
+| CI2 | [Nagi CI の ubuntu-host](https://github.com/Roy-To/NagiOS/actions/runs/53149492526/job/164585260726) と [windows-launcher](https://github.com/Roy-To/NagiOS/actions/runs/53149492526/job/164585260650) | 472e02f0 | 成功 | fingerprint unit / CLI tests と `dev verify`（Ubuntu: 登録32件・state 25件）。Windows launcher の registered-state verification も成功。M02.05 の追補のみ |
 | ID | [Identity Session](https://github.com/Roy-To/NagiOS/actions/runs/51216002640) | 41c98df | 成功 | `crates/nagi-identity-session`（`tests/identity-session` を含む）。この後 `main` までこのクレートは変わっていない |
 | NT | [Notification core](https://github.com/Roy-To/NagiOS/actions/runs/51264300145) | 84a47ae | 成功 | `crates/nagi-notification-core` の 63 件（#1072 の 12 件、#1083 の 3 件を含む）。この後 `main` まで変わっていない |
 | HS | [Home Search host contracts](https://github.com/Roy-To/NagiOS/actions/runs/51514099667) | 7ba7d76 | 成功 | `user/nagi-home-search`（133 件）、`tests/first-party-integration`（35 件） |
@@ -64,19 +65,19 @@
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 76 |
-| 一部 | 108 |
+| ある | 77 |
+| 一部 | 107 |
 | ない | 18 |
 | 対象外 | 1 |
 | 合計 | 203 |
 
-「推測」と書いた項目は 8 件で、上の数に含まれます。「ある」のうち 38 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
+「推測」と書いた項目は 8 件で、上の数に含まれます。「ある」のうち 39 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表の「残りの作業」に「なし（Host のみ）」と書いた行）。
 
 12/24 の版から、12/26 の固定 `main` で実行できる Host 上の条件がそろった8項目を「ある」に上げました。M06.05、M17.02、M17.03、M17.05、M19.06、M24.06、M25.01、M26.06です。`1c31c59` 以降の PR では、M05.03、M05.04、M09.04、M12.02、M15.08、M17.04、M20.01、M20.04、M23.04の9項目を追加で「ある」にしました。M11.05は版付き変更通知の単体契約と試験が入ったため「一部」、M12.05は0.1.1の XAPP v1 互換対照はあるが0.1形式からの移行がないため「ない」のままです。AI・Home・Settingsの製品接続、target での再起動、負荷、実機描画を求める行は、Host 試験が増えても「一部」のままです。
 
 12/27 の追補で、別プロセスの Ubuntu Host 証拠がそろった M20.03 を「一部」に更新しました。12/28 の追補で、版表と既知の制限の文書がそろった M29.02 と M29.03 を「ある」に更新しました。12/29 の追補では、代表部品の参照試験とアクセシビリティ情報を確認した M07.01 と M07.04 を「ある」にしました。同日の開発ゲストで確認した M14.08 にも実行記録を追加しました。M11.05 は変更通知の製品側の接続を追記し、M11.06 は共通の保存経路と一部の利用を確認したため「一部」に更新しました。
 
-「ある」の 76 件のうち、M00.04 は承認の文書、M29.02 と M29.03 は 0.2 向けの文書、M29.06 は承認済みの機器対応方針とリリース条件で確認しました。残りの 72 件は、根拠の試験を実行して通った記録があります。そのうち 54 件はリンクのある実行（CI と起動試験）で、18 件（M03.01、12/26 の Host 点検17項目）は固定 `main` の点検実行 L/H または 12/24 の手元実行だけです。
+「ある」の 77 件のうち、M00.04 は承認の文書、M29.02 と M29.03 は 0.2 向けの文書、M29.06 は承認済みの機器対応方針とリリース条件で確認しました。残りの 73 件は、根拠の試験を実行して通った記録があります。そのうち 55 件はリンクのある実行（CI と起動試験）で、18 件（M03.01、12/26 の Host 点検17項目）は固定 `main` の点検実行 L/H または 12/24 の手元実行だけです。
 
 大きく足りないところ:
 
@@ -121,7 +122,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M02.02 | ある | `source_revision_change_is_classified`、`feature_target_and_toolchain_changes_have_specific_classes`（実行: CI） | なし |
 | M02.03 | ある | `requested_missing_artifact_fails_closed`、`cli.rs` の `fingerprint_binary_and_library_dispatch_fail_closed_for_missing_artifacts`（実行: CI） | なし |
 | M02.04 | ある | `secret_like_environment_values_are_never_emitted`（実行: CI） | なし |
-| M02.05 | 一部 | `.github/workflows/0.2-host-integration.yml` に指紋の手順。`build-provenance/state.json` は BLOCKED のまま | 状態ファイルを今の実態に合わせ、共有 CI が登録を認識することを確かめる |
+| M02.05 | ある | fingerprint implementation と source-owner State は既に main に採用済み。採用 commit `bc7f8384e8` と、別の PR #34 merge commit `b4f42ec9` は区別する。main `472e02f0` の [Nagi CI `53149492526`（CI2）](https://github.com/Roy-To/NagiOS/actions/runs/53149492526) で fingerprint tests と共有登録検証が成功し、Ubuntu `dev verify` は登録32件・state 25件を検証、Windows launcher も state verification 成功。元の `build-provenance/state.json` は採用時の証拠として保持され、旧 BLOCKED は登録前の履歴 | なし（Host のみ）。Host foundation の範囲。release artifact から入力への追跡は M02.06 の残り。 |
 | M02.06 | 一部 | `release-kernel-provenance.yml`（カーネルの来歴証明） | カーネル以外（rootfs、アプリ、パッチ）を含め、公開物から入力まで辿る |
 
 ### M03 ライセンス / SBOM / リリース準拠
@@ -197,7 +198,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M09.02 | 一部 | `crates/nagi-abi` の `bootstrap_channel_syscall_numbers_and_layout_are_stable`（独自カーネル時代の ABI） | Linux 版の公開 ABI / IDL の版と差分を公開する |
 | M09.03 | 一部 | `crates/nagi-capability` の権限の試験（Host） | Linux 上で権限の弱化をリリースを止める試験として走らせる |
 | M09.04 | ある（Host のみ） | `tests/test_kernel_policy_boundary.py` が downstream patch 空、patch ファイル・patch コマンドなし、`CONFIG_NAGI_*` なし、fragment/full config 一致、required symbol 一致を検証し、検出器の負の対照と実ピン木 `tools/linux-boot/kernel-pins/linux-6.18.65` の清潔さを2/2で確かめる（実行: H） | なし（Host のみ） |
-| M09.05 | 一部 | `qemu-release-smoke.yml`（x86-64、v0.1.1 の資産）。`qemu-main-boot.yml`（#1099）が毎日 `main` のイメージを x86-64 の QEMU で起動している（B2） | 製品版の構成の PID 1 のイメージで同じ確認を続ける（今の起動試験の PID 1 は開発用の設定付き、5章） |
+| M09.05 | 一部 | `qemu-release-smoke.yml`（x86-64、v0.1.1 の資産）。`qemu-main-boot.yml` は `build_main_image.py` で PID 1 を `--release` ビルドする。`linux_dev_*` cfg 名も指定するが、`nagi-init/build.rs` が非 debug profile で `nagi_release_build` を設定し、開発専用コードは `not(nagi_release_build)` 条件下に限られる。直近の成功 run [53056933272](https://github.com/Roy-To/NagiOS/actions/runs/53056933272) は `fb180bc9` の記録で、照合対象 main `472e02f0` の起動証拠ではない | 照合対象 main `472e02f0` の QEMU 起動結果を確認する。workflow の設定や古い run から現 main の起動成功を推定しない |
 
 ### M10 システムサービスの IPC 契約
 

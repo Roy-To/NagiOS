@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use std::fmt;
 
 use crate::model::{HandlerRef, JobId, JobPriority};
@@ -57,7 +57,7 @@ impl JobOwner {
 
 /// Opaque principal identity mapped by the integration adapter to the
 /// capability-permissions contract.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct PrincipalRef(String);
 
@@ -73,8 +73,18 @@ impl PrincipalRef {
     }
 }
 
+impl<'de> Deserialize<'de> for PrincipalRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(de::Error::custom)
+    }
+}
+
 /// Optional user/profile namespace. It never grants access by itself.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct OwnerProfileRef(String);
 
@@ -87,6 +97,16 @@ impl OwnerProfileRef {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnerProfileRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(de::Error::custom)
     }
 }
 
@@ -194,4 +214,41 @@ fn validate_reference(value: &str, _label: &'static str) -> Result<(), Authoriza
         return Err(AuthorizationError::invalid_reference());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OwnerProfileRef, PrincipalRef};
+
+    #[test]
+    fn reference_deserialization_reuses_constructor_validation() {
+        let valid = format!("a{}", "b".repeat(127));
+        let encoded = serde_json::to_string(&valid).expect("encode valid reference");
+
+        let principal: PrincipalRef =
+            serde_json::from_str(&encoded).expect("128-byte principal is valid");
+        let profile: OwnerProfileRef =
+            serde_json::from_str(&encoded).expect("128-byte profile is valid");
+        assert_eq!(principal.as_str(), valid);
+        assert_eq!(profile.as_str(), valid);
+        assert_eq!(serde_json::to_string(&principal).unwrap(), encoded);
+        assert_eq!(serde_json::to_string(&profile).unwrap(), encoded);
+
+        for invalid in [
+            String::new(),
+            " leading-space".into(),
+            "é".into(),
+            "a".repeat(129),
+        ] {
+            let encoded = serde_json::to_string(&invalid).expect("encode invalid reference");
+            assert!(
+                serde_json::from_str::<PrincipalRef>(&encoded).is_err(),
+                "principal should reject {invalid:?}"
+            );
+            assert!(
+                serde_json::from_str::<OwnerProfileRef>(&encoded).is_err(),
+                "profile should reject {invalid:?}"
+            );
+        }
+    }
 }

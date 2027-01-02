@@ -836,6 +836,91 @@ class FilesManifestTests(unittest.TestCase):
 
 
 class ScenarioEvidenceTests(unittest.TestCase):
+    def test_full_start_refuses_replacement_data_before_host_disk_operations(self):
+        for replaced_after, expected_operations in enumerate((
+            (0, 0, 0), (1, 0, 0), (1, 1, 1),
+        ), start=1):
+            with (self.subTest(replaced_after=replaced_after),
+                  tempfile.TemporaryDirectory() as directory):
+                data = Path(directory) / "data.raw"
+                replacement = Path(directory) / "replacement.raw"
+                data.write_bytes(b"synthetic Data")
+                replacement.write_bytes(data.read_bytes())
+                scenario = Mock(steps=[], info={}, data=data, data_identity=data.stat())
+                scenario.verify_data_identity.side_effect = (
+                    lambda: scenarios.Scenario.verify_data_identity(scenario)
+                )
+                scenario.try_start.return_value = True
+                stop = scenario.boot.return_value.stop
+
+                def stop_guest():
+                    if stop.call_count == replaced_after:
+                        replacement.replace(data)
+
+                stop.side_effect = stop_guest
+                with (patch.object(scenarios, "fill_data", return_value=([], [])) as fill,
+                      patch.object(scenarios, "free_space", return_value=[]) as release,
+                      patch.object(scenarios, "free_blocks", side_effect=(0, 1)),
+                      patch.object(scenarios, "read_data", return_value=DataView()) as read):
+                    with self.assertRaisesRegex(scenarios.DataError, "original Data copy was replaced"):
+                        scenarios.data_full_start(scenario)
+                self.assertEqual((fill.call_count, release.call_count, read.call_count),
+                                 expected_operations)
+                self.assertEqual(scenario.boot.call_count, replaced_after)
+
+    def test_full_start_requires_zero_blocks_then_observed_free_space(self):
+        cases = (
+            ((1,), "Data did not reach zero free blocks", 1),
+            ((0, 0), "Data still has no free blocks after cleanup", 2),
+            ((0, 1), None, 3),
+        )
+        for blocks, error, expected_boots in cases:
+            with self.subTest(blocks=blocks):
+                scenario = Mock(steps=[], info={})
+                scenario.try_start.return_value = True
+                with (patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "free_blocks", side_effect=blocks),
+                      patch.object(scenarios, "read_data", return_value=DataView()) as readback):
+                    if error is None:
+                        checks = scenarios.data_full_start(scenario)
+                        self.assertTrue(checks["starts with Data full"])
+                        self.assertTrue(checks["starts again after space is freed"])
+                        self.assertEqual(scenario.info["Data free blocks after cleanup"], 1)
+                        self.assertEqual(readback.call_args_list, [call(scenario.data)] * 2)
+                    else:
+                        with self.assertRaisesRegex(scenarios.DataError, error):
+                            scenarios.data_full_start(scenario)
+                        readback.assert_not_called()
+                self.assertEqual(scenario.boot.call_count, expected_boots)
+                self.assertEqual(scenario.try_start.call_count, expected_boots - 1)
+                self.assertEqual(scenario.boot.return_value.stop.call_count, expected_boots)
+
+    def test_full_start_requires_a_fresh_note_after_space_is_freed(self):
+        saved = Note("after cleanup", "saved again", False, 1)
+        for started, before, after, expected in (
+            (True, {}, {"new": saved}, True),
+            (True, {}, {}, False),
+            (True, {"old": saved}, {"old": saved}, False),
+            (True, {"old": Note("earlier", "kept", False, 1)}, {"old": saved}, False),
+            (True, {}, {"new": saved, "duplicate": saved}, False),
+            (False, {}, {"new": saved}, None),
+        ):
+            with self.subTest(started=started, before=before, after=after):
+                scenario = Mock(steps=[], info={})
+                first, full, recovered = Mock(), Mock(), Mock()
+                scenario.boot.side_effect = [first, full, recovered]
+                scenario.try_start.side_effect = [False, started]
+                with (patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "free_blocks", side_effect=(0, 1)),
+                      patch.object(scenarios, "read_data", side_effect=(
+                          DataView(notes=before), DataView(notes=after)))):
+                    checks = scenarios.data_full_start(scenario)
+                self.assertIs(checks.get("saving works again after space is freed"), expected)
+                recovery_save = call(recovered, "after cleanup", "saved again")
+                self.assertEqual(scenario.note.call_args_list.count(recovery_save), int(started))
+
     def test_files_move_requires_the_same_inode(self):
         source = "z-m23-source"
         copy = f"{source} copy"

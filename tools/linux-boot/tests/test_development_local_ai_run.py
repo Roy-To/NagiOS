@@ -16,8 +16,8 @@ from main_image_evidence import BUNDLE_FILES
 from run_main_image_flow import qemu_argv
 
 
-def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False,
-                 control_x=8):
+def home_capture(*, prompt_x=12, prompt=None, prompt_rows=9, body_x=None, footer=False,
+                 broken_border=False, control_x=8):
     canvas = b"\xf3\xf7\xf7"
     border = b"\x4d\x5e\x65"
     ink = b"\x19\x25\x2b"
@@ -36,8 +36,16 @@ def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False,
     if broken_border:
         paint(8, 38, canvas)
     paint(8, 7, ink)
-    if prompt_x is not None:
-        paint(prompt_x, 43, ink)
+    if prompt is None:
+        if prompt_x is not None:
+            paint(prompt_x, 43, ink)
+    else:
+        band = local_ai.expected_prompt_pixels(prompt)
+        for y in range(min(prompt_rows, 9)):
+            for x in range(296):
+                offset = (y * 296 + x) * 3
+                if band[offset:offset + 3] == ink:
+                    paint(12 + x, 43 + y, ink)
     paint(control_x, 183, border)
     if body_x is not None:
         paint(body_x, 66, ink)
@@ -343,6 +351,21 @@ class LocalAiRunTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 local_ai.require_visible_home_change(*frames)
 
+    def test_japanese_question_capture_requires_the_complete_fixed_rendering(self):
+        question = local_ai.JAPANESE_FIXED_QUESTION
+        exact = home_capture(prompt=question)
+        self.assertTrue(local_ai.question_form_matches(
+            exact, lambda _identity, _body: True, expected_prompt=question,
+        ))
+
+        wrong_text = home_capture(prompt="2たす3はいくつですか!")
+        clipped = home_capture(prompt=question, prompt_rows=4)
+        one_pixel = home_capture()
+        for frame in (wrong_text, clipped, one_pixel):
+            self.assertFalse(local_ai.question_form_matches(
+                frame, lambda _identity, _body: True, expected_prompt=question,
+            ))
+
     def test_operator_submits_one_question_and_waits_for_ready_controls(self):
         guest, flow = Mock(), Mock()
         guest.process.poll.return_value = None
@@ -402,10 +425,12 @@ class LocalAiRunTests(unittest.TestCase):
                 )
 
         guest.keys.side_effect = key
-        question = home_capture()
-        reply = home_capture(body_x=17)
+        fixed_question = local_ai.JAPANESE_FIXED_QUESTION
+        question = home_capture(prompt=fixed_question)
+        reply = home_capture(prompt=fixed_question, body_x=17)
         guest.ppm_frame.side_effect = [
-            b"ordinary Home", question, home_capture(body_x=15, control_x=10), reply, reply,
+            b"ordinary Home", question,
+            home_capture(prompt=fixed_question, body_x=15, control_x=10), reply, reply,
         ]
         with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
             local_ai.time, "sleep",
@@ -500,6 +525,7 @@ class LocalAiRunTests(unittest.TestCase):
         failed = "NAGI_DEV_LOCAL_AI owner=failed home_launch=2 attempt=1\n"
         phase = "NAGI_DEV_LOCAL_AI failure_stage=worker_descriptors home_launch=2 attempt=1\n"
         exited = phase.replace("worker_descriptors", "worker_exited")
+        cleanup_identity = phase.replace("worker_descriptors", "worker_cleanup_identity")
         cases = (
             (phase + accepted + failed, "worker_descriptors", None),
             (accepted + phase.replace("attempt=1", "attempt=2") + failed, "unknown", None),
@@ -509,6 +535,11 @@ class LocalAiRunTests(unittest.TestCase):
             (phase + failed, "unknown", None),
             (accepted + exited.rstrip("\n") + " worker_checkpoint=generating\n" + failed,
              "worker_exited", "generating"),
+            (accepted + cleanup_identity + failed, "worker_cleanup_identity", None),
+            (accepted + exited.rstrip("\n") + " worker_checkpoint=loading_model\n"
+             + cleanup_identity + failed, "worker_cleanup_identity", None),
+            (accepted + cleanup_identity + exited + failed, "unknown", None),
+            (accepted + exited + cleanup_identity + cleanup_identity + failed, "unknown", None),
             (accepted + phase.replace("worker_descriptors", "media_revalidation_deadline") + failed,
              "media_revalidation_deadline", None),
             (accepted + phase.replace("worker_descriptors", "worker_launch_deadline") + failed,
@@ -935,6 +966,37 @@ class LocalAiRunTests(unittest.TestCase):
                     self.assertEqual(result["qemu_returncode"], returncode)
                 self.assertEqual(result["guest_cleanup_error_type"], "OSError")
                 self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_secret_scrub_discards_stale_request_failure_diagnostics(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        output = self.bundle / "secret-scrubbed-failure"
+        with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+            local_ai, "DevelopmentGuest",
+        ) as guest, patch.object(
+            local_ai, "query_block_devices",
+        ), patch.object(
+            local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+        ), patch.object(
+            local_ai, "record_home",
+            side_effect=local_ai.HomeRequestFailed("worker_exited", "loading_model"),
+        ), patch.object(
+            local_ai, "scrub_secret", return_value=["serial.log"],
+        ) as scrub:
+            guest.return_value.process.returncode = 0
+            result = local_ai.run_recording(self.bundle, output, identity)
+
+        scrub.assert_called_once()
+        self.assertFalse(result["observations_complete"])
+        self.assertIsNone(result["generated_tokens"])
+        self.assertNotIn("recording", result)
+        self.assertNotIn("request_failure_stage", result)
+        self.assertNotIn("last_worker_checkpoint", result)
+        self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
     def test_recording_rejects_same_bytes_on_a_different_data_inode(self):
         identity = self.check()

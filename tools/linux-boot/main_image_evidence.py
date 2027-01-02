@@ -9,6 +9,7 @@ from boot_acceptance import _init_from_newc
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
 PACKAGE_LOGIN_WITNESS = "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN"
 FOCUS_PAINT_MARKER = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256="
+OPTIONAL_CHILD_REAPED = "nagi-init: development optional child exact reap exit=29"
 INPUT_ACCEPTANCE_APPS = ("calendar", "files", "home", "notes", "settings")
 INPUT_ACCEPTANCE_PACKAGES = tuple(f"{app}.xapp" for app in INPUT_ACCEPTANCE_APPS)
 REQUIRED_CRITERIA = frozenset(
@@ -95,9 +96,12 @@ def evidence(bundle, expected_source, *, home_focus_cycle=False):
         raise ValueError("bundle source does not match the expected checkout")
     artifacts = {}
     for name in BUNDLE_FILES:
-        with (bundle / name).open("rb") as stream:
-            artifacts[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    init = _init_from_newc((bundle / "initramfs.cpio").read_bytes())
+        if name != "initramfs.cpio":
+            with (bundle / name).open("rb") as stream:
+                artifacts[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    archive = (bundle / "initramfs.cpio").read_bytes()
+    artifacts["initramfs.cpio"] = hashlib.sha256(archive).hexdigest()
+    init = _init_from_newc(archive)
     artifacts["init"] = hashlib.sha256(init).hexdigest()
     has_login_witness = PACKAGE_LOGIN_WITNESS.encode("ascii") in init
     if (has_login_witness != (build.get("package_login_witness") is True)
@@ -112,10 +116,16 @@ def evidence(bundle, expected_source, *, home_focus_cycle=False):
         raise ValueError("bundle Home Focus witness requires the Home notification five-app mode")
     if has_focus_witness != home_focus_cycle:
         raise ValueError("Home Focus cycle and development witness must be enabled together")
+    optional_child_failure = OPTIONAL_CHILD_REAPED.encode("ascii") in init
+    if optional_child_failure != (build.get("optional_child_failure") is True):
+        raise ValueError("bundle optional child receipt does not match the development mode")
     for name, actual in artifacts.items():
         if build.get(name) != actual:
             raise ValueError(f"bundle digest mismatch: {name}")
-    return {"source": expected_source, "artifacts": artifacts}
+    result = {"source": expected_source, "artifacts": artifacts}
+    if optional_child_failure:
+        result["optional_child_failure"] = True
+    return result
 
 
 def system_app_packages(bundle):
@@ -164,6 +174,9 @@ def require_guest_check(result, identity):
     if (not isinstance(criteria, dict) or set(criteria) != REQUIRED_CRITERIA
             or any(value is not True for value in criteria.values())):
         raise ValueError("guest criteria were not all observed")
+    exit_codes = result.get("boot_exit_codes")
+    if exit_codes != [0, 0] or any(type(code) is not int for code in exit_codes):
+        raise ValueError("expected two clean QEMU exits")
 
 
 def require_input_acceptance(result, identity):

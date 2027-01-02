@@ -961,6 +961,9 @@ pub(super) fn run_release_login(
     #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
         &std::sync::Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
     >,
+    #[cfg(nagi_dev_servo_media)] development_servo_media: Option<
+        &std::sync::Arc<super::linux_mount_prerequisites::development_servo::VerifiedServoWorker>,
+    >,
 ) -> Result<(), BackendError> {
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
@@ -1151,6 +1154,8 @@ pub(super) fn run_release_login(
                         storage,
                         #[cfg(nagi_dev_local_ai)]
                         development_model_mount,
+                        #[cfg(nagi_dev_servo_media)]
+                        development_servo_media,
                         #[cfg(feature = "linux-notification-owner")]
                         notifications.as_ref(),
                         locale,
