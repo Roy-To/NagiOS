@@ -218,6 +218,12 @@ fn provider_panic_payloads_do_not_reach_stderr() {
     const ANSWER_PAYLOAD: &str = "private answer panic payload";
 
     if std::env::var_os(CHILD_ENV).is_some() {
+        let previous_hook_calls = Arc::new(AtomicUsize::new(0));
+        let calls_from_hook = Arc::clone(&previous_hook_calls);
+        std::panic::set_hook(Box::new(move |_| {
+            calls_from_hook.fetch_add(1, Ordering::SeqCst);
+        }));
+
         let descriptor_panics: Arc<dyn SearchProvider> =
             Arc::new(DescriptorPanics(DESCRIPTOR_PAYLOAD));
         let answer_panics = provider("activity", |_| panic!("{ANSWER_PAYLOAD}"));
@@ -226,6 +232,10 @@ fn provider_panic_payloads_do_not_reach_stderr() {
             "plan",
             &[descriptor_panics, answer_panics],
         );
+        assert_eq!(previous_hook_calls.load(Ordering::SeqCst), 0);
+
+        let _ = std::panic::catch_unwind(|| panic!("ordinary panic"));
+        assert_eq!(previous_hook_calls.load(Ordering::SeqCst), 1);
         return;
     }
 
