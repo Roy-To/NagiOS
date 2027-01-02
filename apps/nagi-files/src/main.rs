@@ -70,8 +70,12 @@ fn run() -> Result<(), String> {
             |path| path.display().to_string()
         )
     );
-    println!("Only the explicit --allow rights are granted inside this sandbox.");
-    print_help();
+    println!(
+        "{}",
+        localization::text(locale, "files.preview.rights_notice")
+            .unwrap_or("Only the explicit --allow rights are granted inside this sandbox.")
+    );
+    print_help(locale);
     loop {
         render(&app, locale);
         print!("{}> ", app.state.location);
@@ -86,6 +90,13 @@ fn run() -> Result<(), String> {
         }
         let line = line.trim();
         if line.is_empty() {
+            continue;
+        }
+        let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if command == "open" {
+            if let Err(error) = open_preview_item(&mut service, &mut app, rest, locale) {
+                report_preview_error(&mut app, locale, &error, false);
+            }
             continue;
         }
         let common_result = preview_cli::dispatch_input_line(
@@ -114,11 +125,10 @@ fn run() -> Result<(), String> {
             }
             continue;
         }
-        let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
         let result = match command {
             "quit" | "exit" => break,
             "help" => {
-                print_help();
+                print_help(locale);
                 continue;
             }
             "clear" => {
@@ -214,14 +224,61 @@ fn render_breadcrumbs(items: &[LocationItem], locale: Locale) -> String {
         .join(" / ")
 }
 
-fn print_help() {
+fn print_help(locale: Locale) {
     println!(
-        "Commands: ls | cd <relative-path> | up | select <n> | select-add <n> | next | previous | clear | toggle-inspector\n\
+        "{} ls | cd <relative-path> | up | select <n> | select-add <n> | next | previous | clear | toggle-inspector\n\
          mkdir <name> | save <text> | rename <n> <name> | copy <n> <destination> [name]\n\
          move <n> <destination> [name] | duplicate <n> | trash <n> | trash-list\n\
          restore <trash-index> | delete-permanently <trash-index> | tags <n> <tag,tag>\n\
-         open [<n>] | search <text> | context | help | quit"
+         open [<n>] | search <text> | context | help | quit",
+        localization::text(locale, "files.preview.commands_label").unwrap_or("Commands:")
     );
+}
+
+// Keep this adapter in the preview binary so it can localize binary output
+// without changing the shared dispatch_input_line API used by other callers.
+fn open_preview_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    app: &mut FilesApp,
+    value: &str,
+    locale: Locale,
+) -> Result<(), FilesError> {
+    let entry = if value.is_empty() {
+        let focused = app
+            .state
+            .focused
+            .filter(|id| app.state.selected.contains(id))
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
+        app.state
+            .entries
+            .iter()
+            .find(|entry| entry.id == focused)
+            .cloned()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
+    } else {
+        app.state
+            .entries
+            .get(preview_cli::parse_index(value, app.state.entries.len())?)
+            .cloned()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
+    };
+    if entry.kind == nagi_files::EntryKind::Folder {
+        return app.navigate(service, entry.child_location());
+    }
+
+    let (contents, result) = service.open_file(&entry, Actor::User)?;
+    report_operation(&result);
+    println!("{}", localized_opened_contents(&contents, locale));
+    Ok(())
+}
+
+fn localized_opened_contents(contents: &[u8], locale: Locale) -> String {
+    match std::str::from_utf8(contents) {
+        Ok(text) => text.to_owned(),
+        Err(_) => localization::text(locale, "files.preview.binary_file")
+            .unwrap_or("Binary file ({bytes} bytes).")
+            .replace("{bytes}", &contents.len().to_string()),
+    }
 }
 
 fn save_selected<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthorizer>(
@@ -507,7 +564,12 @@ fn localized_error(locale: Locale, error: &FilesError) -> String {
     localization::error_message(locale, error)
 }
 
-fn report_preview_error(app: &mut FilesApp, locale: Locale, error: &FilesError, save_command: bool) {
+fn report_preview_error(
+    app: &mut FilesApp,
+    locale: Locale,
+    error: &FilesError,
+    save_command: bool,
+) {
     if error.kind == FilesErrorKind::PartialFailure {
         app.state.navigate_to(app.state.location.clone());
         app.state.load_state = nagi_files::ViewLoadState::Error(error.kind);
@@ -584,7 +646,45 @@ mod tests {
             },
         ];
 
-        assert_eq!(render_breadcrumbs(&items, Locale::JaJp), "ホーム / 保存資料");
+        assert_eq!(
+            render_breadcrumbs(&items, Locale::JaJp),
+            "ホーム / 保存資料"
+        );
         assert_eq!(render_breadcrumbs(&items, Locale::EnUs), "Home / 保存資料");
+    }
+
+    #[test]
+    fn preview_open_localizes_binary_notice_without_rewriting_text_content() {
+        assert_eq!(
+            localized_opened_contents(&[0xff, 0xfe], Locale::EnUs),
+            "Binary file (2 bytes)."
+        );
+        assert_eq!(
+            localized_opened_contents(&[0xff, 0xfe], Locale::JaJp),
+            "バイナリファイル（2 バイト）です。"
+        );
+        assert_eq!(
+            localized_opened_contents(b"Binary file (2 bytes).", Locale::JaJp),
+            "Binary file (2 bytes)."
+        );
+    }
+
+    #[test]
+    fn host_preview_open_uses_the_locale_aware_output_path() {
+        let mut provider = InMemoryProvider::new();
+        let location = Location::parse("binary.dat").unwrap();
+        provider.insert_file(&location, &[0xff, 0xfe]).unwrap();
+        let rights = CapabilitySet::from_grants([
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Enumerate),
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Read),
+        ]);
+        let mut service = FilesService::new(provider, rights);
+        let mut app = FilesApp::new(Location::root());
+        app.refresh(&mut service).unwrap();
+
+        open_preview_item(&mut service, &mut app, "1", Locale::JaJp).unwrap();
+
+        assert_eq!(app.state.entries.len(), 1);
+        assert_eq!(app.state.entries[0].location, location);
     }
 }
