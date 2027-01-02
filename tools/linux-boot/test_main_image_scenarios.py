@@ -15,6 +15,7 @@ from main_image_data import DataView, FilesInodeView, Note, parse_notes
 from test_run_main_audit_checks import profile_record
 
 import run_main_image_scenarios as scenarios
+import saved_work
 
 
 SOURCE = "1" * 40
@@ -380,6 +381,23 @@ class FilesSearchConsentTests(unittest.TestCase):
                 self.assertEqual(keys_after_close, [call.boot().keys("ret")])
                 guest.stop.assert_called_once_with()
 
+    def test_closes_a_modal_reply_before_the_next_files_key(self):
+        for search_controls in (False, True):
+            with self.subTest(search_controls=search_controls):
+                fixture = self.scenario(search_controls=search_controls)
+                guest = fixture.boot.return_value
+                self.assertTrue(all(scenarios.files_search_consent(fixture).values()))
+                steps = fixture.mock_calls
+                for stage, following in (
+                    ("search-match-repeated", call.boot().keys("home", "f2")),
+                    ("search-new-name", call.boot().keys("home", "delete")),
+                    ("search-trashed", call.boot().keys("t")),
+                ):
+                    reply = steps.index(call.shot(guest, stage, "Files search reply"))
+                    keys = [step for step in steps[reply + 1:] if step[0] == "boot().keys"]
+                    expected = [call.boot().keys("esc"), following] if search_controls else [following]
+                    self.assertEqual(keys[:len(expected)], expected)
+
     def test_search_result_caption_and_target_must_use_the_same_layout(self):
         glyphs = scenarios.files_ascii_glyphs()
         mixed = search_reply_frame((134, "Top search results"), (166, "m23-seed"))
@@ -538,6 +556,10 @@ class FilesPublicResultTests(unittest.TestCase):
                             "same_data_reboot": ["system", "data"],
                         },
                         "Files consent reboot frames": reboot_frame_digests(),
+                        "Saved work boot media": {
+                            phase: ["system", "data"] for phase in saved_work.PHASES},
+                        "Saved work frames": dict.fromkeys(saved_work.FRAMES, "a" * 64),
+                        "Notes save space": dict(zip(saved_work.SPACE, (3, 2, 1))),
                     },
                 }
                 public = scenarios.files_public_result(scenario, SOURCE, raw)
