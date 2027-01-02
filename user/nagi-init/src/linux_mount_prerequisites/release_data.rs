@@ -277,7 +277,9 @@ impl ReleaseDataMountOwner {
                 c"/run/nagi/data".as_ptr(),
                 c"ext4".as_ptr(),
                 DATA_MOUNT_FLAGS,
-                c"rw".as_ptr().cast(),
+                super::super::linux_data_start_reserve::MOUNT_OPTIONS
+                    .as_ptr()
+                    .cast(),
             )
         } != 0
         {

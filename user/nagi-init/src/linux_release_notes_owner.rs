@@ -291,6 +291,7 @@ pub(super) fn start(
         session,
     };
     NotesBroker::start(owner, channel, move |owner, channel, stopped| {
+        super::confine_app_saves();
         let mut context = logical_sessions
             .as_mut()
             .and_then(|snapshot| restore_launch_context(snapshot, record, &child, stopped));

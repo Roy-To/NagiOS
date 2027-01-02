@@ -949,6 +949,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
                         scenario.try_start.side_effect = [True, True, started, True]
                         blocks = (2, 0)
                     with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                           patch.object(scenarios, "fill_data", return_value=([], [])),
                           patch.object(scenarios, "free_blocks", side_effect=blocks),
                           patch.object(scenarios, "free_blocks_after_run", return_value=0),
@@ -1332,6 +1333,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
             with self.subTest(kept=kept):
                 scenario = Mock(steps=[], info={})
                 with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                       patch.object(scenarios, "fill_data", return_value=([], [])),
                       patch.object(scenarios, "free_blocks", return_value=0),
                       patch.object(scenarios, "free_blocks_after_run", return_value=0),
@@ -1342,11 +1344,68 @@ class ScenarioEvidenceTests(unittest.TestCase):
                     checks = scenarios.data_full(scenario)
                 self.assertIs(checks["note on Data before freeing space stays saved"], kept)
 
+    def test_saves_must_leave_the_blocks_that_the_next_start_needs(self):
+        for left, kept in ((400, True), (399, False)):
+            with self.subTest(left=left):
+                scenario = Mock(steps=[], info={})
+                with (patch.object(scenarios, "reserved_blocks", return_value=400),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=200),
+                      patch.object(scenarios, "fill_data", return_value=([], [])) as fill,
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=left),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", return_value=DataView())):
+                    checks = scenarios.data_full(scenario)
+                self.assertEqual(fill.call_args_list[0], call(scenario.data, keep_free=664))
+                self.assertIs(checks["the user's saves leave the reserved blocks"], kept)
+
+    def test_making_room_in_minagi_needs_the_deletion_both_saves_and_both_starts(self):
+        path = "/profile-files-v1/profile_a/root/large-archive-01"
+        kept = {"kept": Note("kept note", "kept body", False, 1)}
+        final = {**kept, "new": Note("after cleanup", "saved again", False, 1)}
+        for changed, failed in (
+            ({}, set()),
+            ({"trash": {"1-1"}}, {"the large item is gone"}),
+            ({"saved": set()}, {"saving works after the deletion"}),
+            ({"last": kept}, {"saving works after the next start"}),
+            ({"starts": (True, False), "last": kept},
+             {"starts again after the deletion", "saving works after the next start"}),
+            ({"repairs": ["inode"]}, {"no file system damage"}),
+        ):
+            with self.subTest(failed=failed):
+                scenario = Mock(steps=[], info={})
+                scenario.try_start.side_effect = changed.get("starts", (True, True))
+                views = (
+                    DataView(notes=kept, files=changed.get("saved", {"after-delete"}),
+                             trash=changed.get("trash", set()),
+                             repairs=changed.get("repairs", [])),
+                    DataView(notes=changed.get("last", final), files={"after-delete"}),
+                )
+                with (patch.object(scenarios, "fill_data", return_value=([path], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "files_delete_prompt", return_value=True),
+                      patch.object(scenarios, "read_data", side_effect=views)):
+                    checks = scenarios.data_full_delete(scenario)
+                self.assertEqual({name for name, ok in checks.items() if not ok}, failed)
+
+    def test_making_room_stops_unless_the_confirmation_names_the_large_item(self):
+        path = "/profile-files-v1/profile_a/root/large-archive-01"
+        scenario = Mock(steps=[], info={})
+        scenario.try_start.return_value = True
+        with (patch.object(scenarios, "fill_data", return_value=([path], [])),
+              patch.object(scenarios, "free_blocks", return_value=0),
+              patch.object(scenarios, "files_delete_prompt", return_value=False),
+              patch.object(scenarios, "read_data") as read):
+            with self.assertRaisesRegex(scenarios.FlowError, "expected the large item"):
+                scenarios.data_full_delete(scenario)
+        read.assert_not_called()
+
     def test_files_confirmed_before_space_recovery_are_not_lost(self):
         for files, kept in (({"full-item-1"}, True), (set(), False)):
             with self.subTest(kept=kept):
                 scenario = Mock(steps=[], info={})
                 with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                       patch.object(scenarios, "fill_data", return_value=([], [])),
                       patch.object(scenarios, "free_blocks", return_value=0),
                       patch.object(scenarios, "free_blocks_after_run", return_value=0),

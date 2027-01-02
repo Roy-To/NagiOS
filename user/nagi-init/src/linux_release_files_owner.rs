@@ -23,6 +23,7 @@ use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_profile_volume_notes_owner::FilesRootScope;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
+use super::super::linux_data_start_reserve::with_reserve_for_deleting;
 use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
@@ -218,6 +219,7 @@ pub(super) fn start(
     #[cfg(feature = "linux-home-app")] home_selection: Option<HomeSelection>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
+        super::confine_app_saves();
         let _ = serve(
             root,
             channel,
@@ -346,33 +348,35 @@ fn serve(
                     .map_err(|_| revoked())
                 };
                 let mut admission = crate::supervisor::FilesDeleteAdmission::new(consent.record);
-                let reply = confirm_delete(
-                    &mut service,
-                    &authorizer,
-                    &trash_id,
-                    delete_prompts,
-                    || {
-                        check_live()?;
-                        session
-                            .as_app_session()
-                            .with_live_session_effect(|| ())
-                            .map_err(|_| revoked())
-                    },
-                    // The provider invokes this inside the C1 scope, just
-                    // before its first unlink. Supervisor serializes admission
-                    // with launch retirement, without holding its lock for I/O.
-                    |deadline| {
-                        admission
-                            .start(|| {
-                                if Instant::now() >= deadline {
-                                    return Err(io::ErrorKind::TimedOut.into());
-                                }
-                                check_child()?;
-                                channel_is_live(channel)
-                            })
-                            .map_err(|_| revoked())
-                    },
-                );
+                let reply = with_reserve_for_deleting(|| {
+                    confirm_delete(
+                        &mut service,
+                        &authorizer,
+                        &trash_id,
+                        delete_prompts,
+                        || {
+                            check_live()?;
+                            session
+                                .as_app_session()
+                                .with_live_session_effect(|| ())
+                                .map_err(|_| revoked())
+                        },
+                        // The provider invokes this inside the C1 scope, just
+                        // before its first unlink. Supervisor serializes admission
+                        // with launch retirement, without holding its lock for I/O.
+                        |deadline| {
+                            admission
+                                .start(|| {
+                                    if Instant::now() >= deadline {
+                                        return Err(io::ErrorKind::TimedOut.into());
+                                    }
+                                    check_child()?;
+                                    channel_is_live(channel)
+                                })
+                                .map_err(|_| revoked())
+                        },
+                    )
+                });
                 match reply {
                     Reply::PermanentlyDeleted | Reply::ReconciliationRequired => {
                         admission.finish(reply).unwrap_or(Reply::Rejected)
@@ -387,12 +391,20 @@ fn serve(
                     .map(|item| (&item.location, item.id));
                 #[cfg(not(feature = "linux-home-app"))]
                 let directory_identity = None;
-                wire::dispatch_with_directory_identity(
-                    &mut service,
-                    operation,
-                    directory_identity,
-                    &mut check_listing,
-                )
+                let trash = matches!(operation, Request::Trash { .. });
+                let dispatch = || {
+                    wire::dispatch_with_directory_identity(
+                        &mut service,
+                        operation,
+                        directory_identity,
+                        &mut check_listing,
+                    )
+                };
+                if trash {
+                    with_reserve_for_deleting(dispatch)
+                } else {
+                    dispatch()
+                }
             }
         })?;
         index_refresh.note_mutation(&reply);
