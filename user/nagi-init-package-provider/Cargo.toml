@@ -7,6 +7,12 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+# Cargo only builds examples by default; run this tool's own tests in the
+# workspace test too.
+[[example]]
+name = "installed_package_receipt"
+test = true
+
 [features]
 dev-bootstrap-interruption = []
 

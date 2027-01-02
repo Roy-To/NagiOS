@@ -1147,7 +1147,7 @@ class Flow:
                 if self.inventory_inputs is not None:
                     public_key, tool = self.inventory_inputs
                     inventory[label] = read_installed_inventory(
-                        data, self.bundle / "system.raw", public_key, tool,
+                        data, self.bundle / "system.raw", public_key, tool, guest.lines(),
                         include_home=self.include_home,
                         require_bootstrap_recovery=self.bootstrap_recovery and boot == 1,
                     )
