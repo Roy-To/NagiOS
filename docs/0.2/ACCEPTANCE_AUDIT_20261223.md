@@ -570,7 +570,7 @@
 
 正式な（リリース設定の）起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので、(b) を付けています。残りの作業が、まだない 0.2 のリリース（のコミット・タグ・公開物・成果物）を前提にする項目は、どの版をリリースにするかが本人の判断（M30.02）なので、(c) を付けています（M02.06、M03.04、M03.06、M05.06、M21.01、M28.12、M29.03、M29.04、M29.05、M30.01、M30.02、M30.03、M30.04、M30.05、M30.06、M30.07、M30.08）。「リリース設定の起動イメージ」や「配布候補」だけを求める項目は、リリースのコミットを前提にしないので (c) を付けていません。
 
-(b) の143項目のうち119項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。
+(b) の143項目のうち119項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。この143項目を、機能はあり正式な起動イメージ（M05.05）ができれば確かめられるもの（(i) 3）と、機能や試験が足りないもの（(ii) 140）に分け直しました（「(b) の分け直し」）。
 
 | 分け方 | 項目数 |
 | --- | --- |
@@ -738,6 +738,184 @@
 | M28.11 | 一部 | (a)(b)（推測） | リリース設定の固定イメージで英日の簡易試験を通す |
 | M29.01 | 一部 | (a)(b) | Linux 製品の固定入力から、未署名の出力一式（PID 1、アプリ、System、Data の型）を別の絶対パスの clean checkout で再現する |
 | M29.07 | 一部 | (a)(b) | 別の構成か選定した実機で、同じ上位サービスの契約とデータの読み戻しを比べる。正式な起動イメージは M05.05 の実装が要る |
+
+### (b) の分け直し（2027-01-02）
+
+(b) の143項目を、(i) 機能はあり、正式な起動イメージ（M05.05）ができれば確かめられる、(ii) 機能や試験が足りない、の2つに分けました。(i) 3・(ii) 140 です。4章の判定（ある・一部・ない）と1章の条件は変えていません。(a)(b)(c) の種類も変えていません。
+
+分け方の決まり:
+
+- (i) にしたのは、次の2つがどちらも言える項目だけです。推測では (i) にせず、迷ったものは (ii) にしました。
+  - 対象の機能が、毎日の Minagi main boot check（`.github/workflows/qemu-main-boot.yml`）の起動イメージに入っている。この起動イメージは `tools/linux-boot/build_main_image.py` の `APPS`（Login・Notes・Files・Settings・Calendar）と `PID1_FEATURES` だけで作り、Home・Terminal・通知・ローカル AI・SDK 見本などの追加の開発用の設定を付けない。
+  - 項目が求める確認を、その workflow の起動試験（`run_main_image_flow.py` と `run_main_image_scenarios.py`）がすでにしていて、Actions の run で通っている。
+- この基本の起動イメージも、PID 1 に開発用の設定（`linux_dev_ws10`・`linux_dev_notes_performance`・`linux_dev_system_mount`、`build_main_image.py` の `PID1_CFGS`）を付けて作ります。それを外したリリース設定の起動イメージを作ることが M05.05 で、(i) はその後に同じ起動試験を流せば確かめられる項目です。同じ起動試験がリリース設定でもそのまま動くかは、M05.05 ができるまで分かりません。
+- 起動試験が開発用の候補（`.github/workflows/qemu-pinned-candidate.yml` の入力）でしか動かず、その候補が Home などの開発用の設定を要るものは (ii) にしました。例えば `FILES_MOVE`・`FILES_SEARCH_CONSENT`・`FILES_DELETE_CONFIRMATION`・`PROFILE_SETTINGS` は `FIVE_APP_INPUT` と組でしか動かず（172〜179行目）、`FIVE_APP_INPUT` は起動イメージに Home を入れる（`--include-home`、308〜309行目）。
+- ここで分けたのは (b) の表の項目だけです。(c) の表にも種類に (b) を含む項目（M02.06、M03.04、M03.06、M05.06、M07.05、M12.05、M16.04、M21.01、M21.06、M27.06、M28.12、M29.03、M29.04、M29.05、M30.01、M30.02、M30.03、M30.04、M30.05、M30.06、M30.07 の21項目）がありますが、先に本人の判断が要るので分けていません。
+
+(ii) の「足りないもの」で、同じ理由が多いものは次の印で書きました。根拠は点検した時点の main（`4c35407d`）のコードです。
+
+| 印 | 意味 | 根拠 |
+| --- | --- | --- |
+| 【H】 | Home（Activity の一覧と横断検索の画面を含む）が正式設定の起動イメージに入らない | `user/nagi-init/src/linux_task24_endpoint_launch.rs` の `RELEASE_SYSTEM_PACKAGES` で、`home.xapp` は `nagi_dev_home_input_acceptance` と feature `linux-home-app` のときだけ入る。`build_main_image.py` も `include_home` のときだけ Home を作る |
+| 【T】 | Terminal が正式設定の起動イメージに入らない | 同じ `RELEASE_SYSTEM_PACKAGES` で、`terminal.xapp` は `nagi_dev_terminal_input_acceptance` と feature `linux-terminal-app` のときだけ入る |
+| 【N】 | 通知の持ち主が正式設定の起動イメージに入らない | `build_main_image.py` の `PID1_FEATURES` に `linux-notification-owner` がなく、開発用の NOTIFICATION_REBOOT・HOME_NOTIFICATION_DISPLAY のときだけ足す |
+| 【AI】 | ローカル AI が正式設定の起動イメージに入らない | `build_main_image.py` で `nagi_dev_local_ai` を付けたときだけ。`linux_init.rs` は `cfg!(all(nagi_dev_local_ai, feature = "linux-home-app"))` で分ける |
+| 【S】 | 組込み以外のパッケージを入れて起動する経路が開発用だけ | `RELEASE_SYSTEM_PACKAGES` の `hello-nagi-dev.xapp` は `nagi_dev_sdk_sample` のときだけ。初回索引の中断は feature `linux-dev-package-bootstrap-interruption` |
+| 【A】 | Albert がどの起動イメージにも入らない | `build_main_image.py` の `APPS` に Albert がない |
+| 【起】 | その確認をする起動試験がない | 4章の根拠に、その確認をする起動試験（開発用も含む）の run がない |
+
+#### (i) 機能はあり、正式な起動イメージ（M05.05）ができれば確かめられる
+
+| 項目 | 今の判定 | 種類 | 残り | 根拠 |
+| --- | --- | --- | --- | --- |
+| M24.01 | 一部 | (a)(b) | 正式な起動イメージで、毎日の起動試験を流す | Notes は基本の起動イメージに入る。毎日の Minagi main boot check（run 53218519566）の `run_main_image_flow.py` で英日とも Notes が persisted・saved_text true、`edits` で「note title and body edited」 |
+| M24.03 | 一部 | (a)(b) | 正式な起動イメージで、毎日の起動試験を流す（「Minagi Notes revision checks」を Actions で動かすのは (a)） | 毎日の Minagi main boot check（run 53218519566）の `edits` で「original note revisions unchanged after edit and reboot」が英日とも true |
+| M28.11 | 一部 | (a)(b)（推測） | 正式な起動イメージで、毎日の英日の起動試験を流す | 毎日の Minagi main boot check（run 53218519566）で `run_main_image_flow.py` の en・ja、`edits`・`power-cut`・`fast-typing` が英日とも passed。基本の起動イメージのアプリだけで動く（`data-full` の #1119 は M28.08） |
+
+#### (ii) 機能や試験が足りない
+
+| 項目 | 今の判定 | 種類 | 足りないもの | 根拠 |
+| --- | --- | --- | --- | --- |
+| M04.01 | 一部 | (a)(b) | 【起】起動した Minagi で診断の記録に秘密が出ないことを確かめる起動試験 | Host の `event_rendering_redacts_sensitive_fields_and_inline_credentials`（run 53252357377）だけ。ゲストの診断の記録を読む起動試験はない |
+| M04.02 | 一部 | (a)(b) | 【起】起動した Minagi で出力先を壊しても作り手が止まらないことを確かめる障害注入の起動試験 | Host の `json_lines_sink_propagates_writer_failures_without_panicking`（run 53252357377）、Scheduler の試験（run 53252357415）だけ |
+| M04.03 | 一部 | (b) | 共通の診断経路（`tools/nagi-cli/src/diagnostics.rs`）の頻度の上限と、その試験 | 4章の行のとおり頻度の上限は Scheduler・通知の部品ごとにしかない |
+| M04.04 | 一部 | (b) | 起動した Minagi の中で crash と health のスナップショットを作って残す実装と起動試験 | #1507 の `host_child_abort_produces_readable_crash_and_health_snapshots` は Host の子プロセスだけ。`diagnostics/state.json` は PARTIAL |
+| M04.05 | 一部 | (b) | 診断の報告に M02 のビルドの指紋を入れる実装と、その試験 | `development.rs`・`diagnostics.rs` に指紋を報告へ入れる処理がない（4章） |
+| M04.06 | 一部 | (a)(b) | Files・Home など Notes 以外の Activity の書き手の試験と、起動した Minagi で診断が Activity に混ざらないことを確かめる起動試験 | `notes_activity_readback_requires_a_typed_edit_record`（run 53252357377）は Notes の decoder だけ |
+| M05.02 | 一部 | (b) | サービス単位の失敗注入の共通の基盤と、電源断の瞬間を毎回同じにする仕組み | `power-cut`（run 53218519566）は通るが、切る瞬間が書き込みの前か後かは毎回同じにならない（4章） |
+| M05.05 | 一部 | (b) | 0.2 のリリース設定の起動イメージを作る実装そのもの | 毎日の起動試験（`qemu-main-boot.yml`）の起動イメージも、PID 1 に開発用の設定 `linux_dev_ws10`・`linux_dev_notes_performance`・`linux_dev_system_mount` を付けて作る（`build_main_image.py` の `PID1_CFGS`） |
+| M06.01 | 一部 | (a)(b) | 【起】起動した Minagi の画面に選んだ言語の文が出ることを照合する起動試験 | Host の `resolves_first_class_english_and_japanese_messages`（run 53252357377）だけ。毎日の `run_main_image_flow.py` は英日で保存した文を Data から読み戻すが、画面の字形を照合するのは Home の通知（開発用）だけ |
+| M06.02 | 一部 | (a)(b) | 【起】起動した Minagi で日本語の項目が欠けたときに英語で出ることを確かめる起動試験 | Host の `english_fallback_is_used_when_a_selected_entry_is_missing`（run 53252357377）だけ |
+| M06.03 | 一部 | (a)(b) | 【起】起動イメージに壊れたカタログを入れると拒否されることを確かめる起動試験 | Host の `rejects_invalid_locale_schema_keys_and_placeholders`（run 53252357377）だけ |
+| M06.04 | 一部 | (a)(b) | 【起】Settings で言語を変え、ほかのアプリに伝わることを確かめる起動試験 | 英日の起動試験（run 53218519566）はあるが、Settings で言語を変える起動試験はない（4章） |
+| M06.05 | 一部 | (a)(b) | 【起】起動した Minagi で言語を変えても内部 ID が同じことを確かめる起動試験 | Host の `cross_app_internal_ids_remain_locale_neutral`（run 53247818259）だけ |
+| M07.01 | 一部 | (a)(b) | 【起】起動した Minagi のシェルとアプリで共通の部品の描き方を英日で比べる起動試験 | Host の `shell_painter_matches_the_shared_focus_outline_reference`（run 53247818259）ほかだけ |
+| M07.02 | 一部 | (a)(b) | 【H】焦点の起動試験（`FIVE_APP_INPUT`、`home-search-setup`）は Home を入れた開発用の候補でしか動かない。Home なしの焦点の起動試験 | run 52761773303・run 53220084270 はどちらも Home を入れた開発用の候補 |
+| M07.03 | 一部 | (a)(b) | 試験のない画面（Settings の長文、ログイン・Unlock、Activity など）の狭い幅と長い英日の文の試験 | Settings の2件は実行記録なし（4章）。起動試験は Home の通知の320×200の照合だけ |
+| M07.04 | 一部 | (a)(b) | 【H】【起】代表の部品のアクセシビリティの情報が支援技術に届くことを起動して確かめる試験。Host の根拠は Home と Search の部品 | Host の `each_app_has_a_role_a_name_and_its_reason`・`field_metadata_matches_the_drawn_field`（run 53247818259） |
+| M08.01 | 一部 | (a)(b)（推測: 2つ目の Profile を画面から作る経路の有無は未確認） | 【起】起動した Minagi で別の Profile の読み取りが失敗することを確かめる起動試験（2つ目の Profile を画面から作る経路も未確認） | Host の `manifest_to_grant_check_revoke_flow_and_principal_isolation`（run 53247555686）と Identity の試験（run 53122425543、版が古い）だけ |
+| M08.02 | 一部 | (a)(b) | 【起】実サービスの要求で期限切れ・無効な Session が拒否されることを確かめる起動試験 | Identity の `contract::durable_expiry_stays_revoked_after_restart` ほか（run 53122425543、版が古い）だけ |
+| M08.03 | 一部 | (a)(b) | 【起】アプリをまたいだ権限の拒否を実サービスの要求で確かめる起動試験 | Host の `unknown_capabilities_and_unrequested_access_are_denied_by_default`（run 53247555686）だけ |
+| M08.04 | 一部 | (a)(b) | Linux の共通の権限経路での「委任後に強められない」試験と、その起動試験 | `attenuation_never_strengthens_rights` などは clipboard・posix の部品ごと（run 53252357377） |
+| M08.05 | 一部 | (a)(b) | 【起】起動した Minagi でゲストの Profile が片付くことを確かめる起動試験 | Identity の `contract::guest_cleanup_only_targets_its_ephemeral_profile` ほか（run 53122425543、版が古い）だけ |
+| M08.06 | 一部 | (a)(b) | 【起】起動した Minagi で AI と背景ジョブが権限を上げられないことを確かめる起動試験 | capability・Scheduler・Identity の Host の試験（run 53247555686、run 53252357415）だけ |
+| M08.07 | 一部 | (a)(b) | 代表サービスすべてで要求を認証済みの呼び出し元と Session に結びつける実装と、その起動試験 | Identity（run 53122425543、版が古い）・peer 接続（run 53247555686）・Notes の持ち主の `revalidation_binding_includes_exact_session_and_profile_scope`（run 53252357377）の部品ごとの Host の試験だけ |
+| M09.01 | 一部 | (a)(b) | 【起】凍結した 0.1 の回帰一式（M00 の目録）を 0.2 の起動イメージに当てる起動試験 | 毎日の `run_main_image_flow.py`（run 53218519566）は 0.2 の流れで、0.1 の回帰一式ではない。v0.1.1 の起動（run 52659374097）は 0.1 の成果物 |
+| M09.02 | 一部 | (b) | 独自カーネル時代の ABI から Linux 版の公開 ABI / IDL への移り変わりと、0.1 からの差分の文書 | 版表（`docs/0.2/PACKAGE_SDK_CONTRACT_VERSIONS.md`）に差分の記述がない（4章） |
+| M09.03 | 一部 | (a)(b) | 【起】権限の弱化を起動した Minagi で確かめ、リリースの必須条件にする試験 | capability の47件（run 53247555686）と clipboard・posix（run 53252357377）は Host だけ |
+| M09.05 | 一部 | (a)(b) | #1119（Data の空きが 0 のとき起動できない）の修正 | 毎日の起動試験（run 53218519566）で `data-full`・`data-full-start` が英日とも既知の失敗 |
+| M10.01 | 一部 | (a)(b) | 【起】起動した Minagi でサービスを発見して呼ぶことを確かめる起動試験 | Host の `socket_call_uses_the_existing_carrier_for_request_and_response`（run 53247555686）だけ |
+| M10.02 | 一部 | (a)(b) | 【起】起動した Minagi で版の合わない要求が明示的に失敗することを確かめる起動試験 | Host の `contract_version_mismatch_is_rejected_independently`（run 53247555686）だけ |
+| M10.03 | 一部 | (a)(b) | 【起】起動した Minagi で壊れた・大きすぎる要求が拒否されることを確かめる起動試験 | Host の `oversized_declared_payload_is_rejected_before_body_read`（run 53247555686）と fuzz（run 53218482132）だけ |
+| M10.04 | 一部（推測） | (a)(b) | 共通の IPC で中身の欄で呼び出し元を偽れないことの直接の試験（実行記録のあるもの） | `reference_transport_delivers_each_clients_authenticated_principal` はどの workflow でも動いていない（4章） |
+| M10.05 | 一部 | (a)(b) | 【起】起動した Minagi で取消と失敗の結果が要求に結びつくことを確かめる起動試験 | Host の `correlation_id_mismatch_is_rejected_independently`（run 53247555686）だけ |
+| M10.06 | 一部 | (a)(b) | 【起】target のサービス呼び出しそのものを受入として確かめる起動試験 | 4章の行のとおり、ログインが通る起動（run 53218519566 ほか）はあるが、サービス呼び出しを受入として試す起動試験はない |
+| M11.01 | 一部 | (a)(b) | 言語・通知・モデルの利用側をつなぐ共通の型付きの設定サービス | `invalid_locale_and_theme_fall_back_independently`（run 53252357377）と PID 1 の `invalid_replacements_never_reach_storage`（run 53247555514）は Settings の保存と持ち主の部品だけ。共通サービスはまだない（4章） |
+| M11.02 | 一部 | (b) | 共通の設定サービスと、許されない範囲への書き込みが失敗する試験 | `settings_store_uses_only_the_owner_issued_scope_for_snapshot_io`（run 53252357377）は Settings の保存の部品だけ |
+| M11.03 | 一部 | (a)(b) | 共通の設定サービスでの Profile の分離の試験（実行記録のあるもの）と起動試験 | `overrides_follow_the_selected_user_profile_and_app`・`crates/nagi-profile-volume-owner` の試験はどの workflow でも動いていない（4章） |
+| M11.04 | 一部 | (a)(b) | 共通の設定サービスでの原子的な書き込みと復旧の試験 | `truncated_and_single_bit_corruptions_reject_reload_and_block_replacement`（run 53252357377）は Settings の保存の部品だけ。共通サービスはまだない（4章） |
+| M11.05 | 一部 | (a)(b) | 【起】起動した Minagi で3設定の版付きの変更が各1回届き、持ち主の再起動後に新しい snapshot を受け取ることを確かめる起動試験 | `PROFILE_SETTINGS`（run 52761773303、版が古い）は再起動後に開けることまで。`crates/nagi-settings-watch-contract` は実行記録なし |
+| M11.06 | 一部 | (a)(b) | モデルの選択を受け取る製品側の経路 | `home_settings_subscriber_replaces_all_three_values_at_the_same_storage_revision`（run 53252357377）は3値の保存まで。`PROFILE_SETTINGS`（run 52761773303）はモデルの選択を保存して開き直すまでで、受け取る側はない（4章） |
+| M13.01 | 一部 | (a)(b) | 【起】起動した Minagi で停止とクラッシュの終端を同じ実行に結びつけて観測する起動試験 | run 52162854085（版が古い）は `identity_lifecycle` の ready だけで、終端は観測していない |
+| M13.02 | 一部 | (b) | restart budget を実サービスの監督につなぐ実装 | `linux_init.rs` の `linux_service_restart_budget` は `#[cfg(test)]` の中だけで、`main.rs` の登録は `RestartPolicy::Never`（4章） |
+| M13.03 | 一部 | (a)(b) | アプリの監督でもサービスの依存失敗を明示する実装と、その試験の実行 | `c3_launch_failure_stops_before_c1_recovery` は実行記録なし（CI は `system_metadata` の試験だけ） |
+| M13.04 | 一部 | (a)(b) | 【起】実際の管理アプリと背景ジョブで再試行を確かめる起動試験 | Host の `retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit`（run 53252357415）だけ。背景ジョブを target で動かした記録はない（M13.07） |
+| M13.05 | 一部 | (a)(b) | 【起】実際の管理アプリと背景ジョブで取消と再起動を確かめる起動試験 | Host の `cancelling_a_registered_host_worker_reaps_it_before_the_job_settles`（run 53252357415）ほかだけ |
+| M13.06 | 一部 | (a)(b) | 背景ジョブを実際の C1 Session に結びつける実装と、その起動試験 | `queued_registered_host_worker_does_not_start_after_authority_is_denied`（run 53252357415）と Identity の `queued_worker_keeps_its_registration_session_across_same_profile_relogin`（run 53122425543、版が古い）は Host だけ |
+| M13.07 | 一部（推測） | (a)(b) | 【起】参照用の管理アプリと背景ジョブを target で起動する起動試験 | 開発用の起動（run 52162854085）はアプリだけ。背景ジョブは Host の `host_manager_starts_a_background_worker_and_observes_completion`（run 53252357415）だけ |
+| M14.02 | 一部 | (a)(b)（推測） | 【N】通知の持ち主を正式設定の起動イメージに入れる実装と、照会まで確かめる起動試験 | `NOTIFICATION_REBOOT`（run 52407300282）は開発用の `nagi_dev_notification_reboot` 付き |
+| M14.03 | 一部 | (a)(b) | 【N】【起】起動した Minagi で2つの Profile の通知が分かれることを確かめる起動試験 | Host の `profiles_are_isolated_for_query_update_and_action`（run 53247555688）だけ |
+| M14.04 | 一部 | (a)(b) | 【N】【起】起動した Minagi の保存・照会・書き出しの境界で伏せ字を確かめる起動試験 | Host の `sensitive_content_is_redacted_before_storage_query_ui_export_and_diagnostics`（run 53247555688）だけ |
+| M14.05 | 一部 | (a)(b) | 【N】【起】起動した Minagi で通知の操作のときに今の権限を確かめ直すことを確かめる起動試験 | Host の `action_resolution_revalidates_source_and_permission_without_executing_payload`（run 53247555688）だけ |
+| M14.06 | 一部 | (a)(b) | 【N】【H】集中モードの起動試験 `home_focus_cycle` の実行（一度も動いていない） | `HOME_FOCUS_CYCLE` は追加されてから一度も実行されていない（5章） |
+| M14.07 | 一部 | (a)(b) | 【N】3回目の起動で却下を読み返す `notification_dismissal_reboot` の実行（一度も動いていない） | run 52407300282（版が古い）は2回の起動まで |
+| M14.08 | 一部 | (a)(b) | 【N】【H】Home の通知の表示を正式設定の起動イメージに入れる実装 | `HOME_NOTIFICATION_DISPLAY`（run 52761773303）は Home と通知の持ち主を入れた開発用の候補 |
+| M15.02 | 一部 | (a)(b) | 【S】正式設定で参照パッケージを導入して起動する経路と、それを観測する手段 | SDK 見本（run 53247555540）は `nagi_dev_sdk_sample` 付き。初回索引の中断（run 52429194998）は開発用の `linux-dev-package-bootstrap-interruption` |
+| M15.03 | 一部 | (a)(b) | 【S】【起】組込み以外のアプリの導入・更新の中断と復旧を確かめる起動試験 | 起動での中断の試験（run 52421159473、52429194998）は組込みの初回索引だけ |
+| M15.04 | 一部 | (a)(b) | 【起】今の main で System の切り替えの失敗と巻き戻しを確かめる起動試験（今は開発用の `run_system_ab_flow.py` だけ）と、`nagi-slot-manifest` の試験の実行 | run 52760105470（#1578 の head）は `development_system_ab`。`authenticated_slot_images_allow_retry_without_changing_the_confirmed_slot` は feature `sign` が要り、実行記録なし |
+| M15.05 | 一部 | (a)(b) | 【S】【起】実際の参照パッケージの導入で危ないパスが拒否されることを確かめる起動試験 | Host の `symlinked_package_parent_cannot_redirect_writes_or_cleanup_outside_root`（run 53252357377）ほかだけ |
+| M15.06 | 一部 | (a)(b) | 【S】【起】アプリ更新の後に利用者のデータが残ることを確かめる起動試験 | System の側は開発用の A/B（run 52760105470）だけ。アプリ更新の起動試験はない |
+| M15.07 | 一部 | (a)(b) | 【S】【起】通常の導入・更新・削除の後に在庫を読み戻す起動試験 | `PACKAGE_INVENTORY`（run 52162854085）は組込みの在庫だけ |
+| M15.08 | 一部 | (a)(b) | 【S】正式設定に入る参照パッケージの来歴を報告する起動試験と、`receipt_reports_the_reopened_generation_and_rejects_missing_authority` の実行 | 来歴の報告（run 53247555540）は開発用の SDK 見本だけ。example の試験は `cargo test` で走らない |
+| M16.01 | 一部 | (a)(b) | 【AI】ローカル AI が正式設定に入らない。ダイジェストの合わないモデルを拒むことを確かめる起動試験もない | Host の `rejects_artifact_identity_and_integrity_mismatches`（run 53252357377）だけ。開発用の E-4（run 53227330378）は `nagi_dev_local_ai` 付き |
+| M16.02 | 一部 | (b) | 【AI】モデル置き場の登録を起動イメージにつなぐ実装（4章では推測）と、再起動後に登録が残ることの起動試験 | Host の `synthetic_durable_commit_and_new_manager_reopen_rehash_actual_bytes`（run 53252357377）だけ。E-4 はモデルを別の媒体で渡す |
+| M16.03 | 一部 | (b) | 【AI】ローカル AI を正式設定の起動イメージに入れる実装と、方針に沿った読み込み・解放の起動試験 | run 53227330378 は `nagi_dev_local_ai` 付きで、`model_load_ms` は null |
+| M16.05 | 一部 | (a)(b) | 【AI】【起】実際の Granite の target 呼び出しで時間切れと取消を確かめる起動試験 | Host の `cancellation_timeout_and_bounds_are_structured_errors`（run 53252357377）だけ |
+| M16.06 | 一部 | (a)(b) | 【AI】【起】モデル実行から特権の操作を直接呼べないことを確かめる起動試験 | Host の `decision_confidence_and_provider_output_never_authorize_actions`・`local_ai_launch_rejects_app_identity_peer_channel_and_supplied_arguments`（run 53252357377）だけ |
+| M16.07 | 一部 | (a)(b) | 【AI】モデルを読み込んで解放した後も OS が使えることを確かめる起動試験（モデルがないときは毎日の起動試験で英日とも通っている） | モデルの媒体なしの `run_main_image_flow.py`（run 53218519566）は通る。解放した後は、ローカル AI が `nagi_dev_local_ai` のときだけ入るので確かめられない |
+| M17.01 | 一部 | (b) | 共通モデルの版付きの安定 ID を Files と Notes の両方で固定する実装と、往復の試験 | Files・Search・Notes・libnagi の ID の試験（run 53252357377）は提供者ごとで、共通の版付きの ID ではない（4章） |
+| M18.01 | 一部 | (a)(b) | 【H】【起】実際の提供者を通して USER と AGENT の行為を見分けることを確かめる起動試験 | 4章の根拠は Host だけ。Activity を開く画面は Home の中 |
+| M18.02 | 一部 | (a)(b) | 【H】【起】実際の提供者を通して失敗・一部失敗を成功と記録しないことを確かめる起動試験 | 4章の根拠は Host だけ |
+| M18.03 | 一部 | (a)(b) | 【H】Activity を開く画面（Home）を正式設定の起動イメージに入れる実装 | `notes-activity-reboot`（run 53073503516）は Home を入れた開発用の候補 |
+| M18.04 | 一部 | (a)(b) | 【H】【起】実際の提供者を通して秘密の中身が既定で写されないことを確かめる起動試験 | 4章の根拠は Host だけ |
+| M18.05 | 一部 | (a)(b) | 【起】実際の提供者を通して checkpoint を作って戻す起動試験 | `profile_store_restores_one_revision_and_preserves_the_recovery_point`（run 53252357377）は製品の保存先だが Host だけ。起動した Notes に前の版を選ぶ画面はない（M24.04） |
+| M18.06 | 一部 | (a)(b) | 【起】その場での復元が回復点を残すことを確かめる起動試験 | 4章の根拠は Host だけ |
+| M18.07 | 一部 | (a)(b) | 製品の保存先（`ProfileNotesObjectStore`）での復元が Activity を記録することの試験と起動試験 | `notes_restore_keeps_its_activity_and_exact_saved_revision`（run 53247818259）の保存先は Host 用の `HostPreviewStore` |
+| M18.08 | 一部 | (a)(b) | 【H】【起】取り消せない操作に「元に戻す」が出ないことを画面で確かめる起動試験 | 4章の根拠は Host だけ |
+| M19.01 | 一部 | (a)(b) | 【H】日本語の題名・ファイル名の完全一致の起動試験（`home-search-setup` は英語だけ） | `home-search-setup`（run 53220084270）は英語だけで、Home を入れた開発用の候補 |
+| M19.02 | 一部 | (a)(b) | 【H】【起】見えない対象が件数・まとまり・エラーからも漏れないことを確かめる起動試験 | `home-search-setup`（run 53220084270）は提供者単位の許可まで |
+| M19.03 | 一部 | (a)(b) | 【H】【起】共有の索引で Files と Notes の変更・削除が順に反映されることを確かめる起動試験 | `files-search-consent`・`files-delete-confirmation`（版が古い）は Files だけ |
+| M19.04 | 一部 | (a)(b) | 【H】#1681・#1682 の取り込みと、製品の入口から時間で絞る照会の起動試験 | #1681・#1682 は点検した時点の main（`4c35407d`）に入っていない（4章） |
+| M19.05 | 一部 | (a)(b) | 【起】検索の Workspace で対象を動かさずに参照することを target で確かめる起動試験 | Host の `host_restart_persists_relations_workspace_membership_and_metadata_fields`（run 53252357377）ほかだけ |
+| M19.06 | 一部 | (a)(b) | 【H】【AI】意味検索を切った場合を起動して確かめる試験 | 4章の根拠は Host だけ |
+| M19.07 | 一部 | (a)(b) | 【H】再起動後に確定した索引を開き直し、同じ型付きの資源 ID を返すことを確かめる起動試験 | `home-search-setup`（run 53220084270）は行が戻ることまでで、Home を入れた開発用の候補 |
+| M20.01 | 一部 | (a)(b) | 【起】アプリの利用側を通した明示的な公開と許可・取り消しを確かめる起動試験 | `crates/nagi-app-context-contract` の試験は PR 用の workflow だけ（run 52406962864） |
+| M20.02 | 一部（推測） | (a)(b) | 【起】中核がほかのアプリのメモリを読まないことを確かめる起動試験 | Host の `summarize_uses_public_api_and_keeps_logical_context_and_page_untrusted`（run 53252357377）だけ |
+| M20.03 | 一部 | (a)(b) | 【起】新しい実行 ID への切り替えと、古い実行からの publish の拒否を確かめる起動試験 | `run_notes_logical_reboot.py`（run 52440280916）は論理 Session ID が同じことまで |
+| M20.04 | 一部 | (a)(b) | 【起】Context の取得が権限で絞られることを確かめる起動試験 | Host の `acquisition_rechecks_permissions_and_discloses_only_requested_fields`（run 52406962864）ほかだけ |
+| M20.05 | 一部 | (a)(b) | 【起】機器に依らない契約で desktop の面を動かすことを確かめる起動試験（今の起動試験は同じ1つの面の大きさだけ） | Host の `public_surface_contracts_stay_device_neutral_and_accept_generic_input`（run 53252357377）。起動は run 53218519566 の同じ構成だけ |
+| M21.02 | 一部 | (a)(b) | 【S】正式な配布候補で外部パッケージを検証・導入・起動する経路 | run 53247555540 は `nagi_dev_sdk_sample` 付き |
+| M21.03 | 一部 | (b) | 製品の同意画面と IPC を通した許可の経路 | run 53247555540 の `no_undeclared_grant=true` は開発用の見本で、同意画面を通していない |
+| M21.04 | 一部 | (b) | C ABI（`sdk/c/include/nagi_sdk.h`）での SDK の版の明示と、その試験 | 4章の行のとおり `nagi_sdk.h` に版の定数がない |
+| M22.01 | 一部 | (b)（推測） | 公開契約と重複するローカル型の点検と、残っていれば共通契約に寄せる実装 | 4章の行のとおり点検していない |
+| M22.03 | 一部 | (b) | 【H】Home（横断検索・Activity）を正式設定の起動イメージに入れる実装 | `notes-activity`（run 52437058789）・`home-search-setup`（run 53220084270）は Home を入れた開発用の候補 |
+| M22.04 | 一部 | (a)(b) | 【H】Resource・Object・Action・Activity の ID の1往復を通しで確かめる起動試験 | `notes-activity`（run 52437058789、版が古い）は Activity から同じ Notes を開くことまで |
+| M22.05 | 一部 | (a)(b) | 【起】target で各アプリの実効権限が宣言内に収まることを確かめる起動試験と、Settings・Python の試験の名前が残る実行 | `product_identity_is_fixed_and_manifest_has_no_broad_grants` は実行記録なし（4章） |
+| M23.01 | 一部 | (a)(b) | 【起】コピーを確かめる起動試験 | 作成・改名・ごみ箱・復元は毎日の起動試験（run 53218519566）、複製・移動・完全削除は開発用の候補（版が古い）で確かめたが、コピーの起動試験はない |
+| M23.02 | 一部 | (a)(b) | 【H】完全削除の確認の起動試験 `files-delete-confirmation` を Home なしで動かせるようにする（今は `FIVE_APP_INPUT` と組でしか動かない） | `qemu-pinned-candidate.yml` の177行目と308〜309行目。run 52445004706（版が古い） |
+| M23.03 | 一部 | (a)(b)（推測） | 【起】移動の前後で型付きの資源 ID が一致することを読み戻す起動試験 | `files-move`（run 52160927660）は inode まで |
+| M23.04 | 一部 | (a)(b) | 【起】選んだ資源の Context が正しく出ることを確かめる起動試験 | Host の `files_selection_requires_owner_mapping_and_a_fresh_context_read_grant`（run 53252357377）だけ |
+| M23.05 | 一部 | (a)(b) | 【起】Workspace の追加・削除でファイルが動かないことを確かめる起動試験 | Host の `workspace_action_adds_a_reference_without_moving_the_file`（run 53252357377）だけ |
+| M23.06 | 一部 | (a)(b) | 【起】別の Profile から資源の存在が漏れないことを確かめる起動試験と、`files-search-consent-reboot` の実行 | `FILES_SEARCH_CONSENT_REBOOT` は一度も実行されていない（5章） |
+| M23.07 | 一部 | (a)(b)（推測） | 【H】【起】アプリとエージェントの変更が Activity に残ることを確かめる起動試験 | 4章の根拠は Host だけ |
+| M23.08 | 一部 | (a)(b)（推測） | 【起】Files の変更の checkpoint と復元を確かめる起動試験 | Host の `files_read_authorized_rename_captures_a_real_wayback_snapshot`（run 53247818259）ほかだけ |
+| M24.02 | 一部 | (a)(b) | #1119（Data の空きが 0 のとき起動できない）の修正と、自動保存の障害で成功と表示しないことを確かめる起動試験 | `data-full`（run 53218519566）の「starts with Data completely full」が英日とも既知の失敗 |
+| M24.04 | 一部 | (a)(b) | 起動した Notes で前の版を選んで戻す画面 | `revision_restore_is_reversible_and_restore_as_copy_gets_new_object_ids`（run 53252357377）は Host だけ。`guest_written_notes_object_restores_and_returns` は CI で ignored |
+| M24.05 | 一部 | (a)(b) | 【H】日本語の検索の起動試験（`home-search-setup` は英語だけ） | run 53220084270 は英語だけで、Home を入れた開発用の候補 |
+| M24.06 | 一部 | (a)(b) | 【H】【起】まとまった Activity を起動して確かめる試験 | Host の `one_notes_edit_batch_is_grouped_in_one_shared_activity_transaction`（run 53247818259）だけ |
+| M24.07 | 一部 | (b)（推測） | 【A】Albert を起動イメージに入れる実装と、別のアプリからの型付き参照の往復の起動試験 | `build_main_image.py` の `APPS` に Albert がない |
+| M25.01 | 一部 | (a)(b) | 【H】【起】Activity の画面で行為者の種類が見分けられることを確かめる起動試験 | 4章の根拠は Host だけ |
+| M25.02 | 一部 | (a)(b)（推測） | 【H】【起】失敗と一部失敗が本当のとおりに表示されることを確かめる起動試験 | 4章の根拠は Host だけ |
+| M25.03 | 一部 | (b) | 【H】Activity を開く画面（Home）を正式設定の起動イメージに入れる実装 | `notes-activity`（run 52437058789）は Home を入れた開発用の候補 |
+| M25.04 | 一部 | (b)（推測） | 【H】【起】戻せる出来事が取り消し・復元に届くことを確かめる起動試験 | 4章の根拠は Host だけ |
+| M25.05 | 一部 | (a)(b)（推測） | 【H】【起】戻せない出来事に「元に戻す」が出ないことを確かめる起動試験 | 4章の根拠は Host だけ |
+| M25.06 | 一部 | (b) | Wayback から文書を戻す画面 | `notes_restore_keeps_its_activity_and_exact_saved_revision`（run 53247818259）と `crates/nagi-wayback`（run 53247555686）は Host だけ。起動した Notes に前の版を選ぶ画面はない（M24.04） |
+| M25.07 | 一部 | (b)（推測） | 【起】複製として戻すことを確かめる起動試験（戻す画面の有無は未確認） | `notes_restore_as_copy_keeps_reference_targets_and_distinct_history`（run 53247818259）ほか Host だけ |
+| M25.08 | 一部 | (a)(b)（推測） | 【起】掃除のあとも固定した checkpoint が残ることを確かめる起動試験 | Host の `checkpoint_timeline_preserves_pinned_checkpoint_after_cleanup`（run 53252357377）ほかだけ |
+| M25.09 | 一部 | (a)(b)（推測） | 【H】【起】Activity の表示で秘密の中身が出ないことを確かめる起動試験 | 4章の根拠は Host だけ |
+| M26.01 | 一部 | (a)(b) | 【H】Home を正式設定の起動イメージに入れる実装と、導入・起動可否の変化が一覧に出ることの起動試験 | `HOME_REGISTRY_OPEN`（run 52430550134、版が古い）は Home を入れた開発用の候補 |
+| M26.02 | 一部 | (a)(b) | 【H】【起】起動できないパッケージを起動できると見せないことを確かめる起動試験 | Host の `package_service_entries_merge_with_first_party_registry_as_unlaunchable_apps`（run 53247818259）だけ |
+| M26.03 | 一部 | (a)(b) | 【H】日本語の横断検索の起動試験（`home-search-setup` は英語だけ） | run 53220084270 は英語だけで、Home を入れた開発用の候補 |
+| M26.04 | 一部 | (a)(b) | 【H】【起】別の Profile の私的な結果が除かれることを確かめる起動試験 | `home-search-setup`（run 53220084270）は同意の前と取消しの後まで |
+| M26.05 | 一部 | (a)(b) | 【H】【起】古い照会が新しい結果を上書きしないことを確かめる起動試験 | 4章の根拠は Host だけ |
+| M26.06 | 一部 | (a)(b) | 【H】【起】AI を切った字句検索を起動して確かめる試験 | 4章の根拠は Host だけ |
+| M26.07 | 一部 | (a)(b) | 【H】結果の操作が型付きの `OpenObject` として届くことを確かめる起動試験 | `home-search-setup`（run 53220084270）は開く結果まで |
+| M27.01 | 一部 | (b) | 【A】Albert を起動イメージに入れる実装と、実際の HTTPS サイトを描く起動試験 | `build_main_image.py` の `APPS` に Albert がない |
+| M27.02 | 一部 | (b) | 【A】実ブラウザーのページと選択を公開の Context で渡す経路の起動試験 | 同上 |
+| M27.03 | 一部 | (b) | 【A】ブラウザーのセッション・履歴・ブックマークを再起動で戻す起動試験 | 同上 |
+| M27.04 | 一部 | (b) | 【A】Albert のページを別の一人称アプリに渡して読み戻す起動試験 | 同上 |
+| M27.05 | 一部 | (a)(b) | 【T】Terminal を正式設定の起動イメージに入れる実装 | `RELEASE_SYSTEM_PACKAGES` の `terminal.xapp` は `nagi_dev_terminal_input_acceptance` のときだけ。`TERMINAL_INPUT`（run 52491276717）は開発用の候補 |
+| M28.01 | 一部 | (a)(b) | 【H】【T】【A】【AI】基準の作業一式を同時に動かす起動イメージと、その計測 | run 51906552919 は合成の負荷で、基準の作業一式ではない |
+| M28.02 | 一部 | (a)(b) | 【H】【AI】AI・背景の仕事が競合する中での入力から画面変化までの計測 | run 51906552919 は合成の負荷。#1141（Notes を開く時間が伸びる）も残る |
+| M28.04 | 一部（推測） | (a)(b) | 【AI】モデルの生成中と不使用の時の応答と資源を比べる計測の実行 | `files-m28-real-ai.yml` の「Measure …」の手順は #1668 以降すべて skipped（例: run 53244704555） |
+| M28.05 | 一部 | (a)(b) | 【起】ゲスト内のメモリとハンドルを1回の長い起動の中で測る試験 | run 52464668339・51514097697 はホスト側の QEMU のプロセスの値 |
+| M28.06 | 一部 | (a)(b)（推測） | 【起】拒否・取り消した権限が再起動後も拒否されることを target で確かめる起動試験 | Host の `committed_revoke_and_explicit_deny_survive_a_fresh_host_process`（run 53247555686）だけ |
+| M28.07 | 一部 | (a)(b) | 【起】target で1つのサービスをクラッシュさせて関係のない状態が壊れないことを確かめる注入の起動試験 | Host の `one_service_crash_loop_does_not_disturb_a_peers_restart_state`（run 53252357377）ほかだけ。#1668 の PID 1 の選択はコンパイルとリンクまで |
+| M28.08 | 一部 | (a)(b) | #1119（Data の空きが 0 のとき起動できない）の修正と、サービス単体の再起動をまたぐ保存の起動試験 | `data-full`・`data-full-start`（run 53218519566）が英日とも既知の失敗 |
+| M28.09 | 一部（推測） | (a)(b) | 【H】【AI】モデルの実行環境なしを明示し、Home・Search の AI の部分が「使えない」を返すことを確かめる起動試験 | 毎日の起動（run 53218519566）にモデルの媒体はないが、AI なしを目的にした試験ではない |
+| M28.10 | 一部 | (a)(b)（推測） | 【H】【T】【A】代表アプリのキー操作と焦点の経路を Home・Terminal・Albert を入れずに確かめる起動試験 | `FIVE_APP_INPUT`（run 52761773303）と `TERMINAL_INPUT`（run 52491276717）は開発用の候補で、Albert は入っていない |
+| M29.01 | 一部 | (a)(b) | Linux 製品の固定入力から未署名の出力一式を別の clean checkout で作り直す仕組み | `two_clean_checkouts_rebuild_the_same_host_artifact_and_fingerprint`（run 53247555686）は Host の成果物だけ |
+| M29.07 | 一部 | (a)(b) | 【起】別の構成か選定した実機での起動試験 | 起動試験の記録は同じ QEMU 構成（q35、4 vCPU、8 GiB）だけ |
 
 ### (c) 本人の判断が要る
 
