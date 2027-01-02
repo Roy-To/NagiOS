@@ -378,6 +378,36 @@ mod tests {
                 Ok(expected)
             );
         }
+        // A damaged policy is an error for the protected operation, and a
+        // restriction does not replace it with a new document.
+        let mut other_policy = other_policy;
+        let revision = other_policy
+            .provider
+            .read_confirmed(ObjectId(42))
+            .unwrap()
+            .unwrap()
+            .revision;
+        assert!(matches!(
+            other_policy.with_active_snapshot(|key, provider| {
+                provider.compare_and_replace(key, Some(revision), b"{\"schema_version\":1")
+            }),
+            Ok(ConditionalWriteOutcome::Applied { .. })
+        ));
+        drop(other_policy);
+        let mut other_policy = open(&other);
+        assert_eq!(
+            other_policy.restrict_permission(
+                registry.clone(),
+                &request,
+                PermissionPolicyChange::Deny,
+                now,
+            ),
+            Ok(PermissionPolicyOutcome::Unavailable)
+        );
+        assert_eq!(
+            reason(&other_policy),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        );
         assert_eq!(reason(&reopened), Ok(DecisionReason::ExplicitlyDenied));
         selected.revoke().unwrap();
         assert_eq!(

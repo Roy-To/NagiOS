@@ -600,13 +600,8 @@ impl UnlockInput {
 
 pub(super) struct ConsoleKey {
     pub(super) event: InputEvent,
-    #[cfg(all(
-        linux_task24_owner_co_location,
-        linux_task24_initial_login_runtime,
-        linux_task24_notes_consumer,
-        linux_dev_notes_performance,
-        not(nagi_release_build)
-    ))]
+    /// Kernel-origin time from this evdev record, available only when PID 1
+    /// successfully selected CLOCK_MONOTONIC for the retained device.
     pub(super) monotonic_ns: Option<u64>,
 }
 
@@ -616,8 +611,22 @@ pub(super) enum DesktopInput {
     Idle,
     /// A record that is not a key edge was consumed; more may be waiting.
     Other,
-    Key(InputEvent),
+    Key(ConsoleKey),
     SyncLost,
+}
+
+fn evdev_monotonic_ns(data: &[u8; 24]) -> Option<u64> {
+    // Linux x86-64 input_event stores a native timeval before type/code/value.
+    // EVIOCSCLOCKID is set on this exact FD before any reads are accepted.
+    let seconds = i64::from_ne_bytes(data[0..8].try_into().ok()?);
+    let micros = i64::from_ne_bytes(data[8..16].try_into().ok()?);
+    if seconds < 0 || !(0..1_000_000).contains(&micros) {
+        return None;
+    }
+    u64::try_from(seconds)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(micros).ok()?.checked_mul(1_000)?)
 }
 
 #[derive(Debug)]
@@ -681,6 +690,7 @@ pub(super) struct BootOwnerConsole {
         not(nagi_release_build)
     ))]
     keyboard_clock_ready_ns: Option<u64>,
+    keyboard_clock_is_monotonic: bool,
     keyboard: File,
     discard_until_sync_report: bool,
     framebuffer: Framebuffer,
@@ -703,6 +713,13 @@ impl BootOwnerConsole {
         if unsafe { ioctl(keyboard.as_raw_fd(), EVIOCGRAB, 1i32) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        // Surface confirmation guards need an event's kernel-origin time, not
+        // the later time at which PID 1 happened to drain its input queue.
+        // If the device rejects this clock selection, the event stays usable
+        // for ordinary input but carries no trusted timestamp.
+        const EVIOCSCLOCKID: u64 = 0x4004_45a0;
+        let keyboard_clock_is_monotonic =
+            unsafe { ioctl(keyboard.as_raw_fd(), EVIOCSCLOCKID, &libc::CLOCK_MONOTONIC) == 0 };
         #[cfg(all(
             linux_task24_owner_co_location,
             linux_task24_initial_login_runtime,
@@ -710,16 +727,9 @@ impl BootOwnerConsole {
             linux_dev_notes_performance,
             not(nagi_release_build)
         ))]
-        let keyboard_clock_ready_ns =
-            crate::task24_notes_performance::monotonic_ns().and_then(|before| {
-                // Linux x86-64 EVIOCSCLOCKID takes a pointer to a clockid_t.
-                const EVIOCSCLOCKID: u64 = 0x4004_45a0;
-                // SAFETY: the retained evdev FD is live and ioctl reads one clockid_t.
-                let result =
-                    unsafe { ioctl(keyboard.as_raw_fd(), EVIOCSCLOCKID, &libc::CLOCK_MONOTONIC) };
-                (result == 0)
-                    .then(|| crate::task24_notes_performance::monotonic_ns().unwrap_or(before))
-            });
+        let keyboard_clock_ready_ns = keyboard_clock_is_monotonic
+            .then(crate::task24_notes_performance::monotonic_ns)
+            .flatten();
         let framebuffer = Framebuffer::open()?;
         let pixels = vec![0; (SURFACE_WIDTH * SURFACE_HEIGHT) as usize];
         #[cfg(nagi_release_build)]
@@ -735,6 +745,7 @@ impl BootOwnerConsole {
                 not(nagi_release_build)
             ))]
             keyboard_clock_ready_ns,
+            keyboard_clock_is_monotonic,
             keyboard,
             discard_until_sync_report: false,
             framebuffer,
@@ -927,6 +938,21 @@ impl BootOwnerConsole {
             self.frame_presented.store(false, Ordering::Release);
             return Err(io::Error::other(KeyboardEventsLost));
         }
+        let monotonic_ns = self
+            .keyboard_clock_is_monotonic
+            .then(|| evdev_monotonic_ns(&data))
+            .flatten();
+        #[cfg(all(
+            linux_task24_owner_co_location,
+            linux_task24_initial_login_runtime,
+            linux_task24_notes_consumer,
+            linux_dev_notes_performance,
+            not(nagi_release_build)
+        ))]
+        let monotonic_ns = monotonic_ns.filter(|timestamp| {
+            self.keyboard_clock_ready_ns
+                .is_some_and(|ready_ns| *timestamp >= ready_ns)
+        });
         Ok(
             (event_type == libnagi::INPUT_EVENT_KEY && (value == 0 || value == 1)).then(|| {
                 ConsoleKey {
@@ -935,20 +961,7 @@ impl BootOwnerConsole {
                         code,
                         value,
                     },
-                    #[cfg(all(
-                        linux_task24_owner_co_location,
-                        linux_task24_initial_login_runtime,
-                        linux_task24_notes_consumer,
-                        linux_dev_notes_performance,
-                        not(nagi_release_build)
-                    ))]
-                    monotonic_ns: self
-                        .keyboard_clock_ready_ns
-                        .filter(|_| value == 1)
-                        .and_then(|ready_ns| {
-                            crate::task24_notes_performance::evdev_monotonic_ns(&data)
-                                .filter(|received_ns| *received_ns >= ready_ns)
-                        }),
+                    monotonic_ns,
                 }
             }),
         )
@@ -1026,7 +1039,7 @@ impl BootOwnerConsole {
             return Ok(DesktopInput::Idle);
         }
         match self.read_key_event() {
-            Ok(Some(key)) => Ok(DesktopInput::Key(key.event)),
+            Ok(Some(key)) => Ok(DesktopInput::Key(key)),
             Ok(None) => Ok(DesktopInput::Other),
             Err(error)
                 if error
@@ -1339,6 +1352,19 @@ mod tests {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
+    #[test]
+    fn evdev_monotonic_timestamp_is_checked_and_converted_to_nanoseconds() {
+        let mut data = [0; 24];
+        data[0..8].copy_from_slice(&2i64.to_ne_bytes());
+        data[8..16].copy_from_slice(&345_678i64.to_ne_bytes());
+        assert_eq!(evdev_monotonic_ns(&data), Some(2_345_678_000));
+
+        data[8..16].copy_from_slice(&1_000_000i64.to_ne_bytes());
+        assert_eq!(evdev_monotonic_ns(&data), None);
+        data[0..8].copy_from_slice(&(-1i64).to_ne_bytes());
+        assert_eq!(evdev_monotonic_ns(&data), None);
+    }
+
     struct ClearOutputProbe {
         blank_results: VecDeque<bool>,
         write_failures: usize,
@@ -1525,6 +1551,7 @@ mod tests {
                 not(nagi_release_build)
             ))]
             keyboard_clock_ready_ns: None,
+            keyboard_clock_is_monotonic: false,
             keyboard,
             discard_until_sync_report: false,
             framebuffer: Framebuffer {

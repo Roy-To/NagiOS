@@ -34,6 +34,11 @@ pub enum Request {
         id: u64,
         revision: u64,
     },
+    RestoreRevision {
+        id: u64,
+        saved_revision: u64,
+        expected_revision: u64,
+    },
     Commit {
         expected_revision: u64,
         /// Canonical stored Notes document, decoded and validated by the owner.
@@ -44,10 +49,22 @@ pub enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
-    Listed { notes: Vec<WireSummary> },
-    Loaded { document: Option<String> },
-    Committed { document: String },
-    Rejected { error: WireStoreError },
+    Listed {
+        notes: Vec<WireSummary>,
+    },
+    Loaded {
+        document: Option<String>,
+    },
+    Committed {
+        document: String,
+    },
+    Restored {
+        document: String,
+        activity_recorded: bool,
+    },
+    Rejected {
+        error: WireStoreError,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,6 +106,36 @@ impl OwnerChannelNoteStore {
         })
     }
 
+    /// Restore one exact revision through the existing child owner.
+    pub fn restore_saved_revision(
+        &self,
+        id: ObjectId,
+        saved_revision: u64,
+        expected_revision: u64,
+    ) -> Result<(NoteDocument, bool), StoreError> {
+        match self.round_trip(Request::RestoreRevision {
+            id: id.0,
+            saved_revision,
+            expected_revision,
+        })? {
+            Reply::Restored {
+                document,
+                activity_recorded,
+            } => {
+                let note = decode_document(document).map_err(|_| StoreError::OutcomeUnknown)?;
+                if note.id != id
+                    || Some(note.revision) != expected_revision.checked_add(1)
+                    || note.deleted
+                {
+                    return Err(StoreError::OutcomeUnknown);
+                }
+                Ok((note, activity_recorded))
+            }
+            Reply::Rejected { error } => Err(error.into()),
+            _ => Err(StoreError::OutcomeUnknown),
+        }
+    }
+
     fn round_trip(&self, request: Request) -> Result<Reply, StoreError> {
         let mut stream = self
             .stream
@@ -112,7 +159,8 @@ impl OwnerChannelNoteStore {
                             Request::Load { .. } | Request::LoadRevision { .. },
                             Reply::Loaded { .. },
                         )
-                        | (Request::Commit { .. }, Reply::Committed { .. }) => Ok(reply),
+                        | (Request::Commit { .. }, Reply::Committed { .. })
+                        | (Request::RestoreRevision { .. }, Reply::Restored { .. }) => Ok(reply),
                         _ => Err(invalid_frame()),
                     }
                 })
@@ -122,7 +170,10 @@ impl OwnerChannelNoteStore {
             Err(error) => {
                 // A partial transfer leaves reply framing unusable.
                 *stream = None;
-                if matches!(request, Request::Commit { .. }) {
+                if matches!(
+                    request,
+                    Request::Commit { .. } | Request::RestoreRevision { .. }
+                ) {
                     Err(StoreError::OutcomeUnknown)
                 } else {
                     Err(map_transport_error(error))
@@ -275,6 +326,7 @@ pub fn dispatch_observing_commit(
     committed: impl FnOnce(u64, &crate::NoteDocument),
 ) -> Reply {
     match request {
+        Request::RestoreRevision { .. } => rejected(StoreError::Unavailable),
         Request::List { include_deleted } => match store.list(include_deleted) {
             Ok(notes) => Reply::Listed {
                 notes: notes.into_iter().map(Into::into).collect(),
@@ -322,6 +374,13 @@ pub fn dispatch_observing_commit(
     }
 }
 
+pub fn restored(note: &NoteDocument, activity_recorded: bool) -> Reply {
+    Reply::Restored {
+        document: encode_stored(note),
+        activity_recorded,
+    }
+}
+
 pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
     read_message(reader, MAX_REQUEST)
 }
@@ -330,18 +389,19 @@ pub fn write_reply(writer: &mut impl Write, reply: &Reply) -> io::Result<()> {
     write_message(writer, reply, MAX_REPLY)
 }
 
-/// Encode a bounded reply frame. If a valid owner result cannot fit in the
-/// existing reply limit, replace it with the existing `Unavailable` result;
-/// this keeps the wire schema and the maximum frame size unchanged.
+/// Encode a bounded reply frame. A result that cannot fit is unavailable
+/// for a read. For a completed mutation the caller must read back the
+/// document to resolve what was saved.
 pub fn encode_reply_frame_or_unavailable(reply: &Reply) -> io::Result<Vec<u8>> {
     let mut frame = Vec::new();
     match write_reply(&mut frame, reply) {
         Ok(()) => Ok(frame),
         Err(error) if error.kind() == io::ErrorKind::InvalidData && frame.is_empty() => {
-            let rejected = Reply::Rejected {
-                error: WireStoreError::Unavailable,
+            let error = match reply {
+                Reply::Committed { .. } | Reply::Restored { .. } => WireStoreError::OutcomeUnknown,
+                _ => WireStoreError::Unavailable,
             };
-            write_reply(&mut frame, &rejected)?;
+            write_reply(&mut frame, &Reply::Rejected { error })?;
             Ok(frame)
         }
         Err(error) => Err(error),
@@ -467,7 +527,7 @@ fn decode_document(input: String) -> Result<NoteDocument, StoreError> {
         .map_err(|error| StoreError::Corrupt(error.to_string()))
 }
 
-fn rejected(error: StoreError) -> Reply {
+pub fn rejected(error: StoreError) -> Reply {
     Reply::Rejected {
         error: match error {
             StoreError::RevisionConflict { expected, actual } => {
@@ -541,6 +601,49 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn restore_reply_keeps_document_success_separate_from_activity() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let id = ObjectId(7);
+        let mut note = NoteDocument::new(id, "Restored".to_owned(), Timestamp(3));
+        note.revision = 4;
+        let expected = note.clone();
+        let responder = std::thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut peer).unwrap(),
+                Request::RestoreRevision {
+                    id: 7,
+                    saved_revision: 1,
+                    expected_revision: 3
+                }
+            ));
+            write_reply(&mut peer, &restored(&note, false)).unwrap();
+        });
+        let store = OwnerChannelNoteStore::new(client).unwrap();
+        assert_eq!(
+            store.restore_saved_revision(id, 1, 3),
+            Ok((expected, false))
+        );
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn lost_restore_reply_is_unknown() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let responder = std::thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut peer).unwrap(),
+                Request::RestoreRevision { .. }
+            ));
+        });
+        let store = OwnerChannelNoteStore::new(client).unwrap();
+        assert_eq!(
+            store.restore_saved_revision(ObjectId(7), 1, 3),
+            Err(StoreError::OutcomeUnknown)
+        );
+        responder.join().unwrap();
+    }
 
     #[test]
     fn owner_channel_bounds_silent_owner_round_trip() {
@@ -815,6 +918,28 @@ mod tests {
         assert_eq!(store.load(ObjectId(0x2401)), Err(StoreError::Unavailable));
         assert!(store.list(false).unwrap().is_empty());
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn owner_channel_oversized_completed_mutations_require_readback() {
+        let document = "x".repeat(MAX_REPLY);
+        for reply in [
+            Reply::Committed {
+                document: document.clone(),
+            },
+            Reply::Restored {
+                document,
+                activity_recorded: true,
+            },
+        ] {
+            let frame = encode_reply_frame_or_unavailable(&reply).unwrap();
+            assert!(matches!(
+                read_message::<Reply>(&mut frame.as_slice(), MAX_REPLY).unwrap(),
+                Reply::Rejected {
+                    error: WireStoreError::OutcomeUnknown
+                }
+            ));
+        }
     }
 
     #[test]

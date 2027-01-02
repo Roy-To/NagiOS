@@ -83,6 +83,7 @@ pub(super) fn flush_input<T: Copy>(
 pub(super) struct AppKey {
     pub(super) code: u16,
     pub(super) pressed: bool,
+    pub(super) monotonic_ns: Option<u64>,
 }
 
 /// One pass reads no more than the kernel can hold for this reader, so a key
@@ -199,6 +200,7 @@ impl AppKeyInput {
                         .extend(self.pressed.first().map(|&code| AppKey {
                             code,
                             pressed: false,
+                            monotonic_ns: None,
                         }));
                 }
             }
@@ -426,7 +428,11 @@ mod tests {
     const ESCAPE: u16 = 1;
 
     const fn key(code: u16, pressed: bool) -> AppKey {
-        AppKey { code, pressed }
+        AppKey {
+            code,
+            pressed,
+            monotonic_ns: None,
+        }
     }
 
     /// The kernel's evdev client buffer: unread records are thrown away and
@@ -847,6 +853,7 @@ mod tests {
         let pressed = AppKey {
             code: 42,
             pressed: true,
+            monotonic_ns: None,
         };
         let released = AppKey {
             pressed: false,
@@ -857,6 +864,7 @@ mod tests {
         input.queue(AppKey {
             code: 44,
             pressed: true,
+            monotonic_ns: None,
         });
         assert!(!input.flush(&send).unwrap());
 
@@ -870,6 +878,7 @@ mod tests {
         let fresh = AppKey {
             code: 45,
             pressed: true,
+            monotonic_ns: None,
         };
         input.queue(fresh);
         assert!(input.flush(&send).unwrap());
