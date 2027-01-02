@@ -88,7 +88,7 @@ jobs:
               docs_only=false
             fi
             case "$path" in
-              .github/workflows/ci.yml|tools/linux-boot/release_system_image.py|tools/linux-boot/system_verity.py|tools/linux-boot/test_system_image_reproducibility.py)
+              .github/workflows/ci.yml|tools/linux-boot/build_main_image.py|tools/linux-boot/release_system_image.py|tools/linux-boot/system_verity.py|tools/linux-boot/test_build_main_image.py|tools/linux-boot/test_system_image_reproducibility.py)
                 m29_repro=true
                 ;;
             esac
@@ -625,7 +625,7 @@ jobs:
     needs: change-scope
     if: needs.change-scope.outputs.m29_repro == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -633,7 +633,7 @@ jobs:
       - name: Install pinned e2fsprogs
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y e2fsprogs=1.47.0-2.4~exp1ubuntu4.1
+          sudo apt-get install --no-install-recommends -y e2fsprogs=1.47.0-2.4~exp1ubuntu4.1 openssl curl
       - name: Verify pinned e2fsprogs and System image reproducibility
         shell: bash
         run: |
@@ -645,6 +645,48 @@ jobs:
           command -v e2fsck
           python3 -B -m unittest discover -s tools/linux-boot \
             -p 'test_system_image_reproducibility.py' -v
+      - name: Install pinned Rust toolchain and Linux musl target
+        run: |
+          rustup toolchain install nightly-2025-08-01 --profile minimal \
+            --component rust-src --target x86_64-unknown-linux-musl
+          cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
+            -p nagi-bootstrap -- fetch
+      - name: Fetch and verify the published v0.1.1 kernel and initramfs
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir v011
+          cd v011
+          base=https://github.com/Roy-To/NagiOS/releases/download/v0.1.1
+          for asset in kernel.bzImage initramfs.cpio; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              --output "$asset" "$base/$asset"
+          done
+          sha256sum --check <<'SUMS'
+          e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e  kernel.bzImage
+          ff38c0ab1d744741848454ac5ce1e931045d4a9eaa8249732152cfad3d68e023  initramfs.cpio
+          SUMS
+      - name: Build twice and compare the unsigned output projection
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "2"
+          E2FSPROGS_FAKE_TIME: "1700000000"
+        run: |
+          test_uuid='b31f0417-8624-4768-a80d-c9d555bc060a'
+          shared_target="$RUNNER_TEMP/m29-projection-target"
+          python3 -B tools/linux-boot/build_main_image.py . "$RUNNER_TEMP/v011" \
+            "$RUNNER_TEMP/m29-build-a" "$RUNNER_TEMP/m29-bundle-a" \
+            --unsigned-projection-output "$RUNNER_TEMP/m29-projection-a.json" \
+            --test-data-filesystem-uuid "$test_uuid" --test-e2fs-time 1700000000 \
+            --cargo-target-dir "$shared_target"
+          python3 -B tools/linux-boot/build_main_image.py . "$RUNNER_TEMP/v011" \
+            "$RUNNER_TEMP/m29-build-b" "$RUNNER_TEMP/m29-bundle-b" \
+            --unsigned-projection-output "$RUNNER_TEMP/m29-projection-b.json" \
+            --test-data-filesystem-uuid "$test_uuid" --test-e2fs-time 1700000000 \
+            --cargo-target-dir "$shared_target"
+          cmp "$RUNNER_TEMP/m29-projection-a.json" "$RUNNER_TEMP/m29-projection-b.json"
+          if cmp -s "$RUNNER_TEMP/m29-bundle-a/system.raw" "$RUNNER_TEMP/m29-bundle-b/system.raw"; then
+            exit 1
+          fi
   task24-release-dev-entry-gate:
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
