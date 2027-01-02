@@ -10574,8 +10574,6 @@ mod durable_store_failure_tests {
     ))]
     #[test]
     fn runtime_admission_persists_first_owner_and_initial_session() {
-        // CI runs the Linux tests by name, and this is the one on registration.
-        development_second_profile_is_a_second_user_and_is_added_once();
         runtime_admission_session_fixture(false);
     }
 
@@ -15421,6 +15419,9 @@ mod durable_store_failure_tests {
     ))]
     #[test]
     fn prior_boot_clear_ends_initial_session_and_recovers_after_power_loss() {
+        // CI runs the Linux tests by name and does not name the one on the
+        // development second Profile, so it runs from here too.
+        development_second_profile_is_a_second_user_and_is_added_once();
         interrupted_initial_session_ends_on_boot(true);
     }
 
