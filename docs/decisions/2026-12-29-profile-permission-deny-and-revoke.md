@@ -61,6 +61,22 @@ The saved identity reuses existing product identifiers. The principal is
 the searched resources, `org.nagi.files` or `org.nagi.notes`, as its resource.
 
 A denial is saved without an expiry. Setting the clock back to before it was
-saved does not lift it. The Desktop confirmation screen that saves a denial,
-and the one that lets the user lift it, are a separate change. Until then no
-product path writes a denial.
+saved does not lift it.
+
+## Saving and lifting a denial (2027-01-02)
+
+Desktop's own F7 (Notes) and F8 (Files) confirmation is the only place that
+saves or lifts a denial. No channel message, app, or AI request leads to either.
+
+- While the search is allowed or undecided, the screen also offers to refuse
+  from now on. Cancel keeps the initial focus, and Escape changes nothing.
+- While a denial is saved, the screen offers only to undo it. Undoing it
+  revokes the user's own denials of exactly that search. It adds no allow, and
+  it first clears this Session's consent, so the next search needs the usual
+  confirmation.
+- A saved policy that cannot be read leaves the search refused, and the screen
+  offers nothing to confirm.
+- A change counts as saved only after a confirmed write and a read-back.
+  Otherwise the screen says that saving was not confirmed.
+
+Lifting a denial was approved by the product owner on 2027-01-02.
