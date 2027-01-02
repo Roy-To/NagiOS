@@ -3,6 +3,7 @@
 
 import contextlib
 import hashlib
+import itertools
 import json
 import re
 import tempfile
@@ -34,6 +35,13 @@ def identity(*events):
 
 
 SERIAL = [*identity("starting", "ready"), *app_launches()]
+PRINTK = "[   42.000001] random: crng reseeded"
+
+
+def interrupted(line):
+    """The line with a kernel line written into it, at every position."""
+    for cut in range(1, len(line) + 1):
+        yield cut, [line[:cut] + PRINTK, line[cut:]]
 
 
 def failed(inside, elsewhere=()):
@@ -126,10 +134,50 @@ class CrashTests(unittest.TestCase):
                          {self.NO_RELAUNCH})
         self.assertEqual(self.failed(lines=()), set(subject.CRASH_CHECKS))
 
+    def test_a_relaunch_line_cut_by_the_kernel_fails(self):
+        for cut, parts in interrupted("nagi-init: release app launch=10 start"):
+            with self.subTest(cut=cut):
+                self.assertEqual(self.failed(lines=[*SERIAL, *parts]), {self.NO_RELAUNCH})
+        # Joined to the output of another process, or not finished.
+        for line in ("worker: nagi-init: release app launch=10 start",
+                     "nagi-init: release app launch=10 sta"):
+            with self.subTest(line=line):
+                self.assertEqual(self.failed(lines=[*SERIAL, line]), {self.NO_RELAUNCH})
+
+    def test_records_cut_any_number_of_times_fail(self):
+        start = "nagi-init: release app launch=10 start"
+        for record, check, part, whole in (
+                (start, self.NO_RELAUNCH, subject.APP_PART, subject.APP_LINE),
+                (identity("crashed")[0], self.IDENTITY, subject.SERVICE_PART, subject.SERVICE_LINE)):
+            self.assertFalse(subject.damaged([*SERIAL, PRINTK, record, PRINTK], part, whole))
+            for first, second in itertools.combinations(range(1, len(record) + 1), 2):
+                lines = [record[:first] + PRINTK, record[first:second] + PRINTK, record[second:]]
+                self.assertTrue(subject.damaged(lines, part, whole), lines)
+            pieces = [letter + PRINTK for letter in record]
+            self.assertEqual(self.failed(lines=[*SERIAL, *pieces]), {check})
+            # Two kernel lines at the same place, and the parts that hide every name.
+            self.assertEqual(self.failed(lines=[
+                *SERIAL, record[:20] + PRINTK, PRINTK, record[20:32] + PRINTK, record[32:]]), {check})
+
+    def test_an_identity_line_cut_by_the_kernel_fails(self):
+        for cut, parts in interrupted(identity("crashed")[0]):
+            with self.subTest(cut=cut):
+                self.assertEqual(self.failed(lines=[*SERIAL, *parts]), {self.IDENTITY})
+
+    def test_other_pid1_and_kernel_lines_are_not_damage(self):
+        self.assertEqual(self.failed(lines=[
+            *SERIAL, PRINTK, "nagi-init: release app keyboard sync losses=0",
+            "nagi-init: release app worker still draining after cancellation",
+            "nagi-init: service-lifecycle service=nagi.notes catalog_generation=1 "
+            "launch_generation=1 event=retired",
+            "NAGI_DEV_EXAMPLE service=nagi.identity catalog_generation=1 launch_instance_id=1"]), set())
+
     def test_files_and_identity_must_outlive_the_crashes(self):
         self.assertEqual(self.failed(PASSING - {"idprobe-finished"}), {self.REOPENED})
-        for events in ((), ("starting",), ("starting", "ready", "crashed"),
-                       ("starting", "ready", "starting", "ready")):
+        for events in ((), ("starting",), ("starting", "ready", "starting", "ready"),
+                       *(("starting", "ready", end) for end in (
+                           "stopped", "crashed", "exit_unknown", "quarantined", "retired",
+                           "retirement_unresolved"))):
             with self.subTest(events=events):
                 self.assertEqual(self.failed(lines=[*identity(*events), *app_launches()]), {self.IDENTITY})
 
@@ -138,6 +186,8 @@ class CrashTests(unittest.TestCase):
         self.assertIn('"nagi-init: release app launch={} {}"', source)
         for end in ("stopped", "killed", "crashed", "exit_unknown"):
             self.assertIn(f'"exit={end}"', source)
+        for event in re.search(r"event=\(([a-z_|]+)\)", subject.SERVICE_LINE.pattern)[1].split("|"):
+            self.assertIn(f'=> "{event}"', source)
         desktop = (REPO / "user/nagi-init/src/linux_release_desktop.rs").read_text()
         # The start line comes before the only call that launches an app.
         self.assertEqual(desktop.count("let chosen = match launch("), 1)
@@ -224,8 +274,8 @@ class LaunchTests(unittest.TestCase):
         def lines():
             ended = min(len(names), 7)
             found = app_launches(ENDS[:ended], still_open=len(names) > ended)
-            if relaunch and ended == 7 and len(names) == 7:
-                found.append("nagi-init: release app launch=9 start")
+            if ended == 7 and len(names) == 7:
+                found.extend(relaunch)
             return found
 
         def sleep(seconds):
@@ -237,8 +287,12 @@ class LaunchTests(unittest.TestCase):
             return subject.launch_probes(guest, Path("data"), timeout=0, quiet=5)
 
     def test_unreadable_data_does_not_hide_a_relaunch_after_the_last_crash(self):
-        self.assertIs(self.quiet_time(relaunch=False), False)
-        self.assertIs(self.quiet_time(relaunch=True), True)
+        start = "nagi-init: release app launch=9 start"
+        self.assertIs(self.quiet_time(relaunch=()), False)
+        self.assertIs(self.quiet_time(relaunch=[start]), True)
+        for cut, parts in interrupted(start):
+            with self.subTest(cut=cut):
+                self.assertIs(self.quiet_time(relaunch=parts), True)
 
     def test_a_launch_without_an_exit_line_stops_the_run(self):
         guest = mock.Mock()
@@ -299,7 +353,7 @@ class RunTests(unittest.TestCase):
 
 
     def test_a_restart_or_crash_during_the_launches_gives_no_receipt(self):
-        for log in ((), self.LOG * 2,
+        for log in ((), self.LOG * 2, ("Linux version 6.18.63-nagi (x86_64)", *self.LOG[1:]),
                     (*self.LOG, "Kernel panic - not syncing: Attempted to kill init!"),
                     (*self.LOG, "thread 'nagi-files' panicked at src/owner.rs:1:1:")):
             with self.subTest(log=log), self.assertRaisesRegex(ValueError, "one PID 1"):

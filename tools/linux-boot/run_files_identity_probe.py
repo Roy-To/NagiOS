@@ -39,7 +39,18 @@ CRASH = re.compile(rf"{PREFIX}crash-([0-9]+)")
 QUIET_SECONDS = 15
 # app_start_line() and app_exit_line() in
 # user/nagi-init/src/linux_service_lifecycle_log.rs.
-APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) (?:(start)|exit=([a-z_]+))")
+APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) "
+                      r"(?:(start)|exit=(stopped|crashed|killed|exit_unknown))")
+# Observation::line() in the same file, for any service.
+SERVICE_LINE = re.compile(
+    r"nagi-init: service-lifecycle service=(\S+) catalog_generation=[0-9]+ launch_generation=[0-9]+ "
+    r"event=(starting|ready|stopped|crashed|exit_unknown|quarantined|retired|retirement_unresolved)")
+# A line with a part of one of these, which is not the record alone, is damaged.
+APP_PART = re.compile(r"release app l|(?<![a-z_])launch=")
+# PID 1 writes a record in one call, so only the kernel can write inside it, and
+# the kernel writes whole lines that start with the time.
+KERNEL_LINE = re.compile(r"\[ *[0-9]+\.[0-9]{6}\][^\n]*\n")
+SERVICE_PART = re.compile(r"service-lifecycle|^[-a-z: ]*service=nagi\.identity ")
 # Order of FORGED_CALLER_FIELDS and refused_requests() in
 # apps/nagi-files/dev/identity_probe.rs.
 FORGED_CALLER_FIELDS = ("app_id", "user", "profile", "session")
@@ -114,6 +125,20 @@ def judge(inside: set[str], elsewhere: set[str]) -> dict[str, bool]:
     return checks
 
 
+def damaged(lines: list[str], part: re.Pattern, whole: re.Pattern) -> bool:
+    """Whether a PID 1 record was cut or joined to other text. The caller must
+    not read that as "no event". Without the kernel's lines, a record that they
+    cut any number of times is whole again and was not there before."""
+    rejoined = KERNEL_LINE.sub("", "".join(f"{line}\n" for line in lines)).splitlines()
+    found = []
+    for text in (lines, rejoined):
+        records = [line.strip() for line in text if part.search(line.strip())]
+        if not all(whole.fullmatch(record) for record in records):
+            return True
+        found.append(records)
+    return found[0] != found[1]
+
+
 def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
     """PID 1's own record: every launch it attempted, and how the ended ones ended."""
     events = [match.groups() for line in lines if (match := APP_LINE.fullmatch(line.strip()))]
@@ -123,7 +148,8 @@ def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
 
 def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[str, bool]:
     """`lines` is the serial log of the whole boot, `unprompted` whether PID 1
-    started an app in a quiet time. The last launch is still open at the end."""
+    started an app in a quiet time. The last launch is still open at the end.
+    A damaged record fails the checks that rest on it."""
     starts, exits = app_launches(lines)
     ends = [end for _, end in exits]
     ended = len(FORGED_CALLER_FIELDS) + CRASHES
@@ -133,18 +159,24 @@ def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[
     crashed = (recorded == set(range(CRASHES)) and len(ends) == ended
                and ends[-CRASHES:] == ["crashed"] * CRASHES and "crashed" not in ends[:-CRASHES])
     identity = identity_lifecycle("".join(f"{line}\n" for line in lines))
+    # identity_lifecycle() skips the states that it does not know, such as retired.
+    services = [match.groups() for line in lines if (match := SERVICE_LINE.fullmatch(line.strip()))]
+    only_ready = [event for service, event in services if service == "nagi.identity"] == ["starting", "ready"]
     return dict(zip(CRASH_CHECKS, (
         crashed,
-        in_turn and not unprompted,
+        in_turn and not unprompted and not damaged(lines, APP_PART, APP_LINE),
         crashed and FINISHED in inside,
-        crashed and identity == {"ready": True, "terminal": None},
+        crashed and only_ready and identity == {"ready": True, "terminal": None}
+        and not damaged(lines, SERVICE_PART, SERVICE_LINE),
     ), strict=True))
 
 
 def require_one_running_pid1(lines: list[str]) -> None:
     """One kernel start means one PID 1. Its Files owner is a thread, so a crash
-    there would also end a channel; Rust reports it on the serial console."""
-    if (sum("Linux version " in line for line in lines) != 1
+    there would also end a channel; Rust reports it on the serial console.
+    damaged() needs the time on the kernel's lines."""
+    started = [line for line in lines if "Linux version " in line]
+    if (len(started) != 1 or not KERNEL_LINE.search(f"{started[0]}\n")
             or any(marker in line for line in lines
                    for marker in (*FAILURE_MARKERS, "panicked at "))):
         raise ValueError("the launches were not all served by one PID 1 without a crash")
@@ -177,6 +209,7 @@ def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float
     """Open Files until every launch has left its record. True if PID 1 started
     an app in the `quiet` seconds after it reaped a crash, with no key pressed.
     PID 1's start lines decide this, so an unreadable Data copy cannot hide one.
+    A damaged line may be a start line and counts as one.
 
     Return pressed while the previous window is still open does nothing there:
     the list in that window is empty.
@@ -201,7 +234,9 @@ def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float
         wait_for_exit(guest, launch + 1, timeout)
         if launch >= forged:
             time.sleep(quiet)
-            if len(app_launches(guest.lines())[0]) != launch + 1:
+            lines = guest.lines()
+            if (len(app_launches(lines)[0]) != launch + 1
+                    or damaged(lines, APP_PART, APP_LINE)):
                 return True
         guest.pause()
     return False
