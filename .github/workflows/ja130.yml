@@ -1,0 +1,45 @@
+name: Minagi ELYZA Python wording check
+
+on:
+  pull_request:
+    paths:
+      - 'tools/ai-eval/**'
+      - '.github/workflows/ja130.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ja130-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-musl-cpu:
+    if: github.head_ref == 'bench/minagi-ja130-20261228' && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [elyza]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and inspect the AVX2 binary
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/files-llama"
+          df -h "$RUNNER_TEMP"
+          python3 -c 'from pathlib import Path; lines = Path("/proc/cpuinfo").read_text().splitlines(); flags = [set(line.split(":", 1)[1].split()) for line in lines if line.split(":", 1)[0].strip() == "flags"]; raise SystemExit(not flags or not {"avx", "avx2", "bmi2", "f16c", "fma", "sse4_2"} <= set.intersection(*flags))'
+          tools/llama/build-linux-musl.sh "$output" avx2
+          binary="$output/llama-server-avx2"
+          readelf -h "$binary"
+          headers=$(readelf -l "$binary")
+          entries=$(readelf -d "$binary")
+          if grep -q INTERP <<< "$headers" || grep -q NEEDED <<< "$entries"; then
+            echo "Expected a static AVX2 executable" >&2
+            exit 1
+          fi
+      - name: Measure synthetic cases without executing model output
+        run: python3 -B -u tools/ai-eval/run.py "${{ matrix.model }}" "$RUNNER_TEMP/files-llama/llama-server-avx2"
