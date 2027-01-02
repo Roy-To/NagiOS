@@ -166,10 +166,14 @@ fn a_provider_that_stops_by_itself_is_not_an_empty_answer() {
 #[test]
 fn descriptor_panic_is_generic_and_keeps_other_provider_results() {
     const DESCRIPTOR_PANIC_PAYLOAD: &str = "descriptor panic payload must stay private";
+    const SECOND_DESCRIPTOR_PANIC_PAYLOAD: &str =
+        "second descriptor panic payload must stay private";
     const ANSWER_PANIC_PAYLOAD: &str = "answer panic payload must stay private";
 
     let descriptor_panics: Arc<dyn SearchProvider> =
         Arc::new(DescriptorPanics(DESCRIPTOR_PANIC_PAYLOAD));
+    let second_descriptor_panics: Arc<dyn SearchProvider> =
+        Arc::new(DescriptorPanics(SECOND_DESCRIPTOR_PANIC_PAYLOAD));
     let answer_panics = provider("activity", |_| panic!("{ANSWER_PANIC_PAYLOAD}"));
     let unknown_id_result = provider("unknown", |_| {
         Ok(vec![SearchCandidate {
@@ -187,13 +191,20 @@ fn descriptor_panic_is_generic_and_keeps_other_provider_results() {
     let response = search(
         &coordinator(5_000),
         "plan",
-        &[descriptor_panics, answer_panics, unknown_id_result, healthy],
+        &[
+            descriptor_panics,
+            second_descriptor_panics,
+            answer_panics,
+            unknown_id_result,
+            healthy,
+        ],
     );
 
     assert_eq!(
         problems(&response),
         [
             ("activity", ProviderIssueKind::Failed(ProviderError::Failed)),
+            ("unknown", ProviderIssueKind::Failed(ProviderError::Failed)),
             ("unknown", ProviderIssueKind::Failed(ProviderError::Failed)),
         ]
     );
@@ -208,6 +219,7 @@ fn descriptor_panic_is_generic_and_keeps_other_provider_results() {
 
     let public_record = format!("{response:?}");
     assert!(!public_record.contains(DESCRIPTOR_PANIC_PAYLOAD));
+    assert!(!public_record.contains(SECOND_DESCRIPTOR_PANIC_PAYLOAD));
     assert!(!public_record.contains(ANSWER_PANIC_PAYLOAD));
 }
 
@@ -224,6 +236,20 @@ fn provider_panic_payloads_do_not_reach_stderr() {
             calls_from_hook.fetch_add(1, Ordering::SeqCst);
         }));
 
+        // Install the first wrapper, then model a host that replaces its
+        // process-wide hook before a later Home search.
+        let _ = search(&coordinator(5_000), "plan", &[healthy()]);
+        let later_hook_payloads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let payloads_from_hook = Arc::clone(&later_hook_payloads);
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(payload) = info.payload().downcast_ref::<&str>() {
+                payloads_from_hook
+                    .lock()
+                    .unwrap()
+                    .push((*payload).to_owned());
+            }
+        }));
+
         let descriptor_panics: Arc<dyn SearchProvider> =
             Arc::new(DescriptorPanics(DESCRIPTOR_PAYLOAD));
         let answer_panics = provider("activity", |_| panic!("{ANSWER_PAYLOAD}"));
@@ -233,9 +259,13 @@ fn provider_panic_payloads_do_not_reach_stderr() {
             &[descriptor_panics, answer_panics],
         );
         assert_eq!(previous_hook_calls.load(Ordering::SeqCst), 0);
+        assert!(later_hook_payloads.lock().unwrap().is_empty());
 
         let _ = std::panic::catch_unwind(|| panic!("ordinary panic"));
-        assert_eq!(previous_hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *later_hook_payloads.lock().unwrap(),
+            ["ordinary panic".to_owned()]
+        );
         return;
     }
 

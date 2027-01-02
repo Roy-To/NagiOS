@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,24 +20,10 @@ thread_local! {
     static SUPPRESS_PROVIDER_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
-static PROVIDER_PANIC_HOOK: Once = Once::new();
-
 struct ProviderPanicHookGuard(bool);
 
 impl ProviderPanicHookGuard {
     fn enter() -> Self {
-        PROVIDER_PANIC_HOOK.call_once(|| {
-            let previous_hook = panic::take_hook();
-            panic::set_hook(Box::new(move |info| {
-                let suppress = SUPPRESS_PROVIDER_PANIC_HOOK
-                    .try_with(|flag| flag.get())
-                    .unwrap_or(false);
-                if !suppress {
-                    previous_hook(info);
-                }
-            }));
-        });
-
         Self(SUPPRESS_PROVIDER_PANIC_HOOK.with(|flag| flag.replace(true)))
     }
 }
@@ -56,6 +42,23 @@ fn catch_provider_unwind<T>(
     // stderr or the application's records.
     let _guard = ProviderPanicHookGuard::enter();
     catch_unwind(AssertUnwindSafe(operation))
+}
+
+fn refresh_provider_panic_hook() {
+    // The process-wide hook may be replaced by the host between searches.
+    // Re-wrap the current hook at each search boundary so provider panics in
+    // this search stay private while ordinary panics still reach that hook.
+    if thread::panicking() {
+        return;
+    }
+    panic::update_hook(|previous_hook, info| {
+        let suppress = SUPPRESS_PROVIDER_PANIC_HOOK
+            .try_with(|flag| flag.get())
+            .unwrap_or(false);
+        if !suppress {
+            previous_hook(info);
+        }
+    });
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -501,6 +504,8 @@ impl SearchCoordinator {
                 provider_issues: Vec::new(),
             });
         }
+
+        refresh_provider_panic_hook();
 
         let mut issues = Vec::new();
         let mut seen_providers = BTreeSet::new();
