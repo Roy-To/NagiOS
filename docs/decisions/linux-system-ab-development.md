@@ -148,6 +148,13 @@ existing store with a recovery record. Account verification still uses
 the signed Data path. This synthetic trial does not migrate product
 Identity snapshots between attempts.
 
+The readback that B prints must follow C1 recovery, and recovery appends
+its own Live rows to the C3 journal. The check used before recovery
+accepts only the launch row, so it rejects every successfully recovered B.
+Compare the latest row with the exact receipt that recovery returned
+instead: same boot, scope, child, launch, C1 operation, journal operation
+and revision. Keep the check before recovery unchanged.
+
 The implementation still needs the guest handoff and fault tests for
 interruption immediately before and after confirmation, stale attempt
 receipts, a missing or unreadable B journal, and reopening the confirmed
