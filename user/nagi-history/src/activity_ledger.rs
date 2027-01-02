@@ -329,6 +329,7 @@ impl ActivityLedger {
         let expected_checksum = read_u64(input, 28).ok_or(ActivityLedgerError::CorruptArchive)?;
         if count > MAX_ACTIVITY_RECORDS
             || next_sequence == 0
+            || next_sequence != count as u64 + 1
             || input[20..28].iter().any(|byte| *byte != 0)
             || payload_length != input.len() - ARCHIVE_HEADER_BYTES
             || crate::archive_checksum(input) != expected_checksum
@@ -339,10 +340,9 @@ impl ActivityLedger {
         let mut restored = Self::new();
         restored.next_sequence = next_sequence;
         let mut offset = ARCHIVE_HEADER_BYTES;
-        let mut previous_sequence = 0;
         for index in 0..count {
             let record = decode_record(input, &mut offset)?;
-            if record.sequence <= previous_sequence || record.sequence >= next_sequence {
+            if record.sequence != index as u64 + 1 {
                 return Err(ActivityLedgerError::CorruptArchive);
             }
             if let Some(transaction_id) = record.transaction_id {
@@ -350,7 +350,6 @@ impl ActivityLedger {
                     return Err(ActivityLedgerError::CorruptArchive);
                 }
             }
-            previous_sequence = record.sequence;
             restored.records[index] = Some(record);
         }
         if offset != input.len() {
@@ -814,6 +813,30 @@ mod tests {
         (ledger, sequence)
     }
 
+    fn new_two_record_ledger() -> ActivityLedger {
+        let mut ledger = ActivityLedger::new();
+        for occurred_at in 1..=2 {
+            ledger
+                .record_action(ActivityRecordInput {
+                    occurred_at,
+                    context: CONTEXT,
+                    transaction_id: None,
+                    user_intent: "record test activity",
+                    selected_model: None,
+                    action_id: "file.search",
+                    plan_summary: "query=fixture",
+                    object_ids: &[],
+                })
+                .expect("record bounded activity");
+        }
+        ledger
+    }
+
+    fn refresh_archive_checksum(archive: &mut [u8]) {
+        let checksum = crate::archive_checksum(archive);
+        archive[28..36].copy_from_slice(&checksum.to_le_bytes());
+    }
+
     #[test]
     fn archive_round_trip_preserves_context_plan_model_transaction_and_results() {
         let (mut ledger, sequence) = new_move_ledger();
@@ -954,6 +977,44 @@ mod tests {
         assert_eq!(
             ledger.serialize_recoverable(&mut [0; 35]),
             Err(ActivityLedgerError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn rejects_sequence_gaps_in_checksum_valid_archives() {
+        let ledger = new_two_record_ledger();
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize bounded archive");
+        let second_record_offset = ARCHIVE_HEADER_BYTES
+            + record_encoded_length(ledger.record_at(0).expect("first record"));
+
+        archive[second_record_offset..second_record_offset + 8]
+            .copy_from_slice(&3_u64.to_le_bytes());
+        archive[8..16].copy_from_slice(&4_u64.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        assert_eq!(
+            ActivityLedger::restore_recoverable(&archive[..length]),
+            Err(ActivityLedgerError::CorruptArchive)
+        );
+    }
+
+    #[test]
+    fn rejects_next_sequence_that_does_not_follow_all_archived_records() {
+        let ledger = new_two_record_ledger();
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize bounded archive");
+
+        archive[8..16].copy_from_slice(&4_u64.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        assert_eq!(
+            ActivityLedger::restore_recoverable(&archive[..length]),
+            Err(ActivityLedgerError::CorruptArchive)
         );
     }
 
