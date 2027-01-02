@@ -1049,7 +1049,11 @@ pub struct SurfaceServer {
     lease: SurfaceLease,
     last_app_sequence: u64,
     next_desktop_sequence: u64,
-    input_context_supported: bool,
+    // `None` means the app has not yet sent either its context capability or
+    // its first frame. Drop input during that short startup window: treating
+    // an unconsumed opt-in as a legacy client could send the wrong wire event
+    // to a context-aware reader.
+    input_context_supported: Option<bool>,
     initialized: bool,
 }
 
@@ -1192,7 +1196,7 @@ impl SurfaceServer {
             lease,
             last_app_sequence: 0,
             next_desktop_sequence: 1,
-            input_context_supported: false,
+            input_context_supported: None,
             initialized: false,
         })
     }
@@ -1363,11 +1367,11 @@ impl SurfaceServer {
             if expected_sequence > 2
                 || frame_started
                 || !envelope.payload.is_empty()
-                || self.input_context_supported
+                || self.input_context_supported == Some(true)
             {
                 return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidPayload));
             }
-            self.input_context_supported = true;
+            self.input_context_supported = Some(true);
             self.last_app_sequence = expected_sequence;
             return Ok(Some(false));
         }
@@ -1375,6 +1379,12 @@ impl SurfaceServer {
             Ok(message) => message,
             Err(error) => return self.poison(SurfaceServerError::Contract(error)),
         };
+        // A first frame without the optional capability establishes the
+        // legacy wire mode. Until either this or the opt-in is read, input
+        // dispatch stays fail-closed.
+        if self.input_context_supported.is_none() {
+            self.input_context_supported = Some(false);
+        }
         match self.lease.receive_frame(&self.owner, message) {
             Ok(presented) => {
                 // If cancellation raced with frame assembly, revoke before the
@@ -1422,8 +1432,14 @@ impl SurfaceServer {
     ) -> Result<bool, SurfaceServerError> {
         self.ensure_initialized()?;
         self.ensure_usable()?;
-        if !self.input_context_supported {
-            return self.dispatch_input(mode, kind);
+        match self.input_context_supported {
+            // The app's capability event may already be queued on the stream
+            // while the desktop input queue wakes first. Do not emit legacy
+            // input until the app has explicitly opted in or its first frame
+            // has established that it is a legacy client.
+            None => return Ok(false),
+            Some(false) => return self.dispatch_input(mode, kind),
+            Some(true) => {}
         }
         let event = match self.lease.dispatch_input(&self.owner, mode, kind) {
             Ok(Some(event)) => event,
@@ -2729,6 +2745,55 @@ mod tests {
         assert_eq!(context.input_monotonic_ns, None);
         assert_eq!(context.displayed_frame_id, None);
         assert_eq!(context.displayed_monotonic_ns, None);
+    }
+
+    #[test]
+    fn input_before_context_capability_is_consumed_is_dropped() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        server.focus(7).unwrap();
+        client.initialize().unwrap();
+        client.advertise_input_context_support().unwrap();
+        let (mut writer, mut input, _cancel) = client.into_split().unwrap();
+
+        // Model the desktop input queue becoming ready before its surface
+        // worker has consumed the opt-in already written by the app.
+        assert!(!server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(900),
+                None,
+            )
+            .unwrap());
+
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        writer.present_frame(2, 2, &[0x5a; 16]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+
+        assert!(server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(901),
+                Some((1, Some(800))),
+            )
+            .unwrap());
+        let context = input.receive_input_context().unwrap().unwrap();
+        assert_eq!(context.event.sequence, 1);
+        assert_eq!(context.input_monotonic_ns, Some(901));
     }
 
     #[test]
