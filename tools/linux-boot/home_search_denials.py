@@ -4,6 +4,9 @@ The product offers no other way to save or undo a refusal than Desktop's own
 F7 (Notes) and F8 (Files) prompts, so every check here reads those prompts and
 Home's results. A refusal and a missing consent give the same empty results;
 only the prompt tells them apart, which is why each state is read from both.
+
+HOME_PUBLIC_NOT_COVERED in run_main_image_scenarios.py lists what this leaves
+open; the public result repeats it.
 """
 
 from collections.abc import Callable

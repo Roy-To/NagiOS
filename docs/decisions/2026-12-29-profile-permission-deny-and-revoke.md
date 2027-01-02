@@ -76,7 +76,15 @@ saves or lifts a denial. No channel message, app, or AI request leads to either.
   confirmation.
 - A saved policy that cannot be read leaves the search refused, and the screen
   offers nothing to confirm.
+- A refusal and a search reply have one order. Either the reply was written
+  before the refusal is saved, or it is checked after the consent ended and
+  carries nothing from that search.
 - A change counts as saved only after a confirmed write and a read-back.
   Otherwise the screen says that saving was not confirmed.
+
+Known limit: the screen does not tell whose denial is in force. Beside a System
+or wider denial it would still offer the undo, the search would stay refused,
+and the screen would say that saving was not confirmed. No product path writes
+such a denial today; the change that adds one must also separate this screen.
 
 Lifting a denial was approved by the product owner on 2027-01-02.

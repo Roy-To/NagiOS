@@ -796,6 +796,8 @@ class HomePublicResultTests(unittest.TestCase):
                     "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
                     "home_manifest_sha256": "a" * 64, "kernel_sha256": "b" * 64,
                 }
+                if scenario == "home-search-refusals":
+                    expected["not_covered"] = list(scenarios.HOME_PUBLIC_NOT_COVERED[scenario])
                 recorded_name, public_name = scenarios.HOME_REBOOT_MEDIA.get(scenario, (None, None))
                 if public_name:
                     expected[public_name] = ["system", "data"]

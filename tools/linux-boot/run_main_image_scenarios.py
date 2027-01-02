@@ -2408,6 +2408,16 @@ HOME_PUBLIC_CHECKS = {
         "M28.06 after signing in again the undo and the Notes refusal were both kept",
     ),
 }
+# What a passing run still leaves open. Published with the result, whatever it is.
+HOME_PUBLIC_NOT_COVERED = {
+    "home-search-refusals": (
+        "opening an earlier result of a search that was refused since",
+        "a search reply under way while the refusal is made or its failed save is shown",
+        "the prompts for a failed save and for unreadable saved choices",
+        "a saved refusal beside a saved allow, and a refusal that is not the user's own",
+        "the saved choices of another Profile",
+    ),
+}
 # The recorded media of a later boot, and its name in the public result.
 HOME_REBOOT_MEDIA = {
     "home-search-setup": ("Home search after relogin reboot media", "after_relogin_media"),
@@ -2802,6 +2812,8 @@ def home_public_result(scenario: str, expected_source: str, result: dict) -> dic
     manifest = recorded.get("Home search manifest sha256") if isinstance(recorded, dict) else None
     kernel = artifacts.get("kernel.bzImage") if isinstance(artifacts, dict) else None
     public["locale"] = "en"
+    if scenario in HOME_PUBLIC_NOT_COVERED:
+        public["not_covered"] = list(HOME_PUBLIC_NOT_COVERED[scenario])
     public["passed"] = (public["passed"] and result.get("locale") == "en"
                         and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                                 for value in (manifest, kernel)))
