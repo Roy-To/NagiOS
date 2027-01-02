@@ -295,13 +295,22 @@ pub(super) fn agenda_with_selected_index(
     let names_selection = selected_index.is_some_and(names_row);
     let hint_width = i32::from(width) - 16;
     // The hint is only drawn along with the selected row, never alone.
-    let hint: Vec<String> = wrap_hint(
+    let mut hint: Vec<String> = wrap_hint(
         &agenda_hint(locale, rows.len(), names_selection),
         hint_width,
     )
     .iter()
     .flat_map(|line| wrap_text(line, hint_width))
     .collect();
+    // A key name cut at the edge would name another key: all of it or none.
+    if hint.iter().any(|line| text_width(line) > hint_width) {
+        hint.clear();
+    }
+    // The heading names the day. Where it is too long, the date alone does.
+    let heading = whole_or_shortened(&heading, hint_width)
+        .filter(|shown| shown == &heading)
+        .or_else(|| whole_or_shortened(&full_date(day), hint_width));
+    let clock_note = whole_or_shortened(text(locale, "calendar.clock_unavailable"), hint_width);
 
     let draw = |(lines, compact): (AgendaLines, bool)| {
         let mut canvas = Canvas::new(width, height);
@@ -317,16 +326,14 @@ pub(super) fn agenda_with_selected_index(
             AgendaLines::HeadingAndHint => 20,
             AgendaLines::Hint | AgendaLines::None => 0,
         };
-        if top > 0 {
-            canvas.text(8, 8, &heading, rgba(ColorRole::TextPrimary));
+        if let Some(heading) = heading.as_deref().filter(|_| top > 0) {
+            canvas.text(8, 8, heading, rgba(ColorRole::TextPrimary));
         }
-        if clock_missing && lines == AgendaLines::All {
-            canvas.text(
-                8,
-                21,
-                text(locale, "calendar.clock_unavailable"),
-                rgba(ColorRole::TextSecondary),
-            );
+        if let Some(note) = clock_note
+            .as_deref()
+            .filter(|_| clock_missing && lines == AgendaLines::All)
+        {
+            canvas.text(8, 21, note, rgba(ColorRole::TextSecondary));
         }
         let mut bottom = i32::from(height);
         if lines != AgendaLines::None {
@@ -346,13 +353,10 @@ pub(super) fn agenda_with_selected_index(
         // The number of rows or, for an empty day, of messages that fit.
         let shown = if let Some(message) = screen.description {
             let y = (top + 16).min(bottom - GLYPH_HEIGHT);
-            if y >= top {
-                canvas.text(
-                    12,
-                    y,
-                    text(locale, message.as_str()),
-                    rgba(ColorRole::TextSecondary),
-                );
+            // Too narrow for even its start, the message leaves its line empty.
+            let shown = whole_or_shortened(text(locale, message.as_str()), i32::from(width) - 20);
+            if let Some(shown) = shown.filter(|_| y >= top) {
+                canvas.text(12, y, &shown, rgba(ColorRole::TextSecondary));
             }
             usize::from(y >= top)
         } else if compact {
@@ -699,7 +703,8 @@ pub(super) fn event_editor_view(
         };
     if error == Some(EditorError::DiscardAsked) {
         let question = text(locale, EditorError::DiscardAsked.message().as_str());
-        let beside_field = error_y.is_some() && 12 + text_width(question) <= i32::from(width);
+        // Beside the field it keeps the right margin that other errors keep.
+        let beside_field = error_y.is_some() && 12 + text_width(question) <= i32::from(width) - 12;
         if let Some(lines) = discard_question(ready, locale).filter(|_| !beside_field) {
             // The next Escape answers it, so it goes before the edited field.
             let line_pitch = GLYPH_HEIGHT + 2;
@@ -816,13 +821,12 @@ pub(super) fn event_editor_view(
     }
     if let (Some(alert), Some(error_y)) = (&form.error, error_y) {
         let message = text(locale, alert.name.as_str());
-        // The discard question already has its own full-text layout.
-        let message = if error == Some(EditorError::DiscardAsked) {
-            message
-        } else {
-            fitting_start(message, i32::from(width) - 24)
-        };
-        canvas.text(12, error_y, message, rgba(ColorRole::TextSecondary));
+        let shown = fitting_start(message, i32::from(width) - 24);
+        // Half of the discard question would not say what the next Escape
+        // does, so it is drawn whole or not at all.
+        if error != Some(EditorError::DiscardAsked) || shown == message {
+            canvas.text(12, error_y, shown, rgba(ColorRole::TextSecondary));
+        }
     }
     for (line, hint) in hint_lines.iter().enumerate().filter(|_| show_hint) {
         canvas.text(
@@ -1279,6 +1283,19 @@ fn shown_start(value: &str, width: i32) -> &str {
         return value;
     }
     fitting_start(value, width - text_width("..."))
+}
+
+/// All of `value`, or its start and "...", where that fits in `width`.
+/// Nothing where not even the first character and "..." fit.
+fn whole_or_shortened(value: &str, width: i32) -> Option<String> {
+    let start = shown_start(value, width);
+    if start.len() == value.len() {
+        Some(value.to_owned())
+    } else if start.trim().is_empty() {
+        None
+    } else {
+        Some(format!("{start}..."))
+    }
 }
 
 /// The longest start of `value` that fits in `width`.

@@ -33,6 +33,7 @@ mod discard;
 mod editor_caret;
 mod editor_focus;
 mod field_errors;
+mod fit_sweep;
 mod queued_input;
 mod save_failure;
 mod stale_key;
