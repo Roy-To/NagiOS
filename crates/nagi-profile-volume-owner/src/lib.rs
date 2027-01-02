@@ -1184,9 +1184,20 @@ fn attachment_status_error(status: AttachmentStatus) -> ProfileVolumeNotesOwnerE
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::fs::{self, File};
     use std::io::Read;
     use std::os::fd::OwnedFd;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+    #[cfg(target_os = "linux")]
+    use std::path::PathBuf;
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(target_os = "linux")]
+    static NEXT_FILES_ROOT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
     fn fixture_owner(profile_id: &str) -> (ProfileVolumeNotesOwner, UnixStream) {
         let (directory, peer) = UnixStream::pair().unwrap();
@@ -2391,13 +2402,44 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn attach_files_root_fixture(owners: &mut AppStorageOwners) -> ProfileFilesRoot {
-        let (directory, _peer) = UnixStream::pair().unwrap();
+    struct TestFilesRootDirectory {
+        path: PathBuf,
+        root: File,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TestFilesRootDirectory {
+        fn new() -> Self {
+            let sequence = NEXT_FILES_ROOT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "nagi-profile-files-root-20270103-{}-{sequence}",
+                std::process::id(),
+            ));
+            fs::create_dir(&path).expect("create Files root fixture directory");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("set Files root fixture permissions");
+            let root = File::open(&path).expect("open Files root fixture directory");
+            Self { path, root }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestFilesRootDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_files_root_fixture(
+        owners: &mut AppStorageOwners,
+        directory: &TestFilesRootDirectory,
+    ) -> ProfileFilesRoot {
         *owners.user_files() = ProfileVolumeAppOwner::verified_fixture_for(
             AppStorageKind::UserFiles,
             "principal",
             "profile",
-            directory.into(),
+            directory.root.try_clone().unwrap().into(),
             ObjectId(42),
         );
         owners.user_files().issue_files_root().unwrap()
@@ -2407,7 +2449,8 @@ mod tests {
     #[test]
     fn refused_terminal_does_not_keep_the_old_user_files_root_active() {
         let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
-        let files = attach_files_root_fixture(&mut owners);
+        let directory = TestFilesRootDirectory::new();
+        let files = attach_files_root_fixture(&mut owners, &directory);
         assert_eq!(files.with_active_root(|_| 1), Ok(1));
 
         poison(&terminal);
@@ -2427,11 +2470,13 @@ mod tests {
     #[test]
     fn files_root_can_reattach_without_reactivating_the_ended_root() {
         let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
-        let old_root = attach_files_root_fixture(&mut owners);
+        let old_directory = TestFilesRootDirectory::new();
+        let old_root = attach_files_root_fixture(&mut owners, &old_directory);
         poison(&terminal);
         owners.end_for_next_session().unwrap();
 
-        let new_root = attach_files_root_fixture(&mut owners);
+        let new_directory = TestFilesRootDirectory::new();
+        let new_root = attach_files_root_fixture(&mut owners, &new_directory);
         assert_eq!(new_root.with_active_root(|_| 1), Ok(1));
         assert_eq!(
             old_root.with_active_root(|_| panic!("old Files root reactivated")),

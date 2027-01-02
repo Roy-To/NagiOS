@@ -931,8 +931,8 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::fs;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::rc::Rc;
@@ -978,6 +978,24 @@ mod tests {
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn descriptor_identity(file: &File) -> (u64, u64) {
+        let metadata = file.metadata().expect("read open descriptor metadata");
+        (metadata.dev(), metadata.ino())
+    }
+
+    fn assert_descriptor_released(fd: RawFd, original_identity: (u64, u64), owner: &str) {
+        // Rust's parallel test harness shares one process-wide descriptor table.
+        // A different test can reuse a closed descriptor number before this
+        // assertion runs, so distinguish that from the original object staying open.
+        if let Ok(reopened) = File::open(format!("/dev/fd/{fd}")) {
+            assert_ne!(
+                descriptor_identity(&reopened),
+                original_identity,
+                "{owner} left the original object open at descriptor {fd}"
+            );
         }
     }
 
@@ -3182,17 +3200,16 @@ mod tests {
                 revision: Revision::new(1).unwrap()
             }
         );
-        let root_fd = writer.root.as_raw_fd();
-        let lock_fd = writer.lock_file.as_raw_fd();
+        let root_fd = (writer.root.as_raw_fd(), descriptor_identity(&writer.root));
+        let lock_fd = (
+            writer.lock_file.as_raw_fd(),
+            descriptor_identity(&writer.lock_file),
+        );
 
         drop(writer);
 
-        for closed_fd in [root_fd, lock_fd] {
-            assert!(
-                File::open(format!("/dev/fd/{closed_fd}")).is_err(),
-                "provider close must release owned fd {closed_fd}"
-            );
-        }
+        assert_descriptor_released(root_fd.0, root_fd.1, "provider close");
+        assert_descriptor_released(lock_fd.0, lock_fd.1, "provider close");
 
         let reopened = DirectoryFdSnapshotStorage::new(directory.duplicate_root()).unwrap();
         assert_eq!(
@@ -3226,8 +3243,14 @@ mod tests {
             inner: DirectoryFdSnapshotStorage::new(directory.duplicate_root()).unwrap(),
             calls: Rc::clone(&calls),
         };
-        let root_fd = provider.inner.root.as_raw_fd();
-        let lock_fd = provider.inner.lock_file.as_raw_fd();
+        let root_fd = (
+            provider.inner.root.as_raw_fd(),
+            descriptor_identity(&provider.inner.root),
+        );
+        let lock_fd = (
+            provider.inner.lock_file.as_raw_fd(),
+            descriptor_identity(&provider.inner.lock_file),
+        );
 
         let observed =
             with_single_object_snapshot_storage(&mut provider, KEY, |view| view.read(KEY).unwrap());
@@ -3236,12 +3259,8 @@ mod tests {
         assert_eq!(calls.writes.get(), 0);
         drop(provider);
 
-        for closed_fd in [root_fd, lock_fd] {
-            assert!(
-                File::open(format!("/dev/fd/{closed_fd}")).is_err(),
-                "read-only provider close must release owned fd {closed_fd}"
-            );
-        }
+        assert_descriptor_released(root_fd.0, root_fd.1, "read-only provider close");
+        assert_descriptor_released(lock_fd.0, lock_fd.1, "read-only provider close");
         assert_eq!(fs::read(&record_path).unwrap(), record_before_read);
         let mut entries_after_read = fs::read_dir(&directory.path)
             .unwrap()
