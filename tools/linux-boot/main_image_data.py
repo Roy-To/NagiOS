@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Callable
 
-NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: \d+\n(.*?)\n---\n", re.S)
+NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: (\d+)\n(.*?)\n---\n", re.S)
 PROFILE_NOTES_MAGIC = b"NAGI-PROFILE-NOTES\0\x01"
 SNAPSHOT_MAGIC = b"NAGSNP01"
 MAX_PROFILE_NOTES_BYTES = 64 * 1024 * 1024
@@ -372,6 +372,43 @@ def _decode_note_title(title: bytes) -> str:
     return re.sub(rb'\\(["\\nrt])', lambda match: escapes[match[1]], title[1:-1]).decode()
 
 
+def _legacy_note_records(payload: bytes) -> list[tuple[dict[bytes, bytes], bytes]]:
+    """Read length-framed flat Markdown records without scanning their bodies.
+
+    Version 1 predates body lengths and is a single document in this layout,
+    so its entire remainder is body text. Later versions must carry a length;
+    it is the only reliable boundary when body text contains front matter.
+    """
+    records = []
+    cursor = 0
+    while (match := NOTES_HEADER.search(payload, cursor)) is not None:
+        version = match.group(1)
+        fields = {b"nagi-notes-version": version}
+        for line in match.group(2).splitlines():
+            key, separator, value = line.partition(b": ")
+            if not separator:
+                continue
+            if key in fields:
+                raise DataError("duplicate Notes metadata field")
+            fields[key] = value
+
+        body_start = match.end()
+        length_text = fields.get(b"body-byte-length")
+        if length_text is None:
+            if version != b"1":
+                raise DataError("length-framed Notes record has no body length")
+            records.append((fields, payload[body_start:]))
+            break
+        if version == b"1" or not re.fullmatch(rb"(?:0|[1-9][0-9]*)", length_text):
+            raise DataError("invalid Notes body length")
+        body_end = body_start + int(length_text)
+        if body_end > len(payload):
+            raise DataError("truncated Notes body")
+        records.append((fields, payload[body_start:body_end]))
+        cursor = body_end
+    return records
+
+
 def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
     """Every revision record in a Notes object file, oldest first."""
     history = _profile_note_history(payload)
@@ -385,17 +422,22 @@ def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
         )) for object_id, revision, fields, body, digest in history]
 
     records = []
-    for match in NOTES_HEADER.finditer(payload):
-        fields = dict(line.split(": ", 1) for line in match.group(1).decode().splitlines()
-                      if ": " in line)
-        length = int(fields["body-byte-length"])
-        body = payload[match.end():match.end() + length].decode()
-        title = fields["title"]
+    for fields, stored_body in _legacy_note_records(payload):
+        try:
+            object_id = fields[b"object-id"].decode("ascii")
+            title = fields[b"title"].decode("utf-8")
+            deleted = fields[b"deleted"].decode("ascii")
+            revision = int(fields[b"revision"])
+            body = stored_body.decode("utf-8")
+        except (KeyError, UnicodeDecodeError, ValueError) as error:
+            raise DataError("invalid legacy Notes record metadata") from error
+        if deleted not in ("true", "false") or revision < 1:
+            raise DataError("invalid legacy Notes deletion state or revision")
         if title.startswith('"') and title.endswith('"'):
-            title = title[1:-1]
-        records.append((fields["object-id"], Note(
+            title = _decode_note_title(title.encode("utf-8"))
+        records.append((object_id, Note(
             title=title, body=BLOCK_ID.sub("", body).strip("\n"),
-            deleted=fields["deleted"] == "true", revision=int(fields["revision"]),
+            deleted=deleted == "true", revision=revision,
         )))
     return records
 

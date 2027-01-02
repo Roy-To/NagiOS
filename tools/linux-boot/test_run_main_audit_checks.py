@@ -21,9 +21,16 @@ from run_main_image_flow import EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE, Flow
 
 
 def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
-    return (b"\x01\x02---\nnagi-notes-version: 3\nobject-id: 019d\n"
-            + f'title: "{title}"\nrevision: {number}\n---\n'.encode()
-            + b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n")
+    stored_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
+    header = (b"\x01\x02---\nnagi-notes-version: 3\nobject-id: 000000000000019d\n"
+              + f'title: "{title}"\nrevision: {number}\ndeleted: false\n'
+              f"body-byte-length: {len(stored_body)}\n---\n".encode())
+    return header + stored_body
+
+
+def legacy_v1(body: str, title: str = NOTE_TITLE) -> bytes:
+    return (b"\x01\x02---\nnagi-notes-version: 1\nobject-id: 000000000000019d\n"
+            + f'title: "{title}"\nrevision: 1\ndeleted: false\n---\n{body}'.encode())
 
 
 def profile_record(object_id: int, number: int, title: str, body: bytes,
@@ -111,6 +118,35 @@ class AuditChecksTest(unittest.TestCase):
         stored = check_stored_text(root, "en")
         self.assertTrue(stored["note_title"])
         self.assertFalse(stored["note_body_edited"])
+
+    def test_legacy_note_body_front_matter_is_not_a_revision(self) -> None:
+        body = (EDITED_BODY + "\nrevision: 0\n---\n"
+                "nagi-notes-version: 3\ntitle: \"not a note\"\n")
+        root = self.data(revision(1, body))
+
+        stored = check_stored_text(root, "en")
+
+        self.assertTrue(stored["note_title"])
+        self.assertTrue(stored["note_body_edited"])
+
+    def test_unframed_v1_body_front_matter_is_not_a_revision(self) -> None:
+        body = (EDITED_BODY + "\nrevision: 0\n---\n"
+                "nagi-notes-version: 1\ntitle: \"not a note\"\n")
+        root = self.data(legacy_v1(body))
+
+        stored = check_stored_text(root, "en")
+
+        self.assertTrue(stored["note_title"])
+        self.assertTrue(stored["note_body_edited"])
+
+    def test_legacy_note_title_escapes_are_decoded(self) -> None:
+        notes = parse_notes(revision(1, NOTE_BODY, title=r'quote \"here\"'))
+        self.assertEqual(notes[0][1].title, 'quote "here"')
+
+    def test_truncated_legacy_note_body_is_rejected(self) -> None:
+        store = revision(1, EDITED_BODY).replace(b"body-byte-length: ", b"body-byte-length: 999999")
+        with self.assertRaisesRegex(DataError, "truncated Notes body"):
+            parse_notes(store)
 
     def test_current_notes_writer_document_is_accepted(self) -> None:
         # Captured from the actual encode_stored integrity fixture.
