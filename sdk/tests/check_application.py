@@ -77,9 +77,10 @@ def check_c_fixture(output, fixture):
         "  nagi_surface_id_t surface = {0};\n"
         "  nagi_node_id_t node = {0};\n"
         "  int result = nagi_application_surface(&app, context, &surface, &node);\n"
-        "  printf(\"%d %016\" PRIx64 \" %016\" PRIx64\n"
+        "  printf(\"%u %d %016\" PRIx64 \" %016\" PRIx64\n"
         "         \" %016\" PRIx64 \" %016\" PRIx64 \"\\n\",\n"
-        "         result, app.app_id.value, app.session_id.value,\n"
+        "         (unsigned)NAGI_APPLICATION_SERVICE_VERSION, result,\n"
+        "         app.app_id.value, app.session_id.value,\n"
         "         surface.value, node.value);\n"
         "  return 0;\n"
         "}\n"
@@ -94,6 +95,7 @@ def check_c_fixture(output, fixture):
     )
     observed = subprocess.check_output([executable], cwd=ROOT, text=True).strip()
     expected = " ".join([
+        str(int(fixture["version"], 0)),
         "0",
         f"{int(fixture['app_id'], 0):016x}",
         f"{int(fixture['session_id'], 0):016x}",

@@ -86,11 +86,13 @@ The 0.2 release scope includes:
 - The Albert browser and the Terminal app.
 - Local AI with a Granite model, and search across apps.
 - Updated Files and Notes, Activity and Wayback, and Home and Search.
-- Installing apps, recovering an interrupted install, and rolling back a
-  failed switch to a new version.
+- Built-in apps that are updated together with the OS, with recovery from an
+  interrupted update and rollback of a failed switch to a new OS version.
 
-Voice is outside the 0.2 scope. Notifications, the SDK, and the Writer, Sheets
-and Slides apps are candidates that will be decided later. An
+Minagi 0.2 has one user, with no way to create a second user. Installing,
+updating and removing other apps is planned for 0.3. Voice is outside the 0.2
+scope. Notifications, the SDK, and the Writer, Sheets and Slides apps are
+candidates that will be decided later. An
 agent that acts across apps, personal memory, and natural-language automation
 are planned for 0.3 and are not part of 0.2. The [roadmap](ROADMAP.md)
 describes the scope of each version.

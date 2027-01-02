@@ -62,10 +62,18 @@ pub fn error_message(locale: Locale, error: &FilesError) -> String {
         FilesErrorKind::Conflict | FilesErrorKind::AlreadyExists => "files.error.conflict",
         FilesErrorKind::SandboxEscape => "files.error.sandbox_escape",
         FilesErrorKind::SymlinkNotAllowed => "files.error.symlink",
+        FilesErrorKind::NotFound => "files.error.not_found",
+        FilesErrorKind::IsDirectory => "files.error.is_directory",
+        FilesErrorKind::UnsupportedEntry => "files.error.unsupported_entry",
         FilesErrorKind::Cancelled => "files.error.cancelled",
+        FilesErrorKind::ConfirmationRequired => "files.error.confirmation_required",
+        FilesErrorKind::InvalidConfirmation => "files.error.invalid_confirmation",
         FilesErrorKind::ActivityUnavailable | FilesErrorKind::ActivityFailure => {
             "files.error.activity_unavailable"
         }
+        FilesErrorKind::ProviderFailure => "files.error.operation_failed",
+        FilesErrorKind::CorruptMetadata => "files.error.corrupt_metadata",
+        FilesErrorKind::ReadOnly => "files.error.read_only",
         FilesErrorKind::WorkspaceUnavailable => "files.error.workspace_unavailable",
         FilesErrorKind::DestinationInsideSource => "files.error.destination_inside_source",
         FilesErrorKind::InvalidName => "files.error.invalid_name",
@@ -73,7 +81,6 @@ pub fn error_message(locale: Locale, error: &FilesError) -> String {
         FilesErrorKind::FileTooLarge => "files.error.preview_too_large",
         FilesErrorKind::InvalidLocation => "files.error.invalid_location",
         FilesErrorKind::PartialFailure => "files.error.partial_failure",
-        _ => "files.error.invalid_location",
     };
     text(locale, key)
         .unwrap_or("The operation failed.")
@@ -101,7 +108,8 @@ fn lookup(resource: &'static str, wanted: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve, EN_US};
+    use super::{error_message, lookup, resolve, Locale, EN_US, JA_JP};
+    use crate::{FilesError, FilesErrorKind};
 
     #[test]
     fn files_pointer_labels_fall_back_to_the_english_catalog() {
@@ -128,5 +136,50 @@ mod tests {
         assert_eq!(resolve(japanese, english, "b"), Some("Beta"));
         assert_eq!(resolve(japanese, english, "c"), Some("Gamma"));
         assert_eq!(resolve(japanese, english, "d"), None);
+    }
+
+    #[test]
+    fn previously_fallback_error_kinds_have_distinct_localized_messages() {
+        let cases = [
+            (FilesErrorKind::NotFound, "files.error.not_found"),
+            (FilesErrorKind::IsDirectory, "files.error.is_directory"),
+            (
+                FilesErrorKind::UnsupportedEntry,
+                "files.error.unsupported_entry",
+            ),
+            (
+                FilesErrorKind::ConfirmationRequired,
+                "files.error.confirmation_required",
+            ),
+            (
+                FilesErrorKind::InvalidConfirmation,
+                "files.error.invalid_confirmation",
+            ),
+            (
+                FilesErrorKind::ProviderFailure,
+                "files.error.operation_failed",
+            ),
+            (
+                FilesErrorKind::CorruptMetadata,
+                "files.error.corrupt_metadata",
+            ),
+            (FilesErrorKind::ReadOnly, "files.error.read_only"),
+        ];
+
+        for (kind, key) in cases {
+            let error = FilesError::new(kind);
+            let expected_english = lookup(EN_US, key).expect("English error text exists");
+            let expected_japanese = lookup(JA_JP, key).expect("Japanese error text exists");
+            assert_eq!(error_message(Locale::EnUs, &error), expected_english);
+            assert_eq!(error_message(Locale::JaJp, &error), expected_japanese);
+            assert_ne!(
+                expected_english,
+                lookup(EN_US, "files.error.invalid_location").unwrap()
+            );
+            assert_ne!(
+                expected_japanese,
+                lookup(JA_JP, "files.error.invalid_location").unwrap()
+            );
+        }
     }
 }

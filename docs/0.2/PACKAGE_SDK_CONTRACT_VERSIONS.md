@@ -9,7 +9,7 @@ revision, and wire protocols also have their own compatibility rules.
 | [Rust SDK crate](../../sdk/rust/Cargo.toml) | `0.1.0` | Cargo package version for the checked-in Rust SDK. |
 | [Public app SDK contract](../../sdk/rust/src/app_contract/mod.rs) | `1.0` | The requested major must match and the requested minor cannot exceed the host minor. |
 | [Public app manifest JSON schema](../../sdk/rust/schemas/app-manifest.schema.json) | `1` | The manifest carries the schema version independently of the SDK request. Semantic checks run through the SDK validator used by [the CLI](../../tools/nagi-pkg/src/app_manifest.rs). |
-| [Generated application bindings](../../idl/application.nidl) | `application@1` | The C and Rust binding sources are generated from the same IDL service declaration. |
+| [Generated application bindings](../../idl/application.nidl) | `application@1` | The C and Rust binding sources are generated from the same IDL service declaration; the C header exposes `NAGI_APPLICATION_SERVICE_VERSION` to C clients. |
 | [SDK IPC envelope](../../sdk/rust/src/app_contract/ipc.rs) and [NIPC stream adapter](../../crates/nagi-nipc-v1-stream/src/lib.rs) | `1` | The stream adapter checks the exact SDK envelope version before reading the body. |
 | [SDK IPC error payload](../../sdk/rust/src/app_contract/error.rs) | SDK IPC envelope version | The enclosing IPC message carries the protocol version. The error payload itself carries a correlation ID, error code, retry flag, and optional localization key. |
 | [Registered service contract](../../crates/nagi-service-contract/src/model.rs) | Per-service version | The descriptor lists exact major/minor pairs. Service discovery and calls require an advertised pair independently of the carrier protocol. |
