@@ -905,6 +905,8 @@ struct RawJobRecord {
     retry_at: Option<TimestampMillis>,
     cancellation_requested_at: Option<TimestampMillis>,
     stop_reason: Option<StopReason>,
+    #[serde(default)]
+    pre_execution_authorization_unavailable: bool,
 }
 
 impl TryFrom<RawJobRecord> for JobRecord {
@@ -947,6 +949,7 @@ impl TryFrom<RawJobRecord> for JobRecord {
             retry_at: raw.retry_at,
             cancellation_requested_at: raw.cancellation_requested_at,
             stop_reason: raw.stop_reason,
+            pre_execution_authorization_unavailable: raw.pre_execution_authorization_unavailable,
         })
     }
 }
@@ -1469,6 +1472,41 @@ fn validate_token(value: &str, max: usize, _label: &'static str) -> Result<(), C
 #[cfg(test)]
 mod progress_decode_tests {
     use super::*;
+
+    #[test]
+    fn authorization_unavailable_marker_defaults_and_round_trips() {
+        let owner =
+            JobOwner::from_authenticated_adapter(PrincipalRef::new("user.alice").unwrap(), None);
+        let handler = HandlerRef::new(
+            OpaqueRef::new("test-provider").unwrap(),
+            OpaqueRef::new("index").unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut record = JobRecord::new(
+            JobId::new("job-auth-marker").unwrap(),
+            owner,
+            JobRequest::new(handler),
+            TimestampMillis(0),
+        );
+
+        let legacy_bytes = encode_job_record(&record).unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert!(legacy_json
+            .get("pre_execution_authorization_unavailable")
+            .is_none());
+        let legacy_decoded = decode_job_record(&legacy_bytes).unwrap();
+        assert!(!legacy_decoded.pre_execution_authorization_unavailable());
+
+        record.state = JobState::Interrupted;
+        record.pre_execution_authorization_unavailable = true;
+        let marked_bytes = encode_job_record(&record).unwrap();
+        let marked_json: serde_json::Value = serde_json::from_slice(&marked_bytes).unwrap();
+        assert_eq!(marked_json["pre_execution_authorization_unavailable"], true);
+        let marked_decoded = decode_job_record(&marked_bytes).unwrap();
+        assert_eq!(marked_decoded, record);
+        assert!(marked_decoded.pre_execution_authorization_unavailable());
+    }
 
     #[test]
     fn persisted_job_record_rejects_invalid_progress_ranges() {
