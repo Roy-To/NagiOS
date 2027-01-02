@@ -352,11 +352,11 @@ impl ActivityLedger {
                 }
             }
             restored.records[index] = Some(record);
+            restored.length = index + 1;
         }
         if offset != input.len() {
             return Err(ActivityLedgerError::CorruptArchive);
         }
-        restored.length = count;
         Ok(restored)
     }
 }
@@ -1032,6 +1032,51 @@ mod tests {
             .expect("serialize bounded archive");
 
         archive[8..16].copy_from_slice(&2_u64.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        assert_eq!(
+            ActivityLedger::restore_recoverable(&archive[..length]),
+            Err(ActivityLedgerError::CorruptArchive)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_transaction_ids_in_a_valid_archive() {
+        let (mut ledger, _) = new_move_ledger();
+        ledger
+            .record_action(ActivityRecordInput {
+                occurred_at: 2,
+                context: CONTEXT,
+                transaction_id: Some(TransactionId(0x33_0000_0033)),
+                user_intent: "record another transaction",
+                selected_model: None,
+                action_id: "file.move",
+                plan_summary: "destinations=fixture",
+                object_ids: &[],
+            })
+            .expect("record a distinct transaction");
+
+        let first_transaction_id = ledger
+            .record_at(0)
+            .expect("first transaction record")
+            .transaction_id()
+            .expect("first transaction id")
+            .0;
+        let second_record_offset = ARCHIVE_HEADER_BYTES
+            + record_encoded_length(ledger.record_at(0).expect("first record"));
+        let second_transaction_id_offset = second_record_offset
+            + 16
+            + 24
+            + optional_id_encoded_length(CONTEXT.surface_id.map(|id| id.0))
+            + optional_id_encoded_length(CONTEXT.workspace_id.map(|id| id.0))
+            + 1;
+
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize valid two-transaction archive");
+        archive[second_transaction_id_offset..second_transaction_id_offset + 8]
+            .copy_from_slice(&first_transaction_id.to_le_bytes());
         refresh_archive_checksum(&mut archive[..length]);
 
         assert_eq!(
