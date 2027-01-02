@@ -269,7 +269,8 @@ def build_executables(
     if development_ab_identity:
         cfgs.extend(("--cfg", "nagi_dev_ab_identity"))
     if include_home:
-        features += ",linux-home-app"  # the same switch as the release PID 1
+        # The same features as the release PID 1. Home is where notices appear.
+        features += ",linux-home-app,linux-notification-owner"
     if home_search_acceptance:
         cfgs.extend(("--cfg", "nagi_dev_home_search_acceptance"))
     if local_ai_media:
@@ -282,8 +283,6 @@ def build_executables(
     if include_terminal:
         features += ",linux-terminal-app"
         cfgs.extend(("--cfg", "nagi_dev_terminal_input_acceptance"))
-    if notification_reboot or home_notification_display:
-        features += ",linux-notification-owner"
     if notification_reboot:
         cfgs.extend(("--cfg", "nagi_dev_notification_reboot"))
     if home_focus_witness:
