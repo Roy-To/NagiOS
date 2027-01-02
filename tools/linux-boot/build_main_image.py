@@ -269,8 +269,7 @@ def build_executables(
     if development_ab_identity:
         cfgs.extend(("--cfg", "nagi_dev_ab_identity"))
     if include_home:
-        features += ",linux-home-app"
-        cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
+        features += ",linux-home-app"  # the same switch as the release PID 1
     if home_search_acceptance:
         cfgs.extend(("--cfg", "nagi_dev_home_search_acceptance"))
     if local_ai_media:
