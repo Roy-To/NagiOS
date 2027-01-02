@@ -57,6 +57,7 @@ NOTES_QUOTED_STRING = rb'"(?:[^"\\\x00]|\\["\\nrt])*"'
 NOTES_TAG_LIST = rb"\[(?:" + NOTES_QUOTED_STRING + rb"(?:, " + NOTES_QUOTED_STRING + rb")*)?\]"
 NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-f]{16}"(?:, "[0-9a-f]{16}")*)?\]'
 LEGACY_NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-fA-F]{16}"(?:, "[0-9a-fA-F]{16}")*)?\]'
+U64_MAX_DECIMAL = "18446744073709551615"
 MAX_CALENDAR_BYTES = 16 * 1024 * 1024
 MAX_CALENDAR_ITEMS = 65_536
 BLOCK_ID = re.compile(r"<!--nagi:block-id=[0-9a-f]+-->\n?")
@@ -375,6 +376,16 @@ def _decode_note_title(title: bytes) -> str:
     return re.sub(rb'\\(["\\nrt])', lambda match: escapes[match[1]], title[1:-1]).decode()
 
 
+def _parse_legacy_u64(value: str) -> int | None:
+    if not re.fullmatch(r"\+?[0-9]+", value):
+        return None
+    digits = value.removeprefix("+").lstrip("0") or "0"
+    if (len(digits) > len(U64_MAX_DECIMAL)
+            or (len(digits) == len(U64_MAX_DECIMAL) and digits > U64_MAX_DECIMAL)):
+        return None
+    return int(digits)
+
+
 def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
     """Read raw Markdown Notes revisions, respecting each declared body length.
 
@@ -409,10 +420,11 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
             raise DataError("legacy Notes metadata is incomplete")
 
         numeric_fields = ("created-at-ms", "updated-at-ms", "revision")
-        if any(not re.fullmatch(r"\+?[0-9]+", fields[name])
-               or int(fields[name]) >= 1 << 64 for name in numeric_fields):
+        numbers = {name: _parse_legacy_u64(fields[name]) for name in numeric_fields}
+        if any(number is None for number in numbers.values()):
             raise DataError("invalid legacy Notes timestamp or revision")
-        revision = int(fields["revision"])
+        revision = numbers["revision"]
+        assert revision is not None
         if revision < 1:
             raise DataError("invalid legacy Notes revision")
         if (not re.fullmatch(r"[0-9a-fA-F]{16}", fields["object-id"])

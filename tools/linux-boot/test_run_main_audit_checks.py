@@ -249,6 +249,7 @@ integrity body
         malformed = (
             (b"object-id", b"019d"),
             (b"created-at-ms", b"-1"),
+            (b"created-at-ms", b"9" * 5000),
             (b"updated-at-ms", b"18446744073709551616"),
             (b"revision", b"0"),
             (b"title", b'"bad\\q"'),
