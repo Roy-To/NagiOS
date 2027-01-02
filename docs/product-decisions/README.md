@@ -317,6 +317,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-131 | [AlbertのWebフォーム操作代行と購入・決済の本人操作](DEC-131-albert-web-form-delegation.md) | CONFIRMED（0.2はB、Cは0.3以降、購入・決済の最終操作は本人のみ）／PROVISIONAL（実装・UI・受入詳細） | 2026-12-28 |
 | DEC-132 | [隔離環境でのスクリプト実行と再利用](DEC-132-isolated-script-execution.md) | CONFIRMED（0.2はOS連携型B、個人用ツールの保存・Homeとアプリ一覧からの起動・アイコン提案と変更・お気に入り登録・検索・並べ替え、0.3〜0.4はC）／PROVISIONAL（UI・実装詳細） | 2026-12-28 |
 | DEC-133 | [0.2 の音声機能と受入の範囲](DEC-133-audio-0.2-scope.md) | CONFIRMED（0.2 の音声機能と M28.03 は対象外） | 2026-12-29 |
+| DEC-134 | [0.2 の利用者の数と外部アプリの範囲](DEC-134-0.2-single-user-and-built-in-apps.md) | CONFIRMED（0.2 は利用者1人・利用者どうしの分離は開発用の起動で確認、外部アプリの導入・更新・削除は 0.3、0.2 は最初から入っているアプリだけ・SDK の試験は開発用）／PROVISIONAL（ゲスト、同じ利用者の複数 Profile、M21 のほかの項目） | 2027-01-02 |
 
 
 端末間連携の接続方針（2026-11-16追加）:
