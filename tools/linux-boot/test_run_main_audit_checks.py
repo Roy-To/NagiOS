@@ -173,6 +173,14 @@ class AuditChecksTest(unittest.TestCase):
         with self.assertRaisesRegex(DataError, "truncated Notes body"):
             parse_notes(store)
 
+    def test_oversized_legacy_body_length_is_rejected_without_integer_conversion(self) -> None:
+        store = revision(1, EDITED_BODY)
+        length_line = next(line for line in store.splitlines()
+                           if line.startswith(b"body-byte-length: "))
+        store = store.replace(length_line, b"body-byte-length: " + b"9" * 5000, 1)
+        with self.assertRaisesRegex(DataError, "Notes body length"):
+            parse_notes(store)
+
     def test_underreported_legacy_body_length_with_stale_digest_is_rejected(self) -> None:
         nested = revision(2, "nested payload").removeprefix(b"\x01\x02").decode()
         store_body = EDITED_BODY + "\n" + nested

@@ -414,7 +414,7 @@ def _legacy_note_records(payload: bytes) -> list[tuple[dict[bytes, bytes], bytes
             records.append((fields, body))
             break
 
-        if (length_text is None
+        if (length_text is None or len(length_text) > len(str(MAX_NOTE_BYTES))
                 or not re.fullmatch(rb"(?:0|[1-9][0-9]*)", length_text)):
             raise DataError("invalid or missing Notes body length")
         if version == b"2" and b"document-sha256" in fields:
