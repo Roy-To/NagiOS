@@ -1,7 +1,7 @@
 //! What a caller is told when a provider breaks, stops early or never ends.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -246,19 +246,10 @@ fn provider_panic_payloads_do_not_reach_stderr() {
     const CHILD_ENV: &str = "NAGI_HOME_SEARCH_TEST_PANIC_HOOK_CHILD";
 
     if std::env::var_os(CHILD_ENV).is_some() {
-        let previous_hook_calls = Arc::new(AtomicUsize::new(0));
-        let calls_from_hook = Arc::clone(&previous_hook_calls);
-        std::panic::set_hook(Box::new(move |_| {
-            calls_from_hook.fetch_add(1, Ordering::SeqCst);
-        }));
-
-        // Install the first wrapper, then model a host that replaces its
-        // process-wide hook before a later Home search.
-        let _ = search(&coordinator(5_000), "plan", &[healthy()]);
-        let later_hook_calls = Arc::new(AtomicUsize::new(0));
+        let host_hook_calls = Arc::new(AtomicUsize::new(0));
         let private_payload_seen = Arc::new(AtomicBool::new(false));
         let ordinary_non_string_payload_seen = Arc::new(AtomicBool::new(false));
-        let calls_from_hook = Arc::clone(&later_hook_calls);
+        let calls_from_hook = Arc::clone(&host_hook_calls);
         let private_from_hook = Arc::clone(&private_payload_seen);
         let ordinary_from_hook = Arc::clone(&ordinary_non_string_payload_seen);
         std::panic::set_hook(Box::new(move |info| {
@@ -271,6 +262,28 @@ fn provider_panic_payloads_do_not_reach_stderr() {
             }
         }));
 
+        let panic_barrier = Arc::new(Barrier::new(2));
+        let first_barrier = Arc::clone(&panic_barrier);
+        let first_provider = provider("activity", move |_| {
+            first_barrier.wait();
+            std::panic::panic_any(ProviderPanicPayload)
+        });
+        let second_barrier = Arc::clone(&panic_barrier);
+        let second_provider = provider("notes", move |_| {
+            second_barrier.wait();
+            std::panic::panic_any(ProviderPanicPayload)
+        });
+        PANIC_HOOK_LAYER_INVOCATIONS.store(0, Ordering::SeqCst);
+        let first_search =
+            thread::spawn(move || search(&coordinator(5_000), "plan", &[first_provider]));
+        let second_search =
+            thread::spawn(move || search(&coordinator(5_000), "plan", &[second_provider]));
+        let _ = first_search.join().unwrap();
+        let _ = second_search.join().unwrap();
+        assert_eq!(PANIC_HOOK_LAYER_INVOCATIONS.load(Ordering::SeqCst), 2);
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 0);
+        assert!(!private_payload_seen.load(Ordering::SeqCst));
+
         let descriptor_panics: Arc<dyn SearchProvider> =
             Arc::new(DescriptorPanicsWithNonStringPayload);
         let answer_panics = provider("activity", |_| std::panic::panic_any(ProviderPanicPayload));
@@ -279,8 +292,7 @@ fn provider_panic_payloads_do_not_reach_stderr() {
             "plan",
             &[descriptor_panics, answer_panics],
         );
-        assert_eq!(previous_hook_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(later_hook_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 0);
         assert!(!private_payload_seen.load(Ordering::SeqCst));
 
         for _ in 0..64 {
@@ -290,7 +302,7 @@ fn provider_panic_payloads_do_not_reach_stderr() {
         let _ = std::panic::catch_unwind(|| {
             std::panic::panic_any(OrdinaryPanicPayload);
         });
-        assert_eq!(later_hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 1);
         assert!(!private_payload_seen.load(Ordering::SeqCst));
         assert!(ordinary_non_string_payload_seen.load(Ordering::SeqCst));
         assert_eq!(PANIC_HOOK_LAYER_INVOCATIONS.load(Ordering::SeqCst), 1);

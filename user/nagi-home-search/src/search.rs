@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,13 +20,7 @@ thread_local! {
     static SUPPRESS_PROVIDER_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
-type ProviderPanicHook = Box<dyn for<'a> Fn(&panic::PanicHookInfo<'a>) + Send + Sync + 'static>;
-type ProviderPanicHookMetadata =
-    std::ptr::DynMetadata<dyn for<'a> Fn(&panic::PanicHookInfo<'a>) + Send + Sync>;
-
-static PREVIOUS_PROVIDER_PANIC_HOOK: Mutex<Option<ProviderPanicHook>> = Mutex::new(None);
-static INSTALLED_PROVIDER_PANIC_HOOK: Mutex<Option<ProviderPanicHookMetadata>> = Mutex::new(None);
-static PROVIDER_PANIC_HOOK_UPDATE_LOCK: Mutex<()> = Mutex::new(());
+static PROVIDER_PANIC_HOOK_INSTALLED: Once = Once::new();
 
 #[cfg(test)]
 static PANIC_HOOK_LAYER_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -55,51 +49,27 @@ fn catch_provider_unwind<T>(
     catch_unwind(AssertUnwindSafe(operation))
 }
 
-fn refresh_provider_panic_hook() {
-    // The process-wide hook may be replaced by the host between searches.
-    // Replacing our own wrapper must keep the original host hook rather than
-    // wrap the previous wrapper again. Comparing the concrete hook metadata
-    // lets repeated searches re-install the one wrapper without growing a
-    // process-wide hook chain.
+fn ensure_provider_panic_hook() {
+    // Install one wrapper atomically around the host hook that is active at
+    // first use. Hosts should install their hook before starting Home search.
+    // update_hook keeps the current hook installed while replacing it, so a
+    // concurrent first search cannot fall through to the default hook during
+    // registration. Once prevents repeated searches from stacking wrappers.
     if thread::panicking() {
         return;
     }
-    let _update = PROVIDER_PANIC_HOOK_UPDATE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let previous_hook = panic::take_hook();
-    let previous_metadata = std::ptr::metadata(&*previous_hook);
-    let is_our_hook = INSTALLED_PROVIDER_PANIC_HOOK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|installed| *installed == previous_metadata);
-    if !is_our_hook {
-        *PREVIOUS_PROVIDER_PANIC_HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(previous_hook);
-    }
-
-    let hook: ProviderPanicHook = Box::new(|info| {
-        #[cfg(test)]
-        PANIC_HOOK_LAYER_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
-        let suppress = SUPPRESS_PROVIDER_PANIC_HOOK
-            .try_with(|flag| flag.get())
-            .unwrap_or(false);
-        if !suppress {
-            if let Some(previous_hook) = PREVIOUS_PROVIDER_PANIC_HOOK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
+    PROVIDER_PANIC_HOOK_INSTALLED.call_once(|| {
+        panic::update_hook(|previous_hook, info| {
+            #[cfg(test)]
+            PANIC_HOOK_LAYER_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
+            let suppress = SUPPRESS_PROVIDER_PANIC_HOOK
+                .try_with(|flag| flag.get())
+                .unwrap_or(false);
+            if !suppress {
                 previous_hook(info);
             }
-        }
+        });
     });
-    *INSTALLED_PROVIDER_PANIC_HOOK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::ptr::metadata(&*hook));
-    panic::set_hook(hook);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -546,7 +516,7 @@ impl SearchCoordinator {
             });
         }
 
-        refresh_provider_panic_hook();
+        ensure_provider_panic_hook();
 
         let mut issues = Vec::new();
         let mut seen_providers = BTreeSet::new();

@@ -1,4 +1,4 @@
-#![feature(ptr_metadata)]
+#![feature(panic_update_hook, ptr_metadata)]
 
 //! User-space contracts and deterministic host implementation for Home and
 //! Search. The host preview uses explicit in-memory fixtures; target runtime
