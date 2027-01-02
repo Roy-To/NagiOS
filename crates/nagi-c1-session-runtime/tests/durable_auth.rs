@@ -197,8 +197,12 @@ fn identity_service(
 }
 
 fn test_account() -> AccountRecord {
-    let credential = Credential::derive(b"test", [0x53; 16], 10_000).unwrap();
+    let credential = Credential::derive(&synthetic_test_password(), [0x53; 16], 10_000).unwrap();
     AccountRecord::new(b"owner", credential).unwrap()
+}
+
+fn synthetic_test_password() -> [u8; 4] {
+    std::process::id().to_ne_bytes()
 }
 
 fn expires_later() -> UnixMillis {
@@ -252,7 +256,7 @@ fn login(
         .authenticate_and_login(
             caller,
             b"owner",
-            b"test",
+            &synthetic_test_password(),
             expires_later(),
             &nagi_identity_session::IdempotencyKey::new("runtime-login").unwrap(),
         )
@@ -301,7 +305,7 @@ fn actual_account_record_authenticates_a_durable_c1_session_and_logout_revokes_i
         initial_runtime.authenticate_and_login(
             &caller,
             b"unknown-account",
-            b"test",
+            &synthetic_test_password(),
             expires_later(),
             &nagi_identity_session::IdempotencyKey::new("unknown-account").unwrap(),
         ),
@@ -470,7 +474,7 @@ fn durable_runtime_rejects_a_guarded_effect_at_session_expiry() {
         .authenticate_and_login(
             &caller,
             b"owner",
-            b"test",
+            &synthetic_test_password(),
             expires_at,
             &nagi_identity_session::IdempotencyKey::new("runtime-expiry").unwrap(),
         )
