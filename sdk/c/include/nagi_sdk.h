@@ -4,6 +4,8 @@
 
 #include <stdint.h>
 
+#define NAGI_APPLICATION_SERVICE_VERSION 1u
+
 typedef struct { uint64_t value; } nagi_app_id_t;
 typedef struct { uint64_t value; } nagi_app_session_id_t;
 typedef struct { uint64_t value; } nagi_surface_id_t;

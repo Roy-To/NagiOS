@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stddef.h>
 
+_Static_assert(NAGI_APPLICATION_SERVICE_VERSION == 1u, "application@1 service version");
 _Static_assert(NAGI_PRESENTATION_COMPACT == 0, "application@1 Compact");
 _Static_assert(NAGI_PRESENTATION_MEDIUM == 1, "application@1 Medium");
 _Static_assert(NAGI_PRESENTATION_EXPANDED == 2, "application@1 Expanded");
