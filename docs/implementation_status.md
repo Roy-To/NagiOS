@@ -1,3 +1,12 @@
+## M05.05 Home in the release composition — 2027-01-02
+
+Status: `PARTIAL`. The release PID 1 now includes Home without a development
+switch. It keeps the approved manifest (`apps.discover`, `apps.launch`); file
+and note search from Home and local AI stay out. An image built with
+`--include-home` runs that same PID 1 configuration. Host tests pass and the
+PID 1 links with a throwaway key; no guest has run it. Notifications come next.
+See [release image composition](architecture/release-image-composition-0.2.md).
+
 ## M19 Search query filter bounds — 2027-01-02
 
 Status: `PARTIAL`. Search queries now use the existing metadata limits for
