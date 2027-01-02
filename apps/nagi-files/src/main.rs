@@ -94,10 +94,10 @@ fn run() -> Result<(), String> {
         }
         let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
         if command == "open" {
-            if let Err(error) =
-                open_preview_item(&mut service, &mut app, rest, locale, &mut uncertain_saves)
-            {
-                report_preview_error(&mut app, locale, &error, false);
+            match open_preview_item(&mut service, &mut app, rest, locale, &mut uncertain_saves) {
+                Ok(Some(output)) => println!("{output}"),
+                Ok(None) => {}
+                Err(error) => report_preview_error(&mut app, locale, &error, false),
             }
             continue;
         }
@@ -245,7 +245,7 @@ fn open_preview_item<P: nagi_files::FilesystemProvider, A: nagi_files::Capabilit
     value: &str,
     locale: Locale,
     uncertain_saves: &mut BTreeSet<ResourceId>,
-) -> Result<(), FilesError> {
+) -> Result<Option<String>, FilesError> {
     let entry = if value.is_empty() {
         let focused = app
             .state
@@ -266,14 +266,13 @@ fn open_preview_item<P: nagi_files::FilesystemProvider, A: nagi_files::Capabilit
             .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
     };
     if entry.kind == nagi_files::EntryKind::Folder {
-        return app.navigate(service, entry.child_location());
+        return app.navigate(service, entry.child_location()).map(|()| None);
     }
 
     let (contents, result) = service.open_file(&entry, Actor::User)?;
     clear_uncertain_saves_for_open(result.action_id, &result.affected, uncertain_saves);
     report_operation(&result);
-    println!("{}", localized_opened_contents(&contents, locale));
-    Ok(())
+    Ok(Some(localized_opened_contents(&contents, locale)))
 }
 
 fn clear_uncertain_saves_for_open(
@@ -686,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn host_preview_open_uses_the_locale_aware_output_path() {
+    fn host_preview_open_returns_localized_binary_output_for_the_child_path() {
         let mut provider = InMemoryProvider::new();
         let location = Location::parse("binary.dat").unwrap();
         provider.insert_file(&location, &[0xff, 0xfe]).unwrap();
@@ -700,7 +699,7 @@ mod tests {
 
         let mut uncertain_saves = BTreeSet::new();
         uncertain_saves.insert(app.state.entries[0].id);
-        open_preview_item(
+        let output = open_preview_item(
             &mut service,
             &mut app,
             "1",
@@ -709,6 +708,10 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(
+            output.as_deref(),
+            Some("UTF-8形式でないデータ (2 bytes) です。")
+        );
         assert_eq!(app.state.entries.len(), 1);
         assert_eq!(app.state.entries[0].child_location(), location);
         assert!(uncertain_saves.is_empty());
