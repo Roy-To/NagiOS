@@ -16,8 +16,10 @@ from main_image_data import (
 
 ACTIVITY_MAGIC = b"NAGNOTE1"
 ACTIVITY_ROW = struct.Struct("<QQQQqI")
+ACTIVITY_ACTION_MAGIC = b"NAGNOTE2"
+ACTIVITY_ACTION_ROW = struct.Struct("<QQQQqIB")
 MAX_EVENTS = 128
-MAX_SNAPSHOT_BYTES = SNAPSHOT_HEADER.size + len(ACTIVITY_MAGIC) + MAX_EVENTS * ACTIVITY_ROW.size
+MAX_SNAPSHOT_BYTES = SNAPSHOT_HEADER.size + len(ACTIVITY_MAGIC) + MAX_EVENTS * ACTIVITY_ACTION_ROW.size
 
 
 def read_reservation(profile: Path, heading: bytes) -> tuple[tuple[bytes, ...], str]:
@@ -51,7 +53,7 @@ class ActivityReference(NamedTuple):
 
 
 def read_activity_reference(profile: Path) -> ActivityReference:
-    """Read the identity and latest target of the reserved Activity object."""
+    """Read the reserved object and the last ordinary edit shown by Home."""
     scope, object_id = read_reservation(profile, b"NAGI-ACTIVITY-PROFILE-1")
     snapshot = profile / "objects" / f"snapshot-{object_id}"
     if snapshot.is_symlink() or not snapshot.is_file():
@@ -64,16 +66,27 @@ def read_activity_reference(profile: Path) -> ActivityReference:
     if magic != SNAPSHOT_MAGIC or revision == 0 or length != len(stored) - SNAPSHOT_HEADER.size:
         raise DataError("invalid Activity snapshot envelope")
     body = stored[SNAPSHOT_HEADER.size:]
-    payload = body[len(ACTIVITY_MAGIC):]
-    if not body.startswith(ACTIVITY_MAGIC) or not payload or len(payload) % ACTIVITY_ROW.size:
+    if body.startswith(ACTIVITY_MAGIC):
+        row = ACTIVITY_ROW
+    elif body.startswith(ACTIVITY_ACTION_MAGIC):
+        row = ACTIVITY_ACTION_ROW
+    else:
         raise DataError("invalid Notes Activity payload")
-    target = 0
-    for _, _, _, target, _, nanos in ACTIVITY_ROW.iter_unpack(payload):
-        if target == 0 or nanos >= 1_000_000_000:
+    payload = body[len(ACTIVITY_MAGIC):]
+    if not payload or len(payload) % row.size or len(payload) // row.size > MAX_EVENTS:
+        raise DataError("invalid Notes Activity payload")
+    latest_edit = None
+    for event_id, record in enumerate(row.iter_unpack(payload), start=1):
+        _, _, _, target, _, nanos, *action = record
+        if target == 0 or nanos >= 1_000_000_000 or (action and action[0] not in (0, 1)):
             raise DataError("invalid Notes Activity record")
+        if not action or action[0] == 0:
+            latest_edit = (event_id, target)
+    if latest_edit is None:
+        raise DataError("no ordinary Notes edit in Activity snapshot")
+    event_id, target = latest_edit
     return ActivityReference(
-        scope, object_id, hashlib.sha256(stored).digest(),
-        len(payload) // ACTIVITY_ROW.size, f"{target:016x}",
+        scope, object_id, hashlib.sha256(stored).digest(), event_id, f"{target:016x}",
     )
 
 
