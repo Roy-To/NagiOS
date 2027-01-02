@@ -179,6 +179,8 @@ pub(super) struct HomeOwner<App, Session> {
     choice: Arc<Choice<App>>,
     session: Session,
     resource_lookup: Option<Arc<ResourceLookup>>,
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+    consent: Arc<consent::SearchConsent>,
     #[cfg(feature = "linux-files-app")]
     files_search: Option<Arc<files_search::FilesSearch>>,
     #[cfg(feature = "linux-notes-app")]
@@ -266,6 +268,8 @@ pub(super) fn start<App: Clone + Send + 'static>(
             choice,
             session,
             resource_lookup,
+            #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+            consent,
             #[cfg(feature = "linux-files-app")]
             files_search,
             #[cfg(feature = "linux-notes-app")]
@@ -440,6 +444,9 @@ fn serve<App: Clone, Session: LiveSession>(
                     &mut end,
                 )? {
                     ResourceOutcome::Results(mut result) => {
+                        // A refusal comes before these checks or after the reply.
+                        #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+                        let _delivery = owner.consent.delivery();
                         #[cfg(feature = "linux-notes-app")]
                         if let Some(notes) = owner
                             .notes_search
