@@ -88,12 +88,14 @@ def require_identity_lifecycle_report(report, *, paired):
                 raise ValueError("unexpected Identity lifecycle observation")
 
 
-def evidence(bundle, expected_source, *, home_focus_cycle=False):
+def evidence(bundle, expected_source, *, home_focus_cycle=False, files_identity_probe=False):
     build = json.loads((bundle / "build.json").read_text())
     if not isinstance(build, dict):
         raise ValueError("bundle manifest must be a JSON object")
     if not SOURCE.fullmatch(expected_source) or build.get("source") != expected_source:
         raise ValueError("bundle source does not match the expected checkout")
+    if (build.get("files_identity_probe") is True) != files_identity_probe:
+        raise ValueError("only the Files identity probe runner can use its bundle")
     artifacts = {}
     for name in BUNDLE_FILES:
         if name != "initramfs.cpio":
