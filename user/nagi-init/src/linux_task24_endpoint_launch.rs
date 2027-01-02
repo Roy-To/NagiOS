@@ -1251,7 +1251,9 @@ pub(super) fn run_release_login(
                                     .map_err(|_| BackendError::Unavailable)?,
                             );
                             console
-                                .present_unlock(&unlock)
+                                .present_unlock_after_discard(|console| {
+                                    console.present_unlock(&unlock)
+                                })
                                 .map_err(|_| BackendError::Unavailable)?;
                             continue;
                         }
