@@ -365,6 +365,46 @@ impl SandboxProvider {
         })
     }
 
+    /// The tagged resources at `name` and below it. On Unix their IDs come
+    /// from inodes, which the filesystem gives to new files after a deletion.
+    fn tagged_in_tree(&self, parent: &Dir, name: &str) -> Result<BTreeSet<ResourceId>, FilesError> {
+        let mut tagged = BTreeSet::new();
+        if self.tags.is_empty() {
+            return Ok(tagged);
+        }
+        let metadata = match parent.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tagged),
+            Err(error) => return Err(map_io_error(error)),
+        };
+        let id = self.resource_id(Path::new(name), &metadata);
+        if self.tags.contains_key(&id) {
+            tagged.insert(id);
+        }
+        let mut directories = Vec::new();
+        if metadata.is_dir() {
+            directories.push(open_directory_relative(parent, name)?);
+        }
+        while let Some(directory) = directories.pop() {
+            for entry in directory.entries().map_err(map_io_error)? {
+                let name = entry
+                    .map_err(map_io_error)?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| FilesError::new(FilesErrorKind::InvalidName))?;
+                let metadata = directory.symlink_metadata(&name).map_err(map_io_error)?;
+                let id = self.resource_id(Path::new(&name), &metadata);
+                if self.tags.contains_key(&id) {
+                    tagged.insert(id);
+                }
+                if metadata.is_dir() {
+                    directories.push(open_directory_relative(&directory, &name)?);
+                }
+            }
+        }
+        Ok(tagged)
+    }
+
     fn copy_file_tree(
         &self,
         source_parent: &Dir,
@@ -1427,12 +1467,23 @@ impl FilesystemProvider for SandboxProvider {
             .as_ref()
             .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
         self.validate_tree_mounts(trash_dir, &item.trash_name)?;
-        self.remove_tree(trash_dir, &item.trash_name)
-            .map_err(|error| error.at(item.entry.original_location.clone()))?;
+        let tagged = self.tagged_in_tree(trash_dir, &item.trash_name)?;
+        if let Err(error) = self.remove_tree(trash_dir, &item.trash_name) {
+            // Part of the tree may be gone. Keep the tags of what is left.
+            if error.kind == FilesErrorKind::PartialFailure {
+                if let Ok(left) = self.tagged_in_tree(trash_dir, &item.trash_name) {
+                    self.tags
+                        .retain(|id, _| !tagged.contains(id) || left.contains(id));
+                    let _ = self.persist_tags();
+                }
+            }
+            return Err(error.at(item.entry.original_location));
+        }
         let mut next = self.trash.clone();
         next.remove(index);
         self.trash = next;
         self.tags.remove(&id);
+        self.tags.retain(|id, _| !tagged.contains(id));
         if self.persist_index(&self.trash).is_err() || self.persist_tags().is_err() {
             return Err(
                 FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
@@ -1797,6 +1848,56 @@ mod save_crash_tests {
             .confirm_permanent_delete(keep_confirmation, Actor::User)
             .unwrap();
         assert!(service.provider().list_trash().unwrap().is_empty());
+    }
+
+    // IDs come from inodes only on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn permanently_deleting_a_folder_forgets_the_tags_inside_it() {
+        let temp = TempSandbox::new();
+        fs::create_dir_all(temp.path().join("folder/inner")).unwrap();
+        for file in ["folder/a.txt", "folder/inner/b.txt", "kept.txt"] {
+            fs::write(temp.path().join(file), file).unwrap();
+        }
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for path in ["folder", "folder/a.txt", "folder/inner/b.txt", "kept.txt"] {
+            let location = Location::parse(path).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let kept = Location::parse("kept.txt").unwrap();
+        let kept_id = provider.metadata(&kept).unwrap().id;
+        let trashed = provider.trash(&Location::parse("folder").unwrap()).unwrap();
+        provider.permanently_delete(trashed.id).unwrap();
+
+        // A new file may get any inode that the folder used.
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.tags.keys().copied().collect::<Vec<_>>(), [kept_id]);
+        assert_eq!(reopened.metadata(&kept).unwrap().tags, ["private"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_permanent_delete_keeps_only_the_tags_of_what_is_left() {
+        let temp = TempSandbox::new();
+        let folder = Location::parse("folder").unwrap();
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        fs::write(temp.path().join("folder/body.txt"), b"body").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for path in ["folder", "folder/body.txt"] {
+            let location = Location::parse(path).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let trashed = provider.trash(&folder).unwrap();
+        FAIL_REMOVE_TREE_AFTER_FIRST.with(|fault| fault.set(true));
+        let error = provider.permanently_delete(trashed.id).unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.tags.keys().copied().collect::<Vec<_>>(),
+            [trashed.id]
+        );
+        assert_eq!(reopened.restore(trashed.id).unwrap().tags, ["private"]);
     }
 
     #[test]

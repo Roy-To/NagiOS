@@ -578,6 +578,40 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
             .map_err(map_io_error)
     }
 
+    /// The tagged resources at `path` and below it. Their IDs come from
+    /// inodes, which the filesystem gives to new files after a deletion.
+    fn tagged_in_tree(
+        &self,
+        state: &OwnerScopedState,
+        path: &Path,
+    ) -> std::io::Result<BTreeSet<ResourceId>> {
+        let mut tagged = BTreeSet::new();
+        if state.tags.is_empty() {
+            return Ok(tagged);
+        }
+        let metadata = match self.root.metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tagged),
+            Err(error) => return Err(error),
+        };
+        let mut directories = Vec::new();
+        let mut visit = |path: PathBuf, metadata: FilesRootMetadata| {
+            let id = resource_id(metadata);
+            if state.tags.contains_key(&id) {
+                tagged.insert(id);
+            }
+            (metadata.kind == FilesRootEntryKind::Directory).then_some(path)
+        };
+        directories.extend(visit(path.to_path_buf(), metadata));
+        while let Some(directory) = directories.pop() {
+            self.root.visit_directory(&directory, |entry| {
+                directories.extend(visit(directory.join(&entry.name), entry.metadata));
+                Ok(())
+            })?;
+        }
+        Ok(tagged)
+    }
+
     fn next_trash_name(&self, state: &mut OwnerScopedState) -> Result<String, FilesError> {
         if !state.trash_exists {
             return Err(FilesError::new(FilesErrorKind::ProviderUnavailable));
@@ -1435,6 +1469,9 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata)
                 .at(item.entry.original_location.clone()));
         }
+        let tagged = self
+            .tagged_in_tree(&state, &trash_path)
+            .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
         let mut denied = None;
         let mut committed = false;
         let removal = self.root.remove_path_with_admission(&trash_path, || {
@@ -1448,28 +1485,35 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         if let Some(error) = denied {
             return Err(error);
         }
-        removal.map_err(|error| {
-            if committed {
-                FilesError::new(FilesErrorKind::PartialFailure)
-            } else {
-                map_io_error(error)
+        if let Err(error) = removal {
+            if !committed {
+                return Err(map_io_error(error).at(item.entry.original_location));
             }
-            .at(item.entry.original_location.clone())
-        })?;
+            // Part of the tree may be gone. Keep the tags of what is left.
+            if let Ok(left) = self.tagged_in_tree(&state, &trash_path) {
+                state
+                    .tags
+                    .retain(|id, _| !tagged.contains(id) || left.contains(id));
+                let _ = self.persist_tags(&state);
+            }
+            return Err(
+                FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
+            );
+        }
         let mut next_trash = state.trash.clone();
         next_trash.remove(index);
-        let previous_tags = state.tags.remove(&id);
-        self.persist_index(&state, &next_trash).map_err(|_| {
-            if let Some(tags) = previous_tags.clone() {
-                state.tags.insert(id, tags);
-            }
-            FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location.clone())
-        })?;
+        let previous_tags = state.tags.clone();
+        state.tags.remove(&id);
+        state.tags.retain(|id, _| !tagged.contains(id));
+        if self.persist_index(&state, &next_trash).is_err() {
+            state.tags = previous_tags;
+            return Err(
+                FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
+            );
+        }
         state.trash = next_trash;
         if self.persist_tags(&state).is_err() {
-            if let Some(tags) = previous_tags {
-                state.tags.insert(id, tags);
-            }
+            state.tags = previous_tags;
             return Err(
                 FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
             );
@@ -3596,6 +3640,7 @@ mod tests {
             CapabilityRight::Delete,
             CapabilityRight::PermanentDelete,
             CapabilityRight::Restore,
+            CapabilityRight::SetMetadata,
         ]);
         with_owner_scoped_root(
             |_, root| {
@@ -3607,6 +3652,17 @@ mod tests {
             },
             |root| {
                 let (folder_id, sibling_id) = with_files_service(root, rights.clone(), |files| {
+                    let nested = Location::parse("folder/nested/remove.txt").unwrap();
+                    for location in [&folder, &nested, &sibling] {
+                        let entry = files.metadata(location).unwrap();
+                        files
+                            .set_tags(
+                                &entry,
+                                &[crate::Tag::parse("private").unwrap()],
+                                Actor::User,
+                            )
+                            .unwrap();
+                    }
                     let folder_entry = files.metadata(&folder).unwrap();
                     let sibling_entry = files.metadata(&sibling).unwrap();
                     let (folder_trash, _) = files.trash(&folder_entry, Actor::User).unwrap();
@@ -3665,6 +3721,10 @@ mod tests {
                     let remaining = view.list(&internal_path(TRASH_DIR)).unwrap();
                     assert_eq!(remaining.len(), 1);
                     assert_eq!(resource_id(remaining[0].metadata), sibling_id);
+                    // A new file may get any inode that the folder used.
+                    let tags = read_file(&view, &internal_path(TAG_INDEX_FILE)).unwrap();
+                    let tags = parse_tags_index(std::str::from_utf8(&tags).unwrap()).unwrap();
+                    assert_eq!(tags.keys().copied().collect::<Vec<_>>(), [sibling_id]);
                 })
                 .unwrap();
 
