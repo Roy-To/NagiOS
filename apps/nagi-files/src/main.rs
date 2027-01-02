@@ -94,7 +94,9 @@ fn run() -> Result<(), String> {
         }
         let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
         if command == "open" {
-            if let Err(error) = open_preview_item(&mut service, &mut app, rest, locale) {
+            if let Err(error) =
+                open_preview_item(&mut service, &mut app, rest, locale, &mut uncertain_saves)
+            {
                 report_preview_error(&mut app, locale, &error, false);
             }
             continue;
@@ -104,11 +106,11 @@ fn run() -> Result<(), String> {
             &mut service,
             &mut app,
             |result| {
-                if result.action_id == "files.open" {
-                    for resource in &result.affected {
-                        uncertain_saves.remove(resource);
-                    }
-                }
+                clear_uncertain_saves_for_open(
+                    result.action_id,
+                    &result.affected,
+                    &mut uncertain_saves,
+                );
                 report_operation(result);
             },
             |contents| println!("{contents}"),
@@ -242,6 +244,7 @@ fn open_preview_item<P: nagi_files::FilesystemProvider, A: nagi_files::Capabilit
     app: &mut FilesApp,
     value: &str,
     locale: Locale,
+    uncertain_saves: &mut BTreeSet<ResourceId>,
 ) -> Result<(), FilesError> {
     let entry = if value.is_empty() {
         let focused = app
@@ -267,9 +270,22 @@ fn open_preview_item<P: nagi_files::FilesystemProvider, A: nagi_files::Capabilit
     }
 
     let (contents, result) = service.open_file(&entry, Actor::User)?;
+    clear_uncertain_saves_for_open(result.action_id, &result.affected, uncertain_saves);
     report_operation(&result);
     println!("{}", localized_opened_contents(&contents, locale));
     Ok(())
+}
+
+fn clear_uncertain_saves_for_open(
+    action_id: &str,
+    affected: &[ResourceId],
+    uncertain_saves: &mut BTreeSet<ResourceId>,
+) {
+    if action_id == "files.open" {
+        for resource in affected {
+            uncertain_saves.remove(resource);
+        }
+    }
 }
 
 fn localized_opened_contents(contents: &[u8], locale: Locale) -> String {
@@ -682,9 +698,35 @@ mod tests {
         let mut app = FilesApp::new(Location::root());
         app.refresh(&mut service).unwrap();
 
-        open_preview_item(&mut service, &mut app, "1", Locale::JaJp).unwrap();
+        let mut uncertain_saves = BTreeSet::new();
+        uncertain_saves.insert(app.state.entries[0].id);
+        open_preview_item(
+            &mut service,
+            &mut app,
+            "1",
+            Locale::JaJp,
+            &mut uncertain_saves,
+        )
+        .unwrap();
 
         assert_eq!(app.state.entries.len(), 1);
         assert_eq!(app.state.entries[0].location, location);
+        assert!(uncertain_saves.is_empty());
+    }
+
+    #[test]
+    fn only_successful_open_actions_clear_affected_uncertain_saves() {
+        let opened = ResourceId(1);
+        let untouched = ResourceId(2);
+        let mut uncertain_saves = BTreeSet::new();
+        uncertain_saves.insert(opened);
+        uncertain_saves.insert(untouched);
+
+        clear_uncertain_saves_for_open("files.rename", &[opened], &mut uncertain_saves);
+        assert!(uncertain_saves.contains(&opened));
+
+        clear_uncertain_saves_for_open("files.open", &[opened], &mut uncertain_saves);
+        assert!(!uncertain_saves.contains(&opened));
+        assert!(uncertain_saves.contains(&untouched));
     }
 }
