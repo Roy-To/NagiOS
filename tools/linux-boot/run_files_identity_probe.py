@@ -45,9 +45,11 @@ APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) "
 SERVICE_LINE = re.compile(
     r"nagi-init: service-lifecycle service=\S+ catalog_generation=[0-9]+ launch_generation=[0-9]+ "
     r"event=(?:starting|ready|stopped|crashed|exit_unknown|quarantined|retired|retirement_unresolved)")
-# The kernel can write its own line into the middle of one of these. Wherever
-# the line is cut once, one of its two parts matches here.
+# A line with a part of one of these, which is not the record alone, is damaged.
 APP_PART = re.compile(r"release app l|(?<![a-z_])launch=")
+# PID 1 writes a record in one call, so only the kernel can write inside it, and
+# the kernel writes whole lines that start with the time.
+KERNEL_LINE = re.compile(r"\[ *[0-9]+\.[0-9]{6}\][^\n]*\n")
 SERVICE_PART = re.compile(r"service-lifecycle|^[-a-z: ]*service=nagi\.identity ")
 # Order of FORGED_CALLER_FIELDS and refused_requests() in
 # apps/nagi-files/dev/identity_probe.rs.
@@ -124,9 +126,17 @@ def judge(inside: set[str], elsewhere: set[str]) -> dict[str, bool]:
 
 
 def damaged(lines: list[str], part: re.Pattern, whole: re.Pattern) -> bool:
-    """Whether a line holds part of a PID 1 record but is not that record alone.
-    What it said is unknown, so the caller must not read it as "no event"."""
-    return any(part.search(line) and not whole.fullmatch(line) for line in map(str.strip, lines))
+    """Whether a PID 1 record was cut or joined to other text. The caller must
+    not read that as "no event". Without the kernel's lines, a record that they
+    cut any number of times is whole again and was not there before."""
+    rejoined = KERNEL_LINE.sub("", "".join(f"{line}\n" for line in lines)).splitlines()
+    found = []
+    for text in (lines, rejoined):
+        records = [line.strip() for line in text if part.search(line.strip())]
+        if not all(whole.fullmatch(record) for record in records):
+            return True
+        found.append(records)
+    return found[0] != found[1]
 
 
 def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
@@ -139,8 +149,7 @@ def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
 def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[str, bool]:
     """`lines` is the serial log of the whole boot, `unprompted` whether PID 1
     started an app in a quiet time. The last launch is still open at the end.
-    A damaged record fails the checks that rest on it. A record cut too often to
-    be recognized leaves a gap in the launch numbers."""
+    A damaged record fails the checks that rest on it."""
     starts, exits = app_launches(lines)
     ends = [end for _, end in exits]
     ended = len(FORGED_CALLER_FIELDS) + CRASHES
@@ -161,8 +170,10 @@ def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[
 
 def require_one_running_pid1(lines: list[str]) -> None:
     """One kernel start means one PID 1. Its Files owner is a thread, so a crash
-    there would also end a channel; Rust reports it on the serial console."""
-    if (sum("Linux version " in line for line in lines) != 1
+    there would also end a channel; Rust reports it on the serial console.
+    damaged() needs the time on the kernel's lines."""
+    started = [line for line in lines if "Linux version " in line]
+    if (len(started) != 1 or not KERNEL_LINE.search(f"{started[0]}\n")
             or any(marker in line for line in lines
                    for marker in (*FAILURE_MARKERS, "panicked at "))):
         raise ValueError("the launches were not all served by one PID 1 without a crash")

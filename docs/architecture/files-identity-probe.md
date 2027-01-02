@@ -42,12 +42,13 @@ starts with consecutive numbers and the exits of the first seven, the last three
 `crashed`.
 
 The kernel writes to the same serial console and can cut a PID 1 line in two.
-PID 1 therefore writes each line with its end in one call, which makes a cut
-less likely but does not exclude it. The judge does not skip a line that holds
-only part of a launch or exit record, or has other text joined to it: the run
-fails, because that line could be a relaunch. The same holds for the lifecycle
-lines of Identity. A launch line cut more than once may not be recognized, but
-then its number is missing from the sequence and the run fails as well.
+PID 1 writes each line with its end in one call, so only the kernel can write
+inside it. The judge removes the kernel's lines, which start with the time, and
+joins the rest. If a launch, exit or lifecycle record appears that was not whole
+before, it had been cut, and the run fails however often it was cut. A line that
+holds part of a record, or has other text joined to it, also fails the run. A
+damaged line therefore fails a run that had no relaunch and no Identity exit.
+Output that the serial port lost is not detected this way.
 
 The quiet time is all that is observed. A relaunch that comes later, just as the
 runner presses the key, cannot be told from the launch that the key asks for.

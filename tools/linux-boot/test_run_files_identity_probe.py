@@ -3,6 +3,7 @@
 
 import contextlib
 import hashlib
+import itertools
 import json
 import re
 import tempfile
@@ -143,12 +144,20 @@ class CrashTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(self.failed(lines=[*SERIAL, line]), {self.NO_RELAUNCH})
 
-    def test_a_relaunch_line_cut_twice_leaves_a_gap(self):
-        lines = [*identity("starting", "ready"), *app_launches(still_open=False)]
-        cut = ["nagi-init: release " + PRINTK, "app laun" + PRINTK, "ch=9 start"]
-        self.assertFalse(subject.damaged(cut, subject.APP_PART, subject.APP_LINE))
-        self.assertEqual(self.failed(lines=[*lines, *cut, "nagi-init: release app launch=10 start"]),
-                         {self.NO_RELAUNCH})
+    def test_records_cut_any_number_of_times_fail(self):
+        start = "nagi-init: release app launch=10 start"
+        for record, check, part, whole in (
+                (start, self.NO_RELAUNCH, subject.APP_PART, subject.APP_LINE),
+                (identity("crashed")[0], self.IDENTITY, subject.SERVICE_PART, subject.SERVICE_LINE)):
+            self.assertFalse(subject.damaged([*SERIAL, PRINTK, record, PRINTK], part, whole))
+            for first, second in itertools.combinations(range(1, len(record) + 1), 2):
+                lines = [record[:first] + PRINTK, record[first:second] + PRINTK, record[second:]]
+                self.assertTrue(subject.damaged(lines, part, whole), lines)
+            pieces = [letter + PRINTK for letter in record]
+            self.assertEqual(self.failed(lines=[*SERIAL, *pieces]), {check})
+            # Two kernel lines at the same place, and the parts that hide every name.
+            self.assertEqual(self.failed(lines=[
+                *SERIAL, record[:20] + PRINTK, PRINTK, record[20:32] + PRINTK, record[32:]]), {check})
 
     def test_an_identity_line_cut_by_the_kernel_fails(self):
         for cut, parts in interrupted(identity("crashed")[0]):
@@ -342,7 +351,7 @@ class RunTests(unittest.TestCase):
 
 
     def test_a_restart_or_crash_during_the_launches_gives_no_receipt(self):
-        for log in ((), self.LOG * 2,
+        for log in ((), self.LOG * 2, ("Linux version 6.18.63-nagi (x86_64)", *self.LOG[1:]),
                     (*self.LOG, "Kernel panic - not syncing: Attempted to kill init!"),
                     (*self.LOG, "thread 'nagi-files' panicked at src/owner.rs:1:1:")):
             with self.subTest(log=log), self.assertRaisesRegex(ValueError, "one PID 1"):
