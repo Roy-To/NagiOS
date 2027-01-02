@@ -4119,7 +4119,8 @@ pub mod sandbox {
                 assert!(store.can_append_revision());
                 assert!(store.get(RevisionId(next)).is_none());
             }
-            for missing in [RevisionId(next)] {
+            {
+                let missing = RevisionId(next);
                 assert_eq!(
                     store.append_revision(child(missing, next)),
                     Err(RevisionError::MissingParent)
