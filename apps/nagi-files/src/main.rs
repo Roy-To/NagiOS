@@ -677,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             localized_opened_contents(&[0xff, 0xfe], Locale::JaJp),
-            "バイナリファイル（2 バイト）です。"
+            "UTF-8形式でないデータ (2 bytes) です。"
         );
         assert_eq!(
             localized_opened_contents(b"Binary file (2 bytes).", Locale::JaJp),
