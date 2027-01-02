@@ -9,13 +9,24 @@ same composition: PID 1 stores its own sign-in notice, and Home shows it only
 after the user turns notifications on.
 See [release image composition](architecture/release-image-composition-0.2.md).
 
+## M13.02 repeated app crashes — 2027-01-02
+
+The product restarts nothing by itself, so there is no service to connect the
+restart budget to. What can be shown now is that a crashing app does not loop.
+The Files identity probe has three more launches that crash in a row; its runner
+checks that PID 1 launches no app in the 15 seconds after each crash, that Files
+opens again when asked, and that Identity stays ready. PID 1 now writes when it
+launches a desktop app and how the app ended, without naming it. Host tests only; no guest has
+run the crash part. M13.02 stays PARTIAL.
+See [Files identity probe](architecture/files-identity-probe.md).
+
 ## M08 / M10 Files identity probe — 2027-01-02
 
 Status: `PARTIAL`. A development image mode replaces the Files executable
 with a client that sends forged caller fields and locations outside its
 root over the normal owner channel. One boot is judged from stopped Data.
-Host tests pass; no guest has run it. Files only: ten other checklist
-items are left out with reasons.
+Host tests pass, and one development boot passed all 15 checks (run
+53283611004). Files only: the other checklist items are left out with reasons.
 See [Files identity probe](architecture/files-identity-probe.md).
 
 ## M15.04 / M15.06 development A/B Identity recovery — 2027-01-01

@@ -15,7 +15,7 @@ use nagi_files::{
 
 #[path = "../dev/identity_probe.rs"]
 mod identity_probe;
-use identity_probe::{run, Outcome, FORGED_CALLER_FIELDS};
+use identity_probe::{run, Outcome, CRASHES, FORGED_CALLER_FIELDS};
 
 type Service = FilesService<InMemoryProvider, CapabilitySet>;
 
@@ -98,6 +98,10 @@ fn each_launch_records_every_refusal_and_loses_its_channel() {
         (service, outcome) = launch(service, strict);
         assert_eq!(outcome.unwrap(), Outcome::ChannelClosed);
     }
+    for _ in 0..CRASHES {
+        (service, outcome) = launch(service, strict);
+        assert_eq!(outcome.unwrap(), Outcome::Crash);
+    }
     (service, outcome) = launch(service, strict);
     assert_eq!(outcome.unwrap(), Outcome::Finished);
     assert_eq!(
@@ -107,6 +111,9 @@ fn each_launch_records_every_refusal_and_loses_its_channel() {
             "idprobe-1-refused-1ff",
             "idprobe-2-refused-1ff",
             "idprobe-3-refused-1ff",
+            "idprobe-crash-0",
+            "idprobe-crash-1",
+            "idprobe-crash-2",
             "idprobe-finished",
         ]
     );
