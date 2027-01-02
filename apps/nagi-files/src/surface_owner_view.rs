@@ -1160,17 +1160,15 @@ impl OwnerView {
         };
         // Messages wrap instead of being cut; paths and file text do not.
         let text_width = width - 12;
-        let wrapped =
-            |key| crate::surface_canvas::wrap_caption(&message(key), text_width, MAX_CAPTION_ROWS);
+        let wrapped_in =
+            |key, rows| crate::surface_canvas::wrap_caption(&message(key), text_width, rows);
+        let wrapped = |key| wrapped_in(key, MAX_CAPTION_ROWS);
         let extra_caption_rows = |key| wrapped(key).len().saturating_sub(1);
         let (caption, lines) = if self.reconciliation_required {
             (
                 "files.error.partial_failure",
-                [
-                    wrapped("files.error.partial_close"),
-                    wrapped("files.error.partial_check"),
-                ]
-                .concat(),
+                // Both messages are wrapped below with the caption.
+                Vec::new(),
             )
         } else if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if self.keys.choosing_search_query() {
@@ -1273,7 +1271,10 @@ impl OwnerView {
                 "files.owner.preview",
                 self.preview
                     .iter()
-                    .take(overlay_line_capacity(height))
+                    .take(
+                        overlay_line_capacity(height)
+                            .saturating_sub(extra_caption_rows("files.owner.preview")),
+                    )
                     .cloned()
                     .collect(),
             )
@@ -1282,10 +1283,35 @@ impl OwnerView {
         } else {
             ("files.owner.shortcuts", Vec::new())
         };
-        let caption = wrapped(caption);
+        // A message that has no room for all its rows keeps fewer, the last
+        // one ending in an ellipsis: a hint is never hidden where one row
+        // fits beside the list, and an active overlay stays on the surface.
+        let mut lines = lines;
+        let room = if active_overlay {
+            height
+        } else {
+            height.saturating_sub(MIN_PANE_HEIGHT_WITH_FOCUSED_ROW)
+        };
+        let mut max_rows = MAX_CAPTION_ROWS;
+        let caption = loop {
+            let rows = wrapped_in(caption, max_rows);
+            if self.reconciliation_required {
+                lines = [
+                    wrapped_in("files.error.partial_close", max_rows),
+                    wrapped_in("files.error.partial_check", max_rows),
+                ]
+                .concat();
+            }
+            let needed = OVERLAY_CAPTION_HEIGHT
+                + OVERLAY_LINE_HEIGHT * (rows.len() + lines.len() - 1) as i32;
+            if max_rows == 1 || room >= needed {
+                break rows;
+            }
+            max_rows -= 1;
+        };
+        let lines_height = OVERLAY_LINE_HEIGHT * lines.len() as i32;
         let lines_offset = OVERLAY_LINE_HEIGHT * (caption.len() as i32 - 1);
-        let overlay_height =
-            OVERLAY_CAPTION_HEIGHT + lines_offset + OVERLAY_LINE_HEIGHT * lines.len() as i32;
+        let overlay_height = OVERLAY_CAPTION_HEIGHT + lines_offset + lines_height;
         if !active_overlay
             && height.saturating_sub(overlay_height) < MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
         {

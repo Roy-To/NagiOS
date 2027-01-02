@@ -7,7 +7,10 @@ use std::os::unix::net::UnixStream;
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
 use nagi_ui::{ColorRole, TypeRole};
 
-use super::{OwnerView, POINTER_COMPACT_WIDTH};
+use super::{
+    OwnerView, MAX_CAPTION_ROWS, MIN_PANE_HEIGHT_WITH_FOCUSED_ROW as MIN_PANES,
+    OVERLAY_CAPTION_HEIGHT, OVERLAY_LINE_HEIGHT, POINTER_COMPACT_WIDTH,
+};
 use crate::localization::{self, Locale};
 use crate::surface_canvas::{caption_text_width, fit_line, wrap_caption};
 use crate::{EntryAvailability, EntryKind, FileEntry, FileName, FilesApp, FilesCanvas};
@@ -15,6 +18,13 @@ use crate::{FilesCanvasRect as Rect, Location, ResourceId};
 
 const WIDTHS: [i32; 7] = [180, 260, 300, 320, 400, 480, 640];
 const GLYPH_HEIGHT: i32 = 9;
+
+/// Every height where a message row starts or stops fitting, and two roomy ones.
+fn sizes() -> impl Iterator<Item = (i32, i32)> {
+    WIDTHS
+        .into_iter()
+        .flat_map(|width| (60..=130).chain([200, 480]).map(move |h| (width, h)))
+}
 
 #[derive(Default)]
 struct Recording {
@@ -173,14 +183,16 @@ fn overlay_messages_and_pointer_buttons_stay_whole_inside_the_surface() {
     };
     for locale in [Locale::EnUs, Locale::JaJp] {
         for (state, active, messages) in OVERLAYS {
-            for (width, height) in WIDTHS.iter().flat_map(|&w| [(w, 200), (w, 480)]) {
+            for (width, height) in sizes() {
                 let (mut view, app, _peer) = view_in(state);
                 let (canvas, top) = draw(&mut view, &app, (width, height), locale);
                 let strip = view.pointer_strip_height(width, height);
                 let case = format!("{state} {locale:?} {width}x{height}");
 
-                // The overlay: a hint with no room beside a usable list is
-                // left out instead of being cut; an active overlay never is.
+                // The overlay: a message is left out only where not even one
+                // row of it fits beside a usable list; an active overlay never
+                // is. Only where all its rows do not fit may a row end in an
+                // ellipsis: the last row of a hint, any row of an active overlay.
                 let paths: Vec<_> = view.search_results.iter().flatten().collect();
                 let paths: Vec<_> = paths
                     .iter()
@@ -188,13 +200,13 @@ fn overlay_messages_and_pointer_buttons_stay_whole_inside_the_surface() {
                     .collect();
                 let rows = canvas.texts.iter().filter(|(b, _)| b.y < height - strip);
                 let rows: Vec<_> = rows.collect();
+                let room = height - strip - MIN_PANES;
                 if top == height - strip {
-                    fail(!active && height < 480, format!("{case}: overlay hidden"));
+                    let ok = !active && room < OVERLAY_CAPTION_HEIGHT;
+                    fail(ok, format!("{case}: overlay hidden although one row fits"));
                 } else {
-                    let expected: String = messages
-                        .iter()
-                        .map(|key| localization::text(locale, key).unwrap())
-                        .collect();
+                    let text = |key: &&str| localization::text(locale, key).unwrap();
+                    let expected: String = messages.iter().map(text).collect();
                     let words = rows.iter().filter(|(_, value)| !paths.contains(value));
                     let words: Vec<_> = words.collect();
                     let drawn: String = words.iter().map(|(_, value)| value.as_str()).collect();
@@ -203,8 +215,19 @@ fn overlay_messages_and_pointer_buttons_stay_whole_inside_the_surface() {
                         squeeze(&drawn) == squeeze(&expected),
                         format!("{case}: {drawn:?}"),
                     );
-                    for (bounds, value) in &words {
-                        fail(whole(value, *bounds), format!("{case}: {value:?} is cut"));
+                    // Rows the messages take when nothing has to give way.
+                    let full: usize = messages
+                        .iter()
+                        .map(|key| wrap_caption(text(key), width - 12, MAX_CAPTION_ROWS).len())
+                        .sum();
+                    let others = rows.len() - words.len();
+                    let needed =
+                        OVERLAY_CAPTION_HEIGHT + OVERLAY_LINE_HEIGHT * (full + others - 1) as i32;
+                    let tight = needed > if active { height - strip } else { room };
+                    for (index, (bounds, value)) in words.iter().enumerate() {
+                        let last = index + 1 == words.len();
+                        let ok = whole(value, *bounds) || (tight && (active || last));
+                        fail(ok, format!("{case}: {value:?} is cut"));
                     }
                     for (bounds, value) in &rows {
                         let ok = inside(*bounds, width, height - strip) && bounds.y >= top;
