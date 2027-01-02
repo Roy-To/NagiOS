@@ -188,6 +188,7 @@ pub fn execute_undo(
     if let Some(correlation) = plan.correlation {
         event = event.with_correlation(correlation);
     }
+    let event = event.validate_for_append().map_err(UndoError::Activity)?;
     let event_id = activity.append(event).map_err(UndoError::Activity)?;
     Ok(UndoOutcome { event_id, result })
 }
