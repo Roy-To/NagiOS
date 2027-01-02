@@ -578,48 +578,80 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
             .map_err(map_io_error)
     }
 
-    /// The tagged resources at `path`, the trashed item `id`, and below it.
-    /// Their IDs come from inodes, which the filesystem gives to new files
-    /// after a deletion.
-    fn tagged_in_tree(
+    /// The tagged resources that deleting `path` would remove for good. Their
+    /// IDs come from inodes, which the filesystem gives to new files after a
+    /// deletion. A file that also has a link outside the tree outlives it and
+    /// is left out.
+    fn tagged_only_in_tree(
         &self,
         tags: &BTreeMap<ResourceId, Vec<String>>,
         path: &Path,
-        id: ResourceId,
     ) -> std::io::Result<BTreeSet<ResourceId>> {
-        let mut tagged = BTreeSet::new();
         if tags.is_empty() {
-            return Ok(tagged);
+            return Ok(BTreeSet::new());
         }
         let metadata = match self.root.metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(tagged),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
             Err(error) => return Err(error),
         };
-        // Linux may have renumbered the device since the item was trashed, and
-        // rows of earlier boots that disagree keep their own device numbers.
         let saved: BTreeSet<_> = tags.keys().map(|id| id.0 as u64).collect();
-        let mut inodes = BTreeSet::from([id.0 as u64]);
-        let mut directories = Vec::new();
-        let mut visit = |path: PathBuf, metadata: FilesRootMetadata| {
+        // The links of each tagged inode that are not in the tree.
+        let mut links_left = BTreeMap::new();
+        let mut visit = |path: &Path, metadata: FilesRootMetadata| -> std::io::Result<()> {
             if saved.contains(&metadata.inode) {
-                inodes.insert(metadata.inode);
+                let links = match links_left.get(&metadata.inode) {
+                    Some(links) => *links,
+                    None => self.link_count(path, metadata)?,
+                };
+                links_left.insert(metadata.inode, links.saturating_sub(1));
             }
-            (metadata.kind == FilesRootEntryKind::Directory).then_some(path)
+            Ok(())
         };
-        directories.extend(visit(path.to_path_buf(), metadata));
+        visit(path, metadata)?;
+        let mut directories = Vec::new();
+        if metadata.kind == FilesRootEntryKind::Directory {
+            directories.push(path.to_path_buf());
+        }
         while let Some(directory) = directories.pop() {
             self.root.visit_directory(&directory, |entry| {
-                directories.extend(visit(directory.join(&entry.name), entry.metadata));
+                let path = directory.join(&entry.name);
+                visit(&path, entry.metadata)?;
+                if entry.metadata.kind == FilesRootEntryKind::Directory {
+                    directories.push(path);
+                }
                 Ok(())
             })?;
         }
-        tagged.extend(
-            tags.keys()
-                .filter(|id| inodes.contains(&(id.0 as u64)))
-                .copied(),
-        );
-        Ok(tagged)
+        // Linux may have renumbered the device since the item was trashed, and
+        // rows of earlier boots that disagree keep their own device numbers.
+        Ok(tags
+            .keys()
+            .filter(|tagged| links_left.get(&(tagged.0 as u64)) == Some(&0))
+            .copied()
+            .collect())
+    }
+
+    /// The number of names of the entry observed at `path`.
+    fn link_count(&self, path: &Path, observed: FilesRootMetadata) -> std::io::Result<u64> {
+        // A directory has one name; its count covers its children.
+        if observed.kind == FilesRootEntryKind::Directory {
+            return Ok(1);
+        }
+        // O_PATH needs no permission on the file and has no effect on it.
+        let flags = OFlags::PATH | OFlags::NOFOLLOW;
+        self.root
+            .with_open_file(path, flags, Mode::empty(), |file| {
+                use std::os::unix::fs::MetadataExt;
+
+                let opened = file.metadata()?;
+                if opened.dev() != observed.device || opened.ino() != observed.inode {
+                    return Err(std::io::Error::other("file changed during open"));
+                }
+                Ok(opened.nlink())
+            })
     }
 
     fn next_trash_name(&self, state: &mut OwnerScopedState) -> Result<String, FilesError> {
@@ -1472,7 +1504,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
                 .at(item.entry.original_location.clone()));
         }
         let gone = self
-            .tagged_in_tree(&state.tags, &trash_path, id)
+            .tagged_only_in_tree(&state.tags, &trash_path)
             .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
         let previous_tags = state.tags.clone();
         let mut refused = None;
@@ -1506,7 +1538,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             }
             // Part of the tree may be gone. Give back the tags of what is left.
             let left = self
-                .tagged_in_tree(&previous_tags, &trash_path, id)
+                .tagged_only_in_tree(&previous_tags, &trash_path)
                 .unwrap_or_default();
             if !left.is_empty() {
                 state.tags.extend(
@@ -3642,8 +3674,86 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_permanent_delete_keeps_the_tags_of_a_file_linked_from_elsewhere() {
+        with_owner_scoped_root(
+            |data, root| {
+                root.create_directory(Path::new("folder"))?;
+                for file in ["linked.txt", "folder/a.txt", "single.txt"] {
+                    root.create_file_new(Path::new(file), b"body")?;
+                }
+                let files = files_root_fixture_path(data);
+                for (file, link) in [
+                    ("linked.txt", "folder/linked.txt"),
+                    // Both links of this one go with the folder.
+                    ("folder/a.txt", "folder/b.txt"),
+                    ("single.txt", "other.txt"),
+                ] {
+                    fs::hard_link(files.join(file), files.join(link))?;
+                }
+                Ok(())
+            },
+            |files_root| {
+                let recovery_reported = Cell::new(false);
+                let delete = |path: &str| {
+                    files_root
+                        .with_active_root(|root| {
+                            let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                            let id = provider.trash(&Location::parse(path).unwrap()).unwrap().id;
+                            provider
+                                .permanently_delete_with_admission(id, &mut || Ok(()))
+                                .unwrap();
+                        })
+                        .unwrap();
+                };
+                // What a new view reads back: every saved ID, and the tagged names.
+                let tagged = |names: &[&str]| {
+                    files_root
+                        .with_active_root(|root| {
+                            let provider = OwnerScopedView::new(root, &recovery_reported);
+                            let ids: BTreeSet<_> = names
+                                .iter()
+                                .map(|name| {
+                                    let location = Location::parse(name).unwrap();
+                                    let entry = provider.metadata(&location).unwrap();
+                                    assert_eq!(entry.tags, ["private"], "{name}");
+                                    entry.id
+                                })
+                                .collect();
+                            let saved = provider.load_state(false).unwrap().tags;
+                            assert_eq!(saved.into_keys().collect::<BTreeSet<_>>(), ids);
+                        })
+                        .unwrap();
+                };
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        for path in ["linked.txt", "folder/a.txt", "single.txt"] {
+                            let location = Location::parse(path).unwrap();
+                            provider.set_tags(&location, &["private".into()]).unwrap();
+                        }
+                    })
+                    .unwrap();
+
+                delete("folder");
+                tagged(&["linked.txt", "single.txt"]);
+                delete("single.txt");
+                tagged(&["linked.txt", "other.txt"]);
+                // The last link takes the tags with it.
+                delete("linked.txt");
+                tagged(&["other.txt"]);
+                delete("other.txt");
+                tagged(&[]);
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_confirmed_recursive_delete_preserves_a_sibling_trash_entry() {
         use crate::{Actor, CapabilityRight};
+
+        // CI runs the privileged tests by name, and this is the one on folders.
+        owner_scoped_permanent_delete_keeps_the_tags_of_a_file_linked_from_elsewhere();
 
         let folder = Location::parse("folder").unwrap();
         let sibling = Location::parse("keep.txt").unwrap();
