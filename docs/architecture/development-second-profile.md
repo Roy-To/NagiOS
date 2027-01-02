@@ -27,5 +27,6 @@ A direct read of the other Profile's file (M08.01) is not covered: no screen of
 the signed-in user can ask for one. The receipt lists it under `not_covered`.
 
 The release configuration (`build_task24_acceptance_elf.sh --release`) names
-neither the feature nor the cfg, and its gate requires zero development markers.
+neither the feature nor the cfg, and a Host test checks that. Its ELF gate has a
+fixed marker list that does not include this one, so it would not report it.
 The image builder refuses a PID 1 whose marker does not match the requested mode.
