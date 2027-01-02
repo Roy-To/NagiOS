@@ -11,9 +11,13 @@
 # make this workflow pass; fix the code or the test in its own change.
 name: Unrun host tests
 
-# The paths below are every directory whose tests run here, plus every local
-# path dependency of the Rust entries (from `cargo metadata`), so that a change
-# to a dependency alone also runs the tests. Keep the two lists the same.
+# The paths below are every directory whose tests run here, every local path
+# dependency of the Rust entries (from `cargo metadata`), and each file outside
+# those that the tests compile or read (from the compiler's dependency files
+# and a record of the files the Python tests open), so that a change to any of
+# them alone also runs the tests. The user/nagi-init files are listed one by
+# one so that other nagi-init changes do not start this workflow. Keep the two
+# lists the same.
 on:
   pull_request:
     branches: [main]
@@ -21,6 +25,7 @@ on:
       - .github/workflows/unrun-host-tests.yml
       - rust-toolchain.toml
       - Cargo.lock
+      - .gitignore
       - apps/nagi-files/**
       - apps/nagi-settings/**
       - crates/nagi-abi/**
@@ -50,8 +55,10 @@ on:
       - crates/nagi-system-service-recovery-contract/**
       - crates/nagi-writer-core/**
       - fuzz/**
+      - nagi
       - samples/hello-nagi/**
       - sdk/rust/**
+      - tests/fixtures/focus_outline.rs
       - tests/service-package-trust-consumer/**
       - tools/browser-fontconfig/**
       - tools/linux-boot/**
@@ -63,6 +70,24 @@ on:
       - user/nagi-history/**
       - user/nagi-home-search/**
       - user/nagi-init-package-provider/**
+      - user/nagi-init/manifests/org.nagi.dev.task24-identity.manifest
+      - user/nagi-init/manifests/org.nagi.home.manifest
+      - user/nagi-init/manifests/org.nagi.home.search-dev.manifest
+      - user/nagi-init/manifests/org.nagi.login.manifest
+      - user/nagi-init/src/font.rs
+      - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-init/src/linux_service_lifecycle_log.rs
+      - user/nagi-init/src/linux_service_restart_budget.rs
+      - user/nagi-init/src/settings_store/codec.rs
+      - user/nagi-init/src/settings_store/codec/tests.rs
+      - user/nagi-init/src/settings_store/panel.rs
+      - user/nagi-init/src/settings_store/panel/tests.rs
+      - user/nagi-init/src/settings_store/password.rs
+      - user/nagi-init/src/settings_store/preferences.rs
+      - user/nagi-init/src/settings_store/preferences/tests.rs
+      - user/nagi-init/src/settings_store/runtime.rs
+      - user/nagi-init/src/settings_store/surface.rs
+      - user/nagi-init/src/ui.rs
       - user/nagi-localization/**
       - user/nagi-model-manager/**
       - user/nagi-notes/**
@@ -75,6 +100,7 @@ on:
       - .github/workflows/unrun-host-tests.yml
       - rust-toolchain.toml
       - Cargo.lock
+      - .gitignore
       - apps/nagi-files/**
       - apps/nagi-settings/**
       - crates/nagi-abi/**
@@ -104,8 +130,10 @@ on:
       - crates/nagi-system-service-recovery-contract/**
       - crates/nagi-writer-core/**
       - fuzz/**
+      - nagi
       - samples/hello-nagi/**
       - sdk/rust/**
+      - tests/fixtures/focus_outline.rs
       - tests/service-package-trust-consumer/**
       - tools/browser-fontconfig/**
       - tools/linux-boot/**
@@ -117,6 +145,24 @@ on:
       - user/nagi-history/**
       - user/nagi-home-search/**
       - user/nagi-init-package-provider/**
+      - user/nagi-init/manifests/org.nagi.dev.task24-identity.manifest
+      - user/nagi-init/manifests/org.nagi.home.manifest
+      - user/nagi-init/manifests/org.nagi.home.search-dev.manifest
+      - user/nagi-init/manifests/org.nagi.login.manifest
+      - user/nagi-init/src/font.rs
+      - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-init/src/linux_service_lifecycle_log.rs
+      - user/nagi-init/src/linux_service_restart_budget.rs
+      - user/nagi-init/src/settings_store/codec.rs
+      - user/nagi-init/src/settings_store/codec/tests.rs
+      - user/nagi-init/src/settings_store/panel.rs
+      - user/nagi-init/src/settings_store/panel/tests.rs
+      - user/nagi-init/src/settings_store/password.rs
+      - user/nagi-init/src/settings_store/preferences.rs
+      - user/nagi-init/src/settings_store/preferences/tests.rs
+      - user/nagi-init/src/settings_store/runtime.rs
+      - user/nagi-init/src/settings_store/surface.rs
+      - user/nagi-init/src/ui.rs
       - user/nagi-localization/**
       - user/nagi-model-manager/**
       - user/nagi-notes/**
