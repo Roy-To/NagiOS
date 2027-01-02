@@ -49,14 +49,14 @@ fn catch_provider_unwind<T>(
     catch_unwind(AssertUnwindSafe(operation))
 }
 
-fn ensure_provider_panic_hook() {
+fn ensure_provider_panic_hook() -> bool {
     // Install one wrapper atomically around the host hook that is active at
     // first use. Hosts should install their hook before starting Home search.
     // update_hook keeps the current hook installed while replacing it, so a
     // concurrent first search cannot fall through to the default hook during
     // registration. Once prevents repeated searches from stacking wrappers.
     if thread::panicking() {
-        return;
+        return false;
     }
     PROVIDER_PANIC_HOOK_INSTALLED.call_once(|| {
         panic::update_hook(|previous_hook, info| {
@@ -70,6 +70,7 @@ fn ensure_provider_panic_hook() {
             }
         });
     });
+    PROVIDER_PANIC_HOOK_INSTALLED.is_completed()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -507,7 +508,8 @@ impl SearchCoordinator {
     /// register its hook before the first search. If it later changes the
     /// process hook, it must delegate to the previous hook (for example, with
     /// `std::panic::update_hook`) so this provider-panic suppression remains in
-    /// the hook chain; replacing the hook outright drops it.
+    /// the hook chain; replacing the hook outright drops it. A search attempted
+    /// while the thread is already unwinding does not call providers.
     pub fn search(
         &self,
         query: SearchQuery,
@@ -525,7 +527,13 @@ impl SearchCoordinator {
             });
         }
 
-        ensure_provider_panic_hook();
+        if !ensure_provider_panic_hook() {
+            return Ok(SearchResponse {
+                request_id: query.request_id,
+                results: Vec::new(),
+                provider_issues: Vec::new(),
+            });
+        }
 
         let mut issues = Vec::new();
         let mut seen_providers = BTreeSet::new();
