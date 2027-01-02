@@ -570,7 +570,7 @@
 
 正式な（リリース設定の）起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので、(b) を付けています。残りの作業が、まだない 0.2 のリリース（のコミット・タグ・公開物・成果物）を前提にする項目は、どの版をリリースにするかが本人の判断（M30.02）なので、(c) を付けています（M02.06、M03.04、M03.06、M05.06、M21.01、M28.12、M29.03、M29.04、M29.05、M30.01、M30.02、M30.03、M30.04、M30.05、M30.06、M30.07、M30.08）。「リリース設定の起動イメージ」や「配布候補」だけを求める項目は、リリースのコミットを前提にしないので (c) を付けていません。
 
-(b) の143項目のうち119項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。この143項目を、機能はあり正式な起動イメージ（M05.05）ができれば確かめられるもの（(i) 3）と、機能や試験が足りないもの（(ii) 140）に分け直しました（「(b) の分け直し」）。
+(b) の143項目のうち119項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。この143項目を、機能はあり正式な起動イメージ（M05.05）ができれば確かめられるもの（(i) 2）と、機能や試験が足りないもの（(ii) 141）に分け直しました（「(b) の分け直し」）。
 
 | 分け方 | 項目数 |
 | --- | --- |
@@ -741,14 +741,14 @@
 
 ### (b) の分け直し（2027-01-02）
 
-(b) の143項目を、(i) 機能はあり、正式な起動イメージ（M05.05）ができれば確かめられる、(ii) 機能や試験が足りない、の2つに分けました。(i) 3・(ii) 140 です。4章の判定（ある・一部・ない）と1章の条件は変えていません。(a)(b)(c) の種類も変えていません。
+(b) の143項目を、(i) 機能はあり、正式な起動イメージ（M05.05）ができれば確かめられる、(ii) 機能や試験が足りない、の2つに分けました。(i) 2・(ii) 141 です。4章の判定（ある・一部・ない）と1章の条件は変えていません。(a)(b)(c) の種類も変えていません。
 
 分け方の決まり:
 
 - (i) にしたのは、次の2つがどちらも言える項目だけです。推測では (i) にせず、迷ったものは (ii) にしました。
   - 対象の機能が、毎日の Minagi main boot check（`.github/workflows/qemu-main-boot.yml`）の起動イメージに入っている。この起動イメージは `tools/linux-boot/build_main_image.py` の `APPS`（Login・Notes・Files・Settings・Calendar）と `PID1_FEATURES` だけで作り、Home・Terminal・通知・ローカル AI・SDK 見本などの追加の開発用の設定を付けない。
   - 項目が求める確認を、その workflow の起動試験（`run_main_image_flow.py` と `run_main_image_scenarios.py`）がすでにしていて、Actions の run で通っている。
-- この基本の起動イメージも、PID 1 に開発用の設定（`linux_dev_ws10`・`linux_dev_notes_performance`・`linux_dev_system_mount`、`build_main_image.py` の `PID1_CFGS`）を付けて作ります。それを外したリリース設定の起動イメージを作ることが M05.05 で、(i) はその後に同じ起動試験を流せば確かめられる項目です。同じ起動試験がリリース設定でもそのまま動くかは、M05.05 ができるまで分かりません。
+- 毎日の起動イメージは `build_main_image.py` が `--release` で作るので、`user/nagi-init/build.rs` が `nagi_release_build` を立てます。`PID1_CFGS` の `linux_dev_ws10`・`linux_dev_notes_performance`・`linux_dev_system_mount` は渡していますが、`user/nagi-init/src` でこれらを使う箇所は `not(nagi_release_build)` などと組になっているか、付けていない `linux_dev_system_verity` と組で、この起動イメージでは効きません。一方、Home・Terminal・通知・ローカル AI・SDK 見本を入れる `nagi_dev_*` の設定と feature は `nagi_release_build` では外されず（`not(nagi_release_build)` と組になる箇所はない）、`#[cfg(nagi_release_build)]` の `RELEASE_SYSTEM_PACKAGES` の中でも、渡したときだけ入ります（下の印の表）。毎日の起動イメージは v0.1.1 のカーネルと使い捨ての鍵で署名した組み立てで、`build_main_image.py` 自身が「not for releases」と書くとおりリリースの成果物ではありません。何が揃えば M05.05 になるかは4章の判断によります。(i) は、M05.05 ができた後に同じ起動試験を流せば確かめられる項目です。同じ起動試験がその起動イメージでもそのまま動くかは、M05.05 ができるまで分かりません。
 - 起動試験が開発用の候補（`.github/workflows/qemu-pinned-candidate.yml` の入力）でしか動かず、その候補が Home などの開発用の設定を要るものは (ii) にしました。例えば `FILES_MOVE`・`FILES_SEARCH_CONSENT`・`FILES_DELETE_CONFIRMATION`・`PROFILE_SETTINGS` は `FIVE_APP_INPUT` と組でしか動かず（172〜179行目）、`FIVE_APP_INPUT` は起動イメージに Home を入れる（`--include-home`、308〜309行目）。
 - ここで分けたのは (b) の表の項目だけです。(c) の表にも種類に (b) を含む項目（M02.06、M03.04、M03.06、M05.06、M07.05、M12.05、M16.04、M21.01、M21.06、M27.06、M28.12、M29.03、M29.04、M29.05、M30.01、M30.02、M30.03、M30.04、M30.05、M30.06、M30.07 の21項目）がありますが、先に本人の判断が要るので分けていません。
 
@@ -769,8 +769,7 @@
 | 項目 | 今の判定 | 種類 | 残り | 根拠 |
 | --- | --- | --- | --- | --- |
 | M24.01 | 一部 | (a)(b) | 正式な起動イメージで、毎日の起動試験を流す | Notes は基本の起動イメージに入る。毎日の Minagi main boot check（run 53218519566）の `run_main_image_flow.py` で英日とも Notes が persisted・saved_text true、`edits` で「note title and body edited」 |
-| M24.03 | 一部 | (a)(b) | 正式な起動イメージで、毎日の起動試験を流す（「Minagi Notes revision checks」を Actions で動かすのは (a)） | 毎日の Minagi main boot check（run 53218519566）の `edits` で「original note revisions unchanged after edit and reboot」が英日とも true |
-| M28.11 | 一部 | (a)(b)（推測） | 正式な起動イメージで、毎日の英日の起動試験を流す | 毎日の Minagi main boot check（run 53218519566）で `run_main_image_flow.py` の en・ja、`edits`・`power-cut`・`fast-typing` が英日とも passed。基本の起動イメージのアプリだけで動く（`data-full` の #1119 は M28.08） |
+| M28.11 | 一部 | (a)(b)（推測） | 正式な起動イメージで、毎日の英日の起動試験を流す | 毎日の Minagi main boot check（run 53218519566）で `run_main_image_flow.py` の en・ja、`edits`・`power-cut`・`fast-typing` が英日とも passed。基本の起動イメージのアプリだけで動く（`data-full` の #1119 は M28.08）。種類の「（推測）」は4章から引き継いだ種類の付け方についてで、(i) の根拠の run はログで確かめた |
 
 #### (ii) 機能や試験が足りない
 
@@ -783,7 +782,7 @@
 | M04.05 | 一部 | (b) | 診断の報告に M02 のビルドの指紋を入れる実装と、その試験 | `development.rs`・`diagnostics.rs` に指紋を報告へ入れる処理がない（4章） |
 | M04.06 | 一部 | (a)(b) | Files・Home など Notes 以外の Activity の書き手の試験と、起動した Minagi で診断が Activity に混ざらないことを確かめる起動試験 | `notes_activity_readback_requires_a_typed_edit_record`（run 53252357377）は Notes の decoder だけ |
 | M05.02 | 一部 | (b) | サービス単位の失敗注入の共通の基盤と、電源断の瞬間を毎回同じにする仕組み | `power-cut`（run 53218519566）は通るが、切る瞬間が書き込みの前か後かは毎回同じにならない（4章） |
-| M05.05 | 一部 | (b) | 0.2 のリリース設定の起動イメージを作る実装そのもの | 毎日の起動試験（`qemu-main-boot.yml`）の起動イメージも、PID 1 に開発用の設定 `linux_dev_ws10`・`linux_dev_notes_performance`・`linux_dev_system_mount` を付けて作る（`build_main_image.py` の `PID1_CFGS`） |
+| M05.05 | 一部 | (b) | 0.2 のリリース設定の起動イメージを作って同じ QEMU の経路で動かす実装そのもの | 毎日の起動イメージは `--release` で作るので `nagi_release_build` が立つ（`user/nagi-init/build.rs`）。ただし v0.1.1 のカーネルと使い捨ての鍵で署名した開発用の組み立てで、リリースの成果物ではない（`build_main_image.py`）。何が揃えば M05.05 になるかは 4章の判断による |
 | M06.01 | 一部 | (a)(b) | 【起】起動した Minagi の画面に選んだ言語の文が出ることを照合する起動試験 | Host の `resolves_first_class_english_and_japanese_messages`（run 53252357377）だけ。毎日の `run_main_image_flow.py` は英日で保存した文を Data から読み戻すが、画面の字形を照合するのは Home の通知（開発用）だけ |
 | M06.02 | 一部 | (a)(b) | 【起】起動した Minagi で日本語の項目が欠けたときに英語で出ることを確かめる起動試験 | Host の `english_fallback_is_used_when_a_selected_entry_is_missing`（run 53252357377）だけ |
 | M06.03 | 一部 | (a)(b) | 【起】起動イメージに壊れたカタログを入れると拒否されることを確かめる起動試験 | Host の `rejects_invalid_locale_schema_keys_and_placeholders`（run 53252357377）だけ |
@@ -880,6 +879,7 @@
 | M23.07 | 一部 | (a)(b)（推測） | 【H】【起】アプリとエージェントの変更が Activity に残ることを確かめる起動試験 | 4章の根拠は Host だけ |
 | M23.08 | 一部 | (a)(b)（推測） | 【起】Files の変更の checkpoint と復元を確かめる起動試験 | Host の `files_read_authorized_rename_captures_a_real_wayback_snapshot`（run 53247818259）ほかだけ |
 | M24.02 | 一部 | (a)(b) | #1119（Data の空きが 0 のとき起動できない）の修正と、自動保存の障害で成功と表示しないことを確かめる起動試験 | `data-full`（run 53218519566）の「starts with Data completely full」が英日とも既知の失敗 |
+| M24.03 | 一部 | (a)(b) | 「Minagi Notes revision checks」（`qemu-notes-revision-checks.yml`）の Actions での実行。版の順序の確認は毎日の起動試験にない | 毎日の起動試験（run 53218519566）の `edits` は「original note revisions unchanged after edit and reboot」（変わらないこと）だけ。順序の確認（`run_notes_revision_checks.py` の「revisions are not 1..n in order」）は `qemu-notes-revision-checks.yml` にあり、この workflow の run は0件 |
 | M24.04 | 一部 | (a)(b) | 起動した Notes で前の版を選んで戻す画面 | `revision_restore_is_reversible_and_restore_as_copy_gets_new_object_ids`（run 53252357377）は Host だけ。`guest_written_notes_object_restores_and_returns` は CI で ignored |
 | M24.05 | 一部 | (a)(b) | 【H】日本語の検索の起動試験（`home-search-setup` は英語だけ） | run 53220084270 は英語だけで、Home を入れた開発用の候補 |
 | M24.06 | 一部 | (a)(b) | 【H】【起】まとまった Activity を起動して確かめる試験 | Host の `one_notes_edit_batch_is_grouped_in_one_shared_activity_transaction`（run 53247818259）だけ |
@@ -912,8 +912,8 @@
 | M28.06 | 一部 | (a)(b)（推測） | 【起】拒否・取り消した権限が再起動後も拒否されることを target で確かめる起動試験 | Host の `committed_revoke_and_explicit_deny_survive_a_fresh_host_process`（run 53247555686）だけ |
 | M28.07 | 一部 | (a)(b) | 【起】target で1つのサービスをクラッシュさせて関係のない状態が壊れないことを確かめる注入の起動試験 | Host の `one_service_crash_loop_does_not_disturb_a_peers_restart_state`（run 53252357377）ほかだけ。#1668 の PID 1 の選択はコンパイルとリンクまで |
 | M28.08 | 一部 | (a)(b) | #1119（Data の空きが 0 のとき起動できない）の修正と、サービス単体の再起動をまたぐ保存の起動試験 | `data-full`・`data-full-start`（run 53218519566）が英日とも既知の失敗 |
-| M28.09 | 一部（推測） | (a)(b) | 【H】【AI】モデルの実行環境なしを明示し、Home・Search の AI の部分が「使えない」を返すことを確かめる起動試験 | 毎日の起動（run 53218519566）にモデルの媒体はないが、AI なしを目的にした試験ではない |
-| M28.10 | 一部 | (a)(b)（推測） | 【H】【T】【A】代表アプリのキー操作と焦点の経路を Home・Terminal・Albert を入れずに確かめる起動試験 | `FIVE_APP_INPUT`（run 52761773303）と `TERMINAL_INPUT`（run 52491276717）は開発用の候補で、Albert は入っていない |
+| M28.09 | 一部（推測） | (a)(b) | 【H】【AI】Home を正式設定の起動イメージに入れる実装と、モデルの実行環境なしを明示して Home・Search の AI の部分が「使えない」を返すことを確かめる起動試験 | 毎日の起動（run 53218519566）にモデルの媒体はないが、AI なしを目的にした試験ではなく、Home も入っていない |
+| M28.10 | 一部 | (a)(b)（推測） | 【H】【T】【A】Home・Terminal・Albert を正式設定の起動イメージに入れる実装と、代表アプリのキー操作と焦点の経路を確かめる起動試験 | `FIVE_APP_INPUT`（run 52761773303）と `TERMINAL_INPUT`（run 52491276717）は Home・Terminal を入れた開発用の候補で、Albert はどの起動イメージにもない |
 | M29.01 | 一部 | (a)(b) | Linux 製品の固定入力から未署名の出力一式を別の clean checkout で作り直す仕組み | `two_clean_checkouts_rebuild_the_same_host_artifact_and_fingerprint`（run 53247555686）は Host の成果物だけ |
 | M29.07 | 一部 | (a)(b) | 【起】別の構成か選定した実機での起動試験 | 起動試験の記録は同じ QEMU 構成（q35、4 vCPU、8 GiB）だけ |
 
