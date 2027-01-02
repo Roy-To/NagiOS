@@ -24,13 +24,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from main_image_data import DataError, calendar_titles, profile_note_records
+from main_image_data import DataError, Note, calendar_titles, parse_notes, profile_note_records
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE,
     Flow, FlowError, Guest, scrub_secret,
@@ -42,23 +41,18 @@ LOCALE_TAGS = {"en": b"en-US", "ja": b"ja-JP"}
 # Only these paths leave the Data disk; account records stay inside it.
 DATA_PATHS = ("profile-notes-v1", "profile-calendar-v1", "profile-files-v1",
               "accounts/system-locale.v1")
-REVISION_SPLIT = re.compile(rb"---\nnagi-notes-version: ")
-
-
-def newest_note_revision(store: bytes) -> bytes:
-    """Return the newest revision record of a Notes object file.
-
-    Each saved revision starts with a front matter block that opens with
-    "---\\nnagi-notes-version: ". Records are appended, so the last one is the
-    newest; its revision number is checked too.
-    """
-    parts = REVISION_SPLIT.split(store)
-    if len(parts) < 2:
+def newest_note_revision(store: bytes) -> Note:
+    """Return the last parsed revision of a flat Notes object file."""
+    try:
+        records = parse_notes(store)
+    except DataError as error:
+        raise FlowError(str(error)) from error
+    if not records:
         raise FlowError("no Notes revision record found on the Data disk")
-    numbers = [int(match) for match in re.findall(rb"\nrevision: (\d+)\n", store)]
+    numbers = [note.revision for _, note in records]
     if not numbers or numbers != sorted(numbers):
         raise FlowError(f"Notes revisions are missing or out of order: {numbers}")
-    return parts[-1]
+    return records[-1][1]
 
 
 def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
@@ -83,8 +77,9 @@ def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
                                     for name, body in notes)
         elif b"nagi-notes-version: " in store:
             newest = newest_note_revision(store)
-            note_title |= b"title: " + title in newest
-            note_body_edited |= EDITED_BODY.encode() in newest
+            is_live = not newest.deleted
+            note_title |= is_live and newest.title == NOTE_TITLE
+            note_body_edited |= is_live and EDITED_BODY in newest.body
     event_title = False
     for path in sorted(root.glob("profile-calendar-v1/*/objects/snapshot-*")):
         if not path.is_file():
