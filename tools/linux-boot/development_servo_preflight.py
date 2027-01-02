@@ -22,6 +22,11 @@ from release_system_image import VerityError
 from run_main_image_flow import qemu_argv
 from system_verity_build_inputs import sha256_file
 
+SERVO_DESKTOP_MARKERS = (
+    b"NAGI_DEV_SERVO_DESKTOP_FRAME_COMMITTED",
+    b"NAGI_DEV_SERVO_DESKTOP_EXACT_REAP",
+)
+
 
 def plan(bundle: Path, source: str, medium: Path, receipt_sha: str) -> tuple[dict, list[str]]:
     """Check the bundle against the pinned inputs and append a read-only third disk.
@@ -57,6 +62,8 @@ def plan(bundle: Path, source: str, medium: Path, receipt_sha: str) -> tuple[dic
         or any(marker not in init for marker in SERVO_MEDIA_MARKERS)
     ):
         raise ValueError("Servo initramfs differs from the dedicated media mode")
+    if any(marker not in init for marker in SERVO_DESKTOP_MARKERS):
+        raise ValueError("Servo Desktop frame and reap paths must be linked into PID 1")
 
     system_sha = identity["artifacts"]["system.raw"]
     preimage = make_preimage(medium, receipt_sha, system_sha, BOOT_GENERATION)

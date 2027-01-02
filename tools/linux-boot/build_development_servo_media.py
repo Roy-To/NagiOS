@@ -11,6 +11,7 @@ import tempfile
 
 from build_development_ai_media import readback
 from development_local_ai_bundle import stage_verified_image
+from prepare import InputError, validate_init_elf_fd
 import release_system_image as system
 from system_verity import SHA256_PATTERN
 
@@ -32,6 +33,13 @@ def build(worker: Path, worker_sha256: str, worker_size: int, blocks: int, outpu
         stage_verified_image(
             worker, staged_worker, worker_size, worker_sha256, input_description="development Servo worker",
         )
+        # Check the private copy whose pinned bytes will be packed into ext4.
+        with staged_worker.open("rb") as executable:
+            try:
+                validate_init_elf_fd(executable.fileno(), worker_size, "x86_64")
+            except InputError as error:
+                detail = str(error).replace("Nagi init", "Servo worker")
+                raise ValueError(detail) from error
         staged_worker.chmod(0o555)
         geometry = work / "geometry"
         system.create_image(staging, geometry, blocks, "mke2fs")

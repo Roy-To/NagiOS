@@ -31,6 +31,8 @@ pub(super) enum AppId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShellFocus {
     App(AppId),
+    #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+    DevelopmentServo,
     Logout,
 }
 
@@ -38,6 +40,8 @@ enum ShellFocus {
 pub(super) enum ShellAction {
     Redraw,
     Launch(AppId),
+    #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+    LaunchDevelopmentServo,
     Logout,
     Ignored,
 }
@@ -46,6 +50,8 @@ pub(super) struct ShellModel {
     focus: ShellFocus,
     locale: Locale,
     theme: ThemeMode,
+    #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+    development_servo_available: bool,
     #[cfg(nagi_release_build)]
     pointer: Option<(u16, u16)>,
     #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
@@ -93,6 +99,8 @@ const NOTES_TILE: Rect = Rect::new(167, 24, 145, 70);
 const TERMINAL_TILE: Rect = Rect::new(216, 104, 96, 70);
 #[cfg(all(nagi_release_build, feature = "linux-home-app"))]
 const HOME_TILE: Rect = Rect::new(8, 104, 96, 70);
+#[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+const DEVELOPMENT_SERVO_TILE: Rect = Rect::new(8, 176, 96, 22);
 const LOGOUT_BUTTON: Rect = Rect::new(244, 1, 74, 18);
 
 #[cfg(any(test, nagi_release_build))]
@@ -120,11 +128,18 @@ impl ShellModel {
             focus: ShellFocus::App(AppId::Notes),
             locale,
             theme: ThemeMode::Light,
+            #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+            development_servo_available: false,
             #[cfg(nagi_release_build)]
             pointer: None,
             #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
             settings: false,
         }
+    }
+
+    #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+    pub(super) fn enable_development_servo(&mut self) {
+        self.development_servo_available = true;
     }
 
     pub(super) fn locale(&self) -> Locale {
@@ -172,6 +187,8 @@ impl ShellModel {
                     // Last, so the way to every other app stays the same.
                     #[cfg(all(nagi_release_build, feature = "linux-home-app"))]
                     ShellFocus::App(AppId::Home),
+                    #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+                    ShellFocus::DevelopmentServo,
                     ShellFocus::Logout,
                 ];
                 let current = order
@@ -186,6 +203,12 @@ impl ShellModel {
                 let mut next = current;
                 for _ in 0..order.len() {
                     next = (next + step) % order.len();
+                    #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+                    if order[next] == ShellFocus::DevelopmentServo
+                        && !self.development_servo_available
+                    {
+                        continue;
+                    }
                     #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
                     if order[next] == ShellFocus::App(AppId::Settings) && !self.settings {
                         continue;
@@ -197,6 +220,8 @@ impl ShellModel {
             }
             INPUT_KEY_ENTER | INPUT_KEY_SPACE => match self.focus {
                 ShellFocus::App(app) => ShellAction::Launch(app),
+                #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+                ShellFocus::DevelopmentServo => ShellAction::LaunchDevelopmentServo,
                 ShellFocus::Logout => ShellAction::Logout,
             },
             _ => ShellAction::Ignored,
@@ -226,6 +251,11 @@ impl ShellModel {
         let point = (i32::from(x), i32::from(y));
         if LOGOUT_BUTTON.contains(point.0, point.1) {
             return ShellAction::Logout;
+        }
+        #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+        if self.development_servo_available && DEVELOPMENT_SERVO_TILE.contains(point.0, point.1) {
+            self.focus = ShellFocus::DevelopmentServo;
+            return ShellAction::LaunchDevelopmentServo;
         }
         if let Some((app, _)) = visible_routes()
             .into_iter()
@@ -320,6 +350,16 @@ impl ShellModel {
                 self.theme,
             );
         }
+        #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+        if self.development_servo_available {
+            draw_window(
+                painter,
+                DEVELOPMENT_SERVO_TILE,
+                b"Servo (Dev)",
+                self.focus == ShellFocus::DevelopmentServo,
+                self.theme,
+            );
+        }
         #[cfg(nagi_release_build)]
         if let Some((x, y)) = self.pointer {
             let (x, y) = (i32::from(x), i32::from(y));
@@ -386,6 +426,38 @@ mod tests {
             ShellAction::Ignored
         );
         assert_eq!(model.pointer_button(1, true, x, y), ShellAction::Logout);
+    }
+
+    #[cfg(all(nagi_dev_servo_media, nagi_release_build))]
+    #[test]
+    fn servo_tile_requires_verified_media_for_pointer_and_keyboard_launch() {
+        let mut model = ShellModel::new(Locale::EnUs);
+        let x = DEVELOPMENT_SERVO_TILE.x as u16;
+        let y = DEVELOPMENT_SERVO_TILE.y as u16;
+        assert_eq!(model.pointer_button(1, true, x, y), ShellAction::Ignored);
+        model.on_key(key(INPUT_KEY_UP, 1));
+        model.on_key(key(INPUT_KEY_UP, 1));
+        assert_ne!(
+            model.on_key(key(INPUT_KEY_ENTER, 1)),
+            ShellAction::LaunchDevelopmentServo
+        );
+
+        model.focus = ShellFocus::App(AppId::Notes);
+        model.enable_development_servo();
+        model.on_key(key(INPUT_KEY_UP, 1));
+        model.on_key(key(INPUT_KEY_UP, 1));
+        assert_eq!(
+            model.on_key(key(INPUT_KEY_ENTER, 1)),
+            ShellAction::LaunchDevelopmentServo
+        );
+        assert_eq!(model.pointer_button(1, false, x, y), ShellAction::Ignored);
+        assert_eq!(
+            model.pointer_button(1, true, x, y),
+            ShellAction::LaunchDevelopmentServo
+        );
+        assert!(visible_routes()
+            .iter()
+            .all(|(_, tile)| tile.y + tile.height <= DEVELOPMENT_SERVO_TILE.y));
     }
 
     #[test]

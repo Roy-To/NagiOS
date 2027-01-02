@@ -2,14 +2,14 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu [embed-probe]" >&2
+    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu [embed-probe|fixed-page|desktop-page]" >&2
     exit 2
 }
 
 [[ $# == 2 || $# == 3 ]] || usage
 mode=${3:-shell}
 case "$mode" in
-    shell|embed-probe) ;;
+    shell|embed-probe|fixed-page|desktop-page) ;;
     *) usage ;;
 esac
 case "$2" in
@@ -68,13 +68,16 @@ verify_archive "$archive" || { echo 'Servo source SHA-256 mismatch.' >&2; exit 1
 source_dir=$(mktemp -d "$work/source.XXXXXXXX")
 tar -xzf "$archive" --strip-components=1 -C "$source_dir"
 cd -- "$source_dir"
+worker_rustc_flags=()
 cargo_command=(build --package servoshell --bin servoshell --no-default-features --features bundled)
-if [[ "$mode" == embed-probe ]]; then
+if [[ "$mode" != shell ]]; then
     probe="$tools_dir/../../user/nagi-servo-embed-probe"
     [[ ! -e nagi-servo-embed-probe ]]
     mkdir -p nagi-servo-embed-probe/src
     cp -- "$probe/Cargo.toml" nagi-servo-embed-probe/
     cp -- "$probe/src/lib.rs" nagi-servo-embed-probe/src/
+    mkdir -p nagi-servo-embed-probe/src/bin
+    cp -R -- "$probe/src/bin/nagi-servo-desktop-page" nagi-servo-embed-probe/src/bin/
     git apply --check "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
     git apply "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
     patch="$tools_dir/patches/0002-use-embedder-connected-tcp.patch"
@@ -98,11 +101,43 @@ if [[ "$mode" == embed-probe ]]; then
     patch="$tools_dir/patches/0004-probe-embedder-tcp-refusal.patch"
     git apply --check "$patch"
     git apply "$patch"
+    nagi_root="$tools_dir/../.."
+    for crate in nagi-desktop-surface-contract nagi-nipc-v1-stream nagi-model; do
+        mkdir -p "crates/$crate"
+        sed '/^\[workspace\]$/,$d' "$nagi_root/crates/$crate/Cargo.toml" > "crates/$crate/Cargo.toml"
+        cp -R -- "$nagi_root/crates/$crate/src" "crates/$crate/"
+    done
+    mkdir -p sdk/rust
+    cp -- "$nagi_root/sdk/rust/Cargo.toml" sdk/rust/
+    cp -R -- "$nagi_root/sdk/rust/src" sdk/rust/
+    patch="$tools_dir/patches/0005-register-desktop-surface-contract.patch"
+    git apply --check "$patch"
+    git apply "$patch"
     rustup run "$SERVO_RUST" cargo metadata --locked --format-version 1 \
         --filter-platform "$target" > "$work/embed-metadata.json"
-    cargo_command=(test --package nagi-servo-embed-probe --package servo-net \
-        --package nagi-network-broker-contract --package nagi-servo-broker-fixture \
-        --lib --test contract --test bridge)
+    if [[ "$mode" == fixed-page || "$mode" == desktop-page ]]; then
+        mkdir -p nagi-servo-embed-probe/src/bin
+        probe_features=()
+        if [[ "$mode" == desktop-page ]]; then
+            binary=nagi-servo-desktop-page
+            probe_features=(--features desktop-page)
+        else
+            binary=nagi-servo-fixed-page
+            cp -- "$probe/src/bin/$binary.rs" nagi-servo-embed-probe/src/bin/
+        fi
+        cargo_command=(build --package nagi-servo-embed-probe --bin "$binary")
+        cargo_command+=("${probe_features[@]}")
+        if [[ "$target" == *-musl ]]; then
+            # PID 1 stages only static ET_EXEC workers. Apply the flag to
+            # the final binary and keep the other Servo targets unchanged.
+            cargo_command[0]=rustc
+            worker_rustc_flags=(-- -C relocation-model=static -C strip=symbols)
+        fi
+    else
+        cargo_command=(test --package nagi-servo-embed-probe --package servo-net \
+            --package nagi-network-broker-contract --package nagi-servo-broker-fixture \
+            --lib --test contract --test bridge)
+    fi
 fi
 actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
 [[ "$actual_rust" == "$SERVO_RUST" ]] || { echo 'Servo Rust pin mismatch.' >&2; exit 1; }
@@ -121,7 +156,7 @@ stop_build() {
 trap 'stop_build; exit 130' INT TERM
 log=$(mktemp "$work/build-$target.XXXXXXXX.log")
 setsid timeout --foreground --signal=TERM --kill-after=60s 12h rustup run "$SERVO_RUST" cargo \
-    "${cargo_command[@]}" --locked --release --target "$target" >"$log" 2>&1 &
+    "${cargo_command[@]}" --locked --release --target "$target" "${worker_rustc_flags[@]}" >"$log" 2>&1 &
 cargo_pid=$!
 # Monitor the same filesystem during Cargo's build and keep the failure log.
 while kill -0 "$cargo_pid" 2>/dev/null; do
@@ -140,6 +175,9 @@ wait "$cargo_pid" || { echo "Servo build failed. Build log: $log" >&2; exit 1; }
 if [[ "$mode" == embed-probe ]]; then
     cat "$log"
 else
+    if [[ "$mode" == shell ]]; then
+        binary=servoshell
+    fi
     printf 'Servo %s (%s)\nBinary: %s\nBuild log: %s\n' "$SERVO_REV" "$target" \
-        "$CARGO_TARGET_DIR/$target/release/servoshell" "$log"
+        "$CARGO_TARGET_DIR/$target/release/$binary" "$log"
 fi
