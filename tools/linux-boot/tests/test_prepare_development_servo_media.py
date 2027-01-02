@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_development_servo_media import WORKER_NAME, build
+from test_prepare import synthetic_static_elf
 import prepare_development_servo_media as servo
 from prepare_development_servo_media import make_preimage
 import release_system_image as system
@@ -65,7 +66,7 @@ class PrepareDevelopmentServoMediaTests(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         root = Path(directory.name)
         worker = root / WORKER_NAME
-        payload = b"synthetic Servo worker"
+        payload = synthetic_static_elf()
         worker.write_bytes(payload)
         cls.medium = root / "medium"
         cls.pin = build(worker, digest(payload), len(payload), 4096, cls.medium)
