@@ -683,7 +683,10 @@ jobs:
             --unsigned-projection-output "$RUNNER_TEMP/m29-projection-b.json" \
             --test-data-filesystem-uuid "$test_uuid" --test-e2fs-time 1700000000 \
             --cargo-target-dir "$shared_target"
-          cmp "$RUNNER_TEMP/m29-projection-a.json" "$RUNNER_TEMP/m29-projection-b.json"
+          if ! cmp -s "$RUNNER_TEMP/m29-projection-a.json" "$RUNNER_TEMP/m29-projection-b.json"; then
+            diff -u "$RUNNER_TEMP/m29-projection-a.json" "$RUNNER_TEMP/m29-projection-b.json" || true
+            exit 1
+          fi
           if cmp -s "$RUNNER_TEMP/m29-bundle-a/system.raw" "$RUNNER_TEMP/m29-bundle-b/system.raw"; then
             exit 1
           fi
