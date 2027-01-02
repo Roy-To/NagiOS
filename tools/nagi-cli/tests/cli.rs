@@ -1442,6 +1442,42 @@ fn port_readiness_reports_libraries_linked_only_from_rust_source() {
 }
 
 #[test]
+fn port_readiness_detects_bom_includes() {
+    let fixture = PortingFixture::new("bom-include");
+    fixture.write("src/main.cpp", "\u{feff}#include <windows.h>\n");
+    let report = readiness_report(&fixture);
+    assert_eq!(
+        report["findings"],
+        serde_json::json!([{
+            "category": "os-contract",
+            "path": "src/main.cpp",
+            "line": 1,
+            "evidence": "matched tokens: windows.h",
+            "review_status": "requires-review",
+        }])
+    );
+    assert_eq!(report["analysis"]["conclusion"], "requires-review");
+}
+
+#[test]
+fn port_readiness_detects_spaced_rust_link_attributes() {
+    let fixture = PortingFixture::new("spaced-rust-link");
+    fixture.write("src/lib.rs", "#[link (name = \"ssl\")]\nextern \"C\" {}\n");
+    let report = readiness_report(&fixture);
+    assert_eq!(
+        report["findings"],
+        serde_json::json!([{
+            "category": "os-contract",
+            "path": "src/lib.rs",
+            "line": 1,
+            "evidence": "matched tokens: #[link(",
+            "review_status": "requires-review",
+        }])
+    );
+    assert_eq!(report["analysis"]["conclusion"], "requires-review");
+}
+
+#[test]
 fn port_readiness_does_not_report_helpers_named_like_platform_apis() {
     let fixture = PortingFixture::new("api-like-helpers");
     fixture.write(
