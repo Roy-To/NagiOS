@@ -1,6 +1,7 @@
 //! Browser address-bar editing and deterministic URL normalization.
 
 use core::ops::Range;
+use std::borrow::Cow;
 
 use url::Url;
 
@@ -84,7 +85,7 @@ impl AddressBar {
         self.edited = false;
     }
 
-    pub fn set_text(&mut self, text: impl Into<String>) -> Result<(), AddressError> {
+    pub fn set_text<'a>(&mut self, text: impl Into<Cow<'a, str>>) -> Result<(), AddressError> {
         self.entry.set_text(text).map_err(AddressError::Text)?;
         self.edited = true;
         self.invalid = false;
@@ -94,12 +95,12 @@ impl AddressBar {
     /// Show the address of the page. In a focused field an unchanged address
     /// keeps its selection and another one is selected as a whole, so that
     /// typing still replaces it.
-    pub(crate) fn set_committed_text(
+    pub(crate) fn set_committed_text<'a>(
         &mut self,
-        text: impl Into<String>,
+        text: impl Into<Cow<'a, str>>,
     ) -> Result<(), AddressError> {
         let text = text.into();
-        if !self.is_being_edited() && !self.is_composing() && self.entry.text() == text {
+        if !self.is_being_edited() && !self.is_composing() && self.entry.text() == text.as_ref() {
             self.invalid = false;
             return Ok(());
         }
