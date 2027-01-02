@@ -84,6 +84,10 @@ mod linux_c1_runtime_admission_correlation;
 ))]
 #[path = "linux_c3_boot_launch.rs"]
 mod linux_c3_boot_launch;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(nagi_release_build), allow(dead_code))]
+#[path = "linux_data_start_reserve.rs"]
+mod linux_data_start_reserve;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -12146,6 +12150,12 @@ impl ReleaseIdentityData {
         let selection = DataBootSelection::verify_release(&bytes)
             .map_err(|_| "data_selection_verification_failed")?;
         let (mount, root) = linux_mount_prerequisites::mount_release_data(&selection)?;
+        // Before anything writes to Data. Without the reserve, a start with
+        // enough space still works, and one without stops as it did before.
+        match linux_data_start_reserve::prepare(&root.as_fd()) {
+            Ok(reserve) => pid1_log!("nagi-init: Data start reserve {reserve}"),
+            Err(error) => pid1_log!("nagi-init: Data start reserve unavailable ({error})"),
+        }
         Ok(Self {
             storage: crate::profile_volume_notes_owner::pending_with_verified_data_root(root),
             _mount: mount,

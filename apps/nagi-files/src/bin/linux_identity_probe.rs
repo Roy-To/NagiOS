@@ -68,6 +68,11 @@ fn main() -> std::io::Result<()> {
                 std::thread::sleep(Duration::from_secs(2));
                 std::process::exit(0);
             }
+            Ok(identity_probe::Outcome::Crash) => {
+                // As above, but the process dies of a signal.
+                std::thread::sleep(Duration::from_secs(2));
+                std::process::abort();
+            }
             Ok(identity_probe::Outcome::Finished) => {}
             Err(error) => eprintln!("nagi-files: identity probe: {error}"),
         }

@@ -334,11 +334,13 @@ impl OperationKind {
             return false;
         }
         error == FilesErrorKind::PartialFailure
-            || (error == FilesErrorKind::ProviderFailure
-                && matches!(
-                    self,
-                    Self::CreateFolder | Self::Rename | Self::Move | Self::Trash | Self::Restore
-                ))
+            || (matches!(
+                error,
+                FilesErrorKind::ProviderFailure | FilesErrorKind::StorageFull
+            ) && matches!(
+                self,
+                Self::CreateFolder | Self::Rename | Self::Move | Self::Trash | Self::Restore
+            ))
     }
 
     pub fn reversibility(self) -> Reversibility {
@@ -426,6 +428,9 @@ pub enum FilesErrorKind {
     InvalidConfirmation,
     ProviderUnavailable,
     ProviderFailure,
+    /// The storage had no room. Handled like `ProviderFailure`; named so that a
+    /// trusted owner can tell it from other failures.
+    StorageFull,
     ActivityUnavailable,
     ActivityFailure,
     WorkspaceUnavailable,
