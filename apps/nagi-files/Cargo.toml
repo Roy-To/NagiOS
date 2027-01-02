@@ -44,8 +44,15 @@ name = "nagi-files-linux-product"
 path = "src/bin/linux_product.rs"
 required-features = ["linux-product"]
 
+[[bin]]
+name = "nagi-files-linux-identity-probe"
+path = "src/bin/linux_identity_probe.rs"
+required-features = ["linux-identity-probe"]
+
 [features]
 linux-guest-smoke = []
+# Development only: a client that sends requests Files must not get away with.
+linux-identity-probe = []
 linux-product = []
 
 [target.'cfg(unix)'.dev-dependencies]
