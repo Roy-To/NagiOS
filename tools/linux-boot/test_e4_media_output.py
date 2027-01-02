@@ -231,7 +231,7 @@ class E4MediaOutputTests(unittest.TestCase):
             "keep for safe recovery",
         )
         self.assertFalse(list(self.root.glob(".nagi-output-cleanup-*")))
-        self.assertIn("atomic no-replace cleanup unavailable", "\n".join(raised.exception.__notes__))
+        self.assertIn("directory identity could not be pinned", "\n".join(raised.exception.__notes__))
 
     def test_builder_keeps_a_complete_output(self) -> None:
         output = self.root / "complete-builder-output"

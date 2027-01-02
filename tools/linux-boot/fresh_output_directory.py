@@ -36,6 +36,17 @@ def _supports_fd_relative_paths() -> bool:
     return all(function in os.supports_dir_fd for function in (os.open, os.rename, os.stat, os.rmdir))
 
 
+def _open_owned_directory(path: Path) -> int | None:
+    """Pin a created directory so its inode cannot be recycled during cleanup."""
+    if not _supports_fd_relative_paths():
+        return None
+    directory_flag = getattr(os, "O_DIRECTORY", 0)
+    nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+    if not directory_flag or not nofollow_flag:
+        return None
+    return os.open(path, os.O_RDONLY | directory_flag | nofollow_flag)
+
+
 def _supports_noreplace_rename() -> bool:
     libc = ctypes.CDLL(None)
     if sys.platform == "darwin":
@@ -238,17 +249,38 @@ def fresh_output_directory(path: Path) -> Iterator[Path]:
     require_absent(path)
     path.mkdir(mode=0o700)
     try:
-        owned = path.lstat()
+        created = path.lstat()
     except BaseException as error:
-        try:
-            path.rmdir()
-        except OSError as cleanup_error:
-            error.add_note(f"could not remove newly created output directory: {cleanup_error}")
+        error.add_note("could not identify the new output directory; left its path untouched")
         raise
 
+    owned_fd = None
+    try:
+        owned_fd = _open_owned_directory(path)
+    except OSError as error:
+        error.add_note("could not pin the new output directory; left its path untouched")
+        raise
+    if owned_fd is None:
+        owned = created
+    else:
+        try:
+            owned = os.fstat(owned_fd)
+        except BaseException:
+            os.close(owned_fd)
+            raise
+        if not _same_directory(owned, created):
+            os.close(owned_fd)
+            raise RuntimeError("output path changed while pinning the new directory")
+
+    operation_error = None
     try:
         yield path
     except BaseException as error:
+        operation_error = error
+        if owned_fd is None:
+            _record_cleanup_diagnostic(error, "partial output remains at the requested destination")
+            error.add_note("directory identity could not be pinned; preserved partial output at destination")
+            raise
         try:
             current = path.lstat()
         except FileNotFoundError:
@@ -297,3 +329,11 @@ def fresh_output_directory(path: Path) -> Iterator[Path]:
             else:
                 error.add_note("output path changed during the operation; replacement left untouched")
         raise
+    finally:
+        if owned_fd is not None:
+            try:
+                os.close(owned_fd)
+            except OSError as close_error:
+                if operation_error is None:
+                    raise
+                operation_error.add_note(f"could not close pinned output directory: {close_error}")
