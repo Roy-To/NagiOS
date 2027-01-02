@@ -251,6 +251,11 @@ integrity body
                 self.assertEqual(notes[0][1].body, EDITED_BODY)
                 self.assertEqual(notes[0][1].revision, 1)
 
+    def test_legacy_v3_notes_reject_crlf_metadata_lines(self) -> None:
+        stored = legacy_crlf_metadata(revision(1, EDITED_BODY))
+        with self.assertRaisesRegex(DataError, "v3 metadata contains CR"):
+            parse_notes(stored)
+
     def test_legacy_notes_reject_a_truncated_declared_body(self) -> None:
         with self.assertRaisesRegex(DataError, "truncated legacy Notes body"):
             parse_notes(revision(1, NOTE_BODY)[:-2])

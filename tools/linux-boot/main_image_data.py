@@ -403,6 +403,8 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
             raise DataError("invalid UTF-8 in legacy Notes metadata") from error
         if version not in {"1", "2", "3"}:
             raise DataError("unsupported legacy Notes version")
+        if version == "3" and "\r" in metadata:
+            raise DataError("legacy Notes v3 metadata contains CR")
         fields: dict[str, str] = {"nagi-notes-version": version}
         # Notes metadata uses LF-delimited records; keep Unicode separators
         # inside quoted values, as the Rust decoder's str::lines() does. Rust
