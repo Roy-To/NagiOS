@@ -36,6 +36,8 @@ const HELD_FOR_STARTS: u64 = 2 * START_BLOCKS;
 /// Left for the person after filling the file, so that space they have just
 /// freed is not taken away at once.
 const LEFT_AFTER_FILL: u64 = 1024;
+/// Below this, a save that rewrites a small index can already fail.
+const LEAST_FOR_A_SAVE: u64 = 16;
 
 /// ext4 never hands out its internal reserve, not even to root: one fiftieth
 /// of the filesystem, at most 4096 clusters. `f_blocks` leaves out the journal
@@ -275,6 +277,33 @@ impl<S: FnMut(bool) -> io::Result<()>> DeletionAccess<S> {
         } else {
             Err(io::ErrorKind::PermissionDenied.into())
         }
+    }
+}
+
+/// Tells a save that Data had no room for from any other refusal, for the boot
+/// log. The app and the person see the same answer for both.
+pub(super) struct RefusedSaves {
+    reported: bool,
+}
+
+impl RefusedSaves {
+    pub(super) fn new() -> Self {
+        Self { reported: false }
+    }
+
+    /// The free blocks to report after a refused save, or nothing if there was
+    /// room. Reports once, so that an app cannot fill the log by asking again.
+    pub(super) fn without_room(&mut self) -> Option<u64> {
+        self.check(|| Space::read(&File::open("/run/nagi/data")?))
+    }
+
+    fn check(&mut self, space: impl FnOnce() -> io::Result<Space>) -> Option<u64> {
+        if self.reported {
+            return None;
+        }
+        let available = space().ok()?.available;
+        self.reported = available < LEAST_FOR_A_SAVE;
+        self.reported.then_some(available)
     }
 }
 

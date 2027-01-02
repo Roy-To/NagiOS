@@ -85,6 +85,13 @@ from run_qemu_child import qmp_command
 LOGIN_DENIED = "nagi-init: release Login authentication denied"
 # PID 1 logs this only after the screen with the reason was drawn.
 DATA_FULL_SHOWN = "nagi-init: startup stop shown reason=data_full"
+# PID 1 writes this only after a Files save reached it and was refused while
+# Data had no room left for app saves.
+SAVE_REFUSED_FULL = re.compile(
+    r"nagi-init: Files save refused; Data has (\d+) blocks left for app saves\s*$")
+# Adding an item from outside may also use a block for the folder or the file's
+# block map, so filling can end a little below the limit.
+FILL_TOLERANCE = 16
 
 
 def guard_guest_input(
@@ -1416,6 +1423,14 @@ def says_data_is_full(guest: Guest) -> bool:
     return any(line.endswith(DATA_FULL_SHOWN) for line in guest.lines())
 
 
+def blocks_left_at_refused_save(guest: Guest) -> int | None:
+    """What PID 1 reported for a Files save refused for lack of space."""
+    for line in guest.lines():
+        if found := SAVE_REFUSED_FULL.search(line):
+            return int(found[1])
+    return None
+
+
 def data_full(s: Scenario) -> dict[str, bool]:
     """Data is filled from outside up to the blocks that app saves may not use,
     then the user tries to save a note and a few Files items."""
@@ -1444,14 +1459,19 @@ def data_full(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
     reserved = reserved_blocks(s.data)
-    fillers, fixed = fill_data(
-        s.data, keep_free=reserved + ext4_internal_reserve(s.data))
+    limit = reserved + ext4_internal_reserve(s.data)
+    fillers, fixed = fill_data(s.data, keep_free=limit)
     repaired += fixed
+    filled_to = free_blocks(s.data)
     s.info["Data blocks reserved by ext4"] = reserved
-    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.info["Data free blocks at the limit of app saves"] = limit
+    s.info["Data free blocks after filling"] = filled_to
+    checks["Data was filled just to the limit of app saves"] = (
+        limit - FILL_TOLERANCE <= filled_to <= limit)
     s.steps.append({"step": f"Data filled from outside with {len(fillers)} large Files items",
                     "screen": None})
 
+    left_at_refusal = None
     guest = s.boot()
     try:
         started = s.try_start(guest, "unlock-almost-full", "with Data almost full")
@@ -1471,6 +1491,7 @@ def data_full(s: Scenario) -> dict[str, bool]:
                 guest.type(f"full-item-{number}")
                 guest.keys("ret")
                 s.shot(guest, f"files-save-full-{number}", f"Files item {number} with Data full")
+            left_at_refusal = blocks_left_at_refused_save(guest)
             guest.keys("esc")
             guest.pause()
             sign_out(s, guest, 2, "signed-out-full")
@@ -1485,9 +1506,10 @@ def data_full(s: Scenario) -> dict[str, bool]:
     # Before the start reserve, saves could use these blocks too, and the next
     # start then had none (#1119).
     checks["the user's saves leave the reserved blocks"] = used_up >= reserved
-    # That proves nothing unless a save was turned away at the limit. Saving as
-    # such is checked before Data fills up and after space is freed.
-    checks["a save was refused at the limit"] = started and any(
+    # That proves nothing unless a save was turned away at the limit. An absent
+    # item alone could also mean that the input never became a request.
+    s.info["blocks left for app saves at a refused save"] = left_at_refusal
+    checks["a save was refused for lack of space"] = left_at_refusal is not None and any(
         f"full-item-{number}" not in saved_files for number in range(1, 5))
 
     guest = s.boot()

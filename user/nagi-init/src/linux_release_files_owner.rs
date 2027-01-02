@@ -23,7 +23,7 @@ use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_profile_volume_notes_owner::FilesRootScope;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
-use super::super::linux_data_start_reserve::DeletionAccess;
+use super::super::linux_data_start_reserve::{DeletionAccess, RefusedSaves};
 use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
@@ -234,6 +234,19 @@ pub(super) fn start(
     })
 }
 
+/// Requests that need room on Data and may not use the start reserve.
+fn adds_to_data(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Create { .. }
+            | Request::Rename { .. }
+            | Request::Move { .. }
+            | Request::Copy { .. }
+            | Request::Duplicate { .. }
+            | Request::Restore { .. }
+    )
+}
+
 fn serve(
     root: &AuthorizedFilesRoot,
     channel: &UnixStream,
@@ -263,6 +276,7 @@ fn serve(
         child_is_live(child)
     };
     let mut deletion = DeletionAccess::new();
+    let mut refused_saves = RefusedSaves::new();
     loop {
         deletion.check_limited()?;
         check_child()?;
@@ -298,6 +312,7 @@ fn serve(
             Ok(())
         };
         let mut searchable_query = false;
+        let is_save = adds_to_data(&request);
         #[cfg(feature = "linux-home-app")]
         let selection = home_selection.take();
         let reply = wire::complete_request(request, check_child, |request| match request {
@@ -410,6 +425,13 @@ fn serve(
                 }
             }
         })?;
+        if is_save && matches!(reply, Reply::Rejected) {
+            if let Some(blocks) = refused_saves.without_room() {
+                super::super::log_pid1_stderr(format_args!(
+                    "nagi-init: Files save refused; Data has {blocks} blocks left for app saves"
+                ));
+            }
+        }
         index_refresh.note_mutation(&reply);
         let search_results = matches!(&reply, Reply::SearchResults { .. });
         let encoded = wire::encode_message(&reply, wire::MAX_REPLY);
@@ -728,6 +750,32 @@ impl Read for RequestReader<'_> {
 mod tests {
     use super::*;
     use nagi_files::InMemoryProvider;
+
+    #[test]
+    fn only_requests_held_to_the_app_limit_count_as_refused_saves() {
+        let resource = || wire::Reference {
+            location: "item".to_owned(),
+            id: "1-1".to_owned(),
+        };
+        let trash_id = || "1-1".to_owned();
+        assert!(adds_to_data(&Request::Create {
+            parent: String::new(),
+            name: "item".to_owned(),
+        }));
+        assert!(adds_to_data(&Request::Duplicate {
+            resource: resource()
+        }));
+        // These two may use the start reserve; the others do not save.
+        assert!(!adds_to_data(&Request::Trash {
+            resource: resource()
+        }));
+        assert!(!adds_to_data(&Request::RequestPermanentDelete {
+            trash_id: trash_id()
+        }));
+        assert!(!adds_to_data(&Request::Read {
+            resource: resource()
+        }));
+    }
 
     #[test]
     fn files_index_refresh_coalesces_mutations_and_ignores_failed_changes() {

@@ -1332,6 +1332,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
         for notes, kept in (({"id": original}, True), ({}, False)):
             with self.subTest(kept=kept):
                 scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
                 with (patch.object(scenarios, "reserved_blocks", return_value=4),
                       patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                       patch.object(scenarios, "fill_data", return_value=([], [])),
@@ -1348,6 +1349,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
         for left, kept in ((400, True), (399, False)):
             with self.subTest(left=left):
                 scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
                 with (patch.object(scenarios, "reserved_blocks", return_value=400),
                       patch.object(scenarios, "ext4_internal_reserve", return_value=200),
                       patch.object(scenarios, "fill_data", return_value=([], [])) as fill,
@@ -1359,14 +1361,27 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 self.assertEqual(fill.call_args_list[0], call(scenario.data, keep_free=600))
                 self.assertIs(checks["the user's saves leave the reserved blocks"], kept)
 
-    def test_the_reserved_blocks_are_not_tested_unless_a_save_was_refused(self):
+    def test_a_refused_save_needs_the_request_the_shortage_and_the_missing_item(self):
         every = {f"full-item-{number}" for number in range(1, 5)}
-        for started, files, refused in ((True, every, False), (True, every - {"full-item-4"}, True),
-                                        (True, set(), True), (False, set(), False)):
-            with self.subTest(started=started, files=files):
+        report = "[   41.2] nagi-init: Files save refused; Data has 3 blocks left for app saves\r"
+        other = "nagi-init: Files save refused; Data has blocks left for app saves"
+        for started, files, lines, refused in (
+            (True, every - {"full-item-4"}, ["boot", report], True),
+            (True, set(), [report], True),
+            # No item, but nothing shows that a request reached PID 1.
+            (True, set(), [], False),
+            (True, set(), [other], False),
+            (True, every, [report], False),
+            (False, set(), [report], False),
+        ):
+            with self.subTest(started=started, files=files, lines=lines):
                 scenario = Mock(steps=[], info={})
                 scenario.try_start.return_value = started
-                scenario.boot.return_value.lines.return_value = []
+                filled, later = Mock(), Mock()
+                filled.lines.return_value = lines
+                # A report from another boot must not count.
+                later.lines.return_value = [report]
+                scenario.boot.side_effect = [later, filled, later, later, later]
                 with (patch.object(scenarios, "reserved_blocks", return_value=400),
                       patch.object(scenarios, "ext4_internal_reserve", return_value=200),
                       patch.object(scenarios, "fill_data", return_value=([], [])),
@@ -1375,7 +1390,24 @@ class ScenarioEvidenceTests(unittest.TestCase):
                       patch.object(scenarios, "free_space", return_value=[]),
                       patch.object(scenarios, "read_data", return_value=DataView(files=files))):
                     checks = scenarios.data_full(scenario)
-                self.assertIs(checks["a save was refused at the limit"], refused)
+                self.assertIs(checks["a save was refused for lack of space"], refused)
+
+    def test_data_must_be_filled_just_to_the_limit_of_app_saves(self):
+        for filled_to, expected in ((601, False), (600, True), (584, True), (583, False)):
+            with self.subTest(filled_to=filled_to):
+                scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
+                with (patch.object(scenarios, "reserved_blocks", return_value=400),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=200),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", side_effect=(filled_to, 0)),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=600),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", return_value=DataView())):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(
+                    checks["Data was filled just to the limit of app saves"], expected)
+                self.assertEqual(scenario.info["Data free blocks after filling"], filled_to)
 
     def test_making_room_in_minagi_needs_the_deletion_both_saves_and_both_starts(self):
         path = "/profile-files-v1/profile_a/root/large-archive-01"
@@ -1422,6 +1454,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
         for files, kept in (({"full-item-1"}, True), (set(), False)):
             with self.subTest(kept=kept):
                 scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
                 with (patch.object(scenarios, "reserved_blocks", return_value=4),
                       patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                       patch.object(scenarios, "fill_data", return_value=([], [])),

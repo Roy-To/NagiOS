@@ -141,6 +141,19 @@ fn a_deletion_runs_without_the_reserve_and_stays_limited() {
 }
 
 #[test]
+fn a_refused_save_is_reported_once_and_only_when_there_was_no_room() {
+    let mut refused = RefusedSaves::new();
+    let room = |available| move || Ok(space(27_600, 2_000, available));
+    assert_eq!(refused.check(room(LEAST_FOR_A_SAVE)), None);
+    assert_eq!(
+        refused.check(|| Err(io::ErrorKind::PermissionDenied.into())),
+        None
+    );
+    assert_eq!(refused.check(room(LEAST_FOR_A_SAVE - 1)), Some(15));
+    assert_eq!(refused.check(room(0)), None);
+}
+
+#[test]
 #[ignore = "needs root, a loop device and ext4"]
 fn a_full_ext4_volume_keeps_room_for_starts_and_deletions_but_not_saves() {
     let directory = TestDirectory::new("ext4");
@@ -161,7 +174,7 @@ fn a_full_ext4_volume_keeps_room_for_starts_and_deletions_but_not_saves() {
         });
     });
     let space = Space::read(&root).unwrap();
-    assert!(space.available < 16, "{space:?}");
+    assert!(space.available < LEAST_FOR_A_SAVE, "{space:?}");
     assert!(!space.too_little_to_start(), "{space:?}");
     assert_eq!(prepare(&root).unwrap(), Reserve::Held);
 
