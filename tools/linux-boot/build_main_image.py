@@ -381,16 +381,21 @@ def prepare_data_fixture(template: Path, signer: Signer, reuse: DataFixture | No
 
 
 def unsigned_initramfs_projection(
-    files: list[tuple[str, int, bytes]], devices: dict[str, tuple[int, int]], public_key: bytes,
+    records: list[tuple[str, list[int], bytes]], public_key: bytes,
 ) -> list[dict]:
     """Describe output CPIO entries whose payloads do not depend on signing keys."""
     signing_entries = {
         "catalog.bin", "nagi-data-selection.signed", "nagi-system-boot-metadata.signed",
     }
     projected = []
-    for inode, (name, mode, payload) in enumerate(files, start=1):
-        if name in signing_entries or name.startswith("package-store/"):
+    for name, fields, payload in records:
+        if (name in signing_entries or name == "TRAILER!!!"
+                or name.startswith("package-store/")):
             continue
+        (inode, mode, uid, gid, nlink, mtime, size, devmajor, devminor,
+         rdevmajor, rdevminor, namesize, check) = fields
+        if len(payload) != size:
+            raise RuntimeError(f"CPIO projection payload size mismatch for {name}")
         key_occurrences = 0
         projected_payload = payload
         if name == "init":
@@ -398,17 +403,21 @@ def unsigned_initramfs_projection(
             if len(public_key) != 32 or key_occurrences == 0:
                 raise RuntimeError("PID 1 does not contain the active test public key")
             projected_payload = payload.replace(public_key, bytes(len(public_key)))
-        rdevmajor, rdevminor = devices.get(name, (0, 0))
         entry = {
             "inode": inode,
             "name": name,
             "mode": mode,
-            "uid": 0,
-            "gid": 0,
-            "nlink": 2 if (mode & 0o170000) == 0o040000 else 1,
-            "size": len(payload),
+            "uid": uid,
+            "gid": gid,
+            "nlink": nlink,
+            "mtime": mtime,
+            "size": size,
+            "devmajor": devmajor,
+            "devminor": devminor,
             "rdevmajor": rdevmajor,
             "rdevminor": rdevminor,
+            "namesize": namesize,
+            "check": check,
             "sha256": sha256(projected_payload),
         }
         if name == "init":
@@ -418,8 +427,8 @@ def unsigned_initramfs_projection(
 
 
 def unsigned_output_projection(repo: Path, assets: Path, work: Path, output: Path,
-                               built: dict[str, Path], files: list[tuple[str, int, bytes]], *,
-                               devices: dict[str, tuple[int, int]],
+                               built: dict[str, Path],
+                               records: list[tuple[str, list[int], bytes]], *,
                                public_key: bytes,
                                data: DataFixture,
                                source_commit: str, test_filesystem_uuid: str,
@@ -456,7 +465,7 @@ def unsigned_output_projection(repo: Path, assets: Path, work: Path, output: Pat
             "executable_sha256": sha256(built[IDENTITY_EXECUTABLE].read_bytes()),
         },
         "packages": package_regions,
-        "initramfs_unsigned_entries": unsigned_initramfs_projection(files, devices, public_key),
+        "initramfs_unsigned_entries": unsigned_initramfs_projection(records, public_key),
         "data_selection_preimage_sha256": sha256(data.signed_selection[:-64]),
         "data_template_sha256": sha256_file(output / "data-template.raw"),
     }
@@ -728,9 +737,18 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
             record["package_login_witness"] = True
     (output / "build.json").write_text(json.dumps(record, indent=2) + "\n")
     if unsigned_projection_output is not None:
+        projection_names = {
+            name for name, _, _ in files
+            if name not in {
+                "catalog.bin", "nagi-data-selection.signed", "nagi-system-boot-metadata.signed",
+            }
+            and not name.startswith("package-store/")
+        }
+        _, projection_records = _parse_newc_records(
+            (output / "initramfs.cpio").read_bytes(), retain_payloads=projection_names,
+        )
         projection = unsigned_output_projection(
-            repo, assets, work, output, built, files, data=data,
-            devices=devices,
+            repo, assets, work, output, built, projection_records, data=data,
             public_key=signer.public,
             source_commit=record["source"],
             test_filesystem_uuid=test_data_filesystem_uuid,

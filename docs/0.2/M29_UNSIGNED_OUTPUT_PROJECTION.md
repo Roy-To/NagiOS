@@ -12,7 +12,8 @@ The compared `nagi-main-image-unsigned-projection-v1` contains:
 - the exact SHA-256 of the pinned `kernel.bzImage`;
 - the unsigned XAPP signing preimage, manifest, and executable hashes for the
   built-in apps and Identity executable;
-- each key-independent initramfs entry's CPIO metadata and SHA-256;
+- each key-independent initramfs entry's parsed newc header fields (including
+  mtime, device numbers, and name size) and payload SHA-256;
 - the unsigned Data-selection preimage hash; and
 - the exact `data-template.raw` SHA-256, with its test UUID, e2fsprogs time,
   and ext4 hash seed recorded as fixed inputs.

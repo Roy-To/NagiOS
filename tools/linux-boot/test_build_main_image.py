@@ -88,18 +88,29 @@ class UnsignedOutputProjectionTests(unittest.TestCase):
             ("nagi-data-selection.signed", 0o100644, b"selection and signature"),
             ("nagi-system-boot-metadata.signed", 0o100644, b"metadata and signature"),
             ("package-store/package-random.xapp", 0o100600, b"key-dependent package"),
+            ("init", 0o100755, b"stable init:" + bytes(range(32)) + b":end"),
             ("lib/init.so", 0o100755, b"stable module"),
         ]
+        records = subject._parse_newc_records(
+            subject.newc(files, {}), retain_payloads=None,
+        )[1]
         projected = subject.unsigned_initramfs_projection(
-            files, {"dev/console": (5, 1)}, bytes(range(32)),
+            records, bytes(range(32)),
         )
-        self.assertEqual([entry["name"] for entry in projected], ["dev", "lib/init.so"])
-        self.assertEqual(projected[1], {
-            "inode": 6, "name": "lib/init.so", "mode": 0o100755,
+        self.assertEqual([entry["name"] for entry in projected], ["dev", "init", "lib/init.so"])
+        self.assertEqual(projected[2], {
+            "inode": 7, "name": "lib/init.so", "mode": 0o100755,
             "uid": 0, "gid": 0, "nlink": 1,
+            "mtime": 0, "devmajor": 0, "devminor": 0,
             "size": len(b"stable module"), "rdevmajor": 0, "rdevminor": 0,
+            "namesize": len("lib/init.so") + 1, "check": 0,
             "sha256": subject.sha256(b"stable module"),
         })
+        records[-2][1][5] = 1234
+        self.assertEqual(
+            subject.unsigned_initramfs_projection(records, bytes(range(32)))[2]["mtime"],
+            1234,
+        )
 
     def test_projection_contains_unsigned_regions_and_full_fixed_data_template(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -128,12 +139,18 @@ class UnsignedOutputProjectionTests(unittest.TestCase):
             )
             public_key = bytes(range(32))
             init_payload = b"stable init:" + public_key + b":end"
+            records = subject._parse_newc_records(
+                subject.newc(
+                    [("nagi-data-selection.signed", 0o100644, b"random signature"),
+                     ("init", 0o100755, init_payload)],
+                    {},
+                ),
+                retain_payloads=None,
+            )[1]
 
             projection = subject.unsigned_output_projection(
-                repo, assets, work, output, built,
-                [("nagi-data-selection.signed", 0o100644, b"random signature"),
-                 ("init", 0o100755, init_payload)],
-                devices={}, public_key=public_key, data=data, source_commit="a" * 40,
+                repo, assets, work, output, built, records,
+                public_key=public_key, data=data, source_commit="a" * 40,
                 test_filesystem_uuid="b31f0417-8624-4768-a80d-c9d555bc060a",
                 test_e2fs_time=1_700_000_000,
             )
