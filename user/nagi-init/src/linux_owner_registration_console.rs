@@ -1203,6 +1203,8 @@ impl BootOwnerConsole {
     /// Bind Unlock input to the monotonic instant after its frame is presented.
     /// A record queued during the drain-to-present interval is rejected by the
     /// Unlock loop; records after the presentation boundary remain available.
+    /// A key timestamped at or before the boundary sample is intentionally
+    /// rejected and must be pressed again after the boundary.
     #[cfg(all(
         any(nagi_release_build, test),
         linux_task24_owner_co_location,
@@ -1210,21 +1212,27 @@ impl BootOwnerConsole {
     ))]
     pub(super) fn present_unlock_after_discard(
         &mut self,
+        present_unlock: impl FnMut(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.present_unlock_after_discard_with_clock(present_unlock, monotonic_now_us)
+    }
+
+    #[cfg(all(
+        any(nagi_release_build, test),
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))]
+    fn present_unlock_after_discard_with_clock(
+        &mut self,
         mut present_unlock: impl FnMut(&mut Self) -> io::Result<()>,
+        sample_boundary: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<()> {
         let events_lost = self.discard_queued_keyboard_input()?;
         present_unlock(self)?;
         if events_lost {
             present_unlock(self)?;
         }
-        #[cfg(all(
-            any(nagi_release_build, test),
-            linux_task24_owner_co_location,
-            linux_task24_initial_login_runtime
-        ))]
-        {
-            self.unlock_input_after_us = Some(monotonic_now_us()?);
-        }
+        self.unlock_input_after_us = Some(sample_boundary()?);
         Ok(())
     }
 
@@ -1528,43 +1536,89 @@ mod tests {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
+    fn write_console_key_record(
+        writer: &mut impl std::io::Write,
+        timestamp_us: u64,
+        event_type: u16,
+        code: u16,
+        value: i32,
+    ) {
+        let mut bytes = [0; 24];
+        let seconds = (timestamp_us / 1_000_000) as i64;
+        let micros = (timestamp_us % 1_000_000) as i64;
+        bytes[..8].copy_from_slice(&seconds.to_le_bytes());
+        bytes[8..16].copy_from_slice(&micros.to_le_bytes());
+        bytes[16..18].copy_from_slice(&event_type.to_le_bytes());
+        bytes[18..20].copy_from_slice(&code.to_le_bytes());
+        bytes[20..].copy_from_slice(&value.to_le_bytes());
+        writer.write_all(&bytes).unwrap();
+    }
+
     #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
     #[test]
-    fn unlock_rejects_input_before_presentation_boundary_and_keeps_later_input() {
-        let (keyboard, mut writer) = UnixStream::pair().unwrap();
-        let mut record = |timestamp_us: u64, event_type: u16, code: u16, value: i32| {
-            let mut bytes = [0; 24];
-            let seconds = (timestamp_us / 1_000_000) as i64;
-            let micros = (timestamp_us % 1_000_000) as i64;
-            bytes[..8].copy_from_slice(&seconds.to_le_bytes());
-            bytes[8..16].copy_from_slice(&micros.to_le_bytes());
-            bytes[16..18].copy_from_slice(&event_type.to_le_bytes());
-            bytes[18..20].copy_from_slice(&code.to_le_bytes());
-            bytes[20..].copy_from_slice(&value.to_le_bytes());
-            writer.write_all(&bytes).unwrap();
-        };
-        record(0, libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_TAB, 1);
-        record(0, 0, 3, 0); // SYN_DROPPED.
-        record(0, libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_ENTER, 1);
-        record(0, 0, 0, 0); // SYN_REPORT.
+    fn unlock_rejects_pre_boundary_input_in_both_interstices_and_keeps_later_input() {
+        let (keyboard, mut initial_writer) = UnixStream::pair().unwrap();
+        write_console_key_record(
+            &mut initial_writer,
+            0,
+            libnagi::INPUT_EVENT_KEY,
+            libnagi::INPUT_KEY_TAB,
+            1,
+        );
+        write_console_key_record(&mut initial_writer, 0, 0, 3, 0); // SYN_DROPPED.
+        write_console_key_record(
+            &mut initial_writer,
+            0,
+            libnagi::INPUT_EVENT_KEY,
+            libnagi::INPUT_KEY_ENTER,
+            1,
+        );
+        write_console_key_record(&mut initial_writer, 0, 0, 0, 0); // SYN_REPORT.
+        let mut presentation_writer = initial_writer.try_clone().unwrap();
+        let mut boundary_writer = initial_writer;
 
         let mut console = registration_test_console(File::from(OwnedFd::from(keyboard)));
 
         let mut interstice_key_written = false;
+        let mut post_present_key_written = false;
         let mut presentations = 0;
         console
-            .present_unlock_after_discard(|_| {
-                presentations += 1;
-                if !interstice_key_written {
-                    interstice_key_written = true;
-                    // This event arrives after the last empty poll but before
-                    // the presentation callback has returned.
-                    record(monotonic_now_us().unwrap(), libnagi::INPUT_EVENT_KEY, 30, 1);
-                }
-                Ok(())
-            })
+            .present_unlock_after_discard_with_clock(
+                |_| {
+                    presentations += 1;
+                    if !interstice_key_written {
+                        interstice_key_written = true;
+                        // This event arrives after the last empty poll but
+                        // before the presentation callback has returned.
+                        write_console_key_record(
+                            &mut presentation_writer,
+                            monotonic_now_us().unwrap(),
+                            libnagi::INPUT_EVENT_KEY,
+                            30,
+                            1,
+                        );
+                    }
+                    Ok(())
+                },
+                || {
+                    // Model a fresh key after presentation returns but before
+                    // the boundary sample is recorded. It is deliberately
+                    // rejected because its event timestamp is not newer.
+                    let event_us = monotonic_now_us().unwrap();
+                    post_present_key_written = true;
+                    write_console_key_record(
+                        &mut boundary_writer,
+                        event_us,
+                        libnagi::INPUT_EVENT_KEY,
+                        31,
+                        1,
+                    );
+                    Ok(event_us + 1)
+                },
+            )
             .unwrap();
         assert!(interstice_key_written);
+        assert!(post_present_key_written);
         assert_eq!(presentations, 2);
         assert!(!console.discard_until_sync_report);
         let boundary_us = console.unlock_input_after_us.unwrap();
@@ -1573,7 +1627,8 @@ mod tests {
             .unwrap()
             .is_none());
 
-        record(
+        write_console_key_record(
+            &mut boundary_writer,
             boundary_us + 1,
             libnagi::INPUT_EVENT_KEY,
             libnagi::INPUT_KEY_ENTER,
