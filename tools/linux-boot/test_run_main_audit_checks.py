@@ -32,6 +32,15 @@ def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
             + document_sha.encode() + b"\n---\n" + record_body)
 
 
+def legacy_v1(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
+    record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
+    metadata = ("nagi-notes-version: 1\nobject-id: 000000000000019d\n"
+                f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+                f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
+                "deleted: false").encode()
+    return b"\x01\x02---\n" + metadata + b"\n---\n" + record_body
+
+
 def legacy_v2(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
     record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
     metadata = ("nagi-notes-version: 2\nobject-id: 000000000000019d\n"
@@ -40,6 +49,31 @@ def legacy_v2(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
                 f"deleted: false\nbody-byte-length: {len(record_body)}\n"
                 f"body-sha256: {hashlib.sha256(record_body).hexdigest()}").encode()
     return b"\x01\x02---\n" + metadata + b"\n---\n" + record_body
+
+
+def replace_legacy_metadata(record: bytes, field: bytes, value: bytes) -> bytes:
+    prefix = b"\x01\x02---\n"
+    if not record.startswith(prefix):
+        raise AssertionError("legacy Notes record lacks its framing prefix")
+    header, separator, body = record[len(prefix):].partition(b"\n---\n")
+    if not separator:
+        raise AssertionError("legacy Notes record lacks its closing front matter")
+    lines = []
+    replaced = False
+    for line in header.splitlines():
+        if line.startswith(b"document-sha256: "):
+            continue
+        if line.startswith(field + b": "):
+            line = field + b": " + value
+            replaced = True
+        lines.append(line)
+    if not replaced:
+        raise AssertionError(f"legacy Notes record lacks {field!r}")
+    metadata = b"\n".join(lines)
+    if b"nagi-notes-version: 3" in metadata.splitlines():
+        digest = hashlib.sha256(b"---\n" + metadata + b"\n---\n" + body).hexdigest()
+        metadata += b"\ndocument-sha256: " + digest.encode()
+    return prefix + metadata + b"\n---\n" + body
 
 
 def profile_record(object_id: int, number: int, title: str, body: bytes,
@@ -211,6 +245,29 @@ integrity body
         with self.assertRaisesRegex(FlowError, "invalid UTF-8|metadata"):
             newest_note_revision(stored)
 
+    def test_legacy_metadata_values_match_notes_decoder(self) -> None:
+        malformed = (
+            (b"object-id", b"019d"),
+            (b"created-at-ms", b"-1"),
+            (b"updated-at-ms", b"18446744073709551616"),
+            (b"revision", b"0"),
+            (b"title", b'"bad\\q"'),
+            (b"workspace-id", b"workspace"),
+            (b"workspace-ids", b'["000000000000019g"]'),
+            (b"tags", b"[unquoted]"),
+        )
+        records = (
+            ("v1", legacy_v1(1, EDITED_BODY)),
+            ("v2", legacy_v2(1, EDITED_BODY)),
+            ("v3", revision(1, EDITED_BODY)),
+        )
+        for version, record in records:
+            for field, value in malformed:
+                bad = replace_legacy_metadata(record, field, value)
+                with self.subTest(version=version, field=field.decode()):
+                    with self.assertRaises(FlowError):
+                        newest_note_revision(bad)
+
     def test_front_matter_like_note_body_does_not_change_revision_order(self) -> None:
         body = (EDITED_BODY + "\nrevision: 0\n---\nnagi-notes-version: 3\n"
                 'object-id: 019e\ntitle: "fake record"\nrevision: 0\n'
@@ -224,7 +281,7 @@ integrity body
         body = (b"before\n---\nnagi-notes-version: 3\nobject-id: 019e\n"
                 b'title: "fake record"\nrevision: 0\ndeleted: false\n'
                 b"body-byte-length: 0\n---\nafter")
-        stored = (b"---\nnagi-notes-version: 1\nobject-id: 019d\n"
+        stored = (b"---\nnagi-notes-version: 1\nobject-id: 000000000000019d\n"
                   b'title: "legacy note"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
                   b"revision: 1\nworkspace-id: -\nworkspace-ids: []\n"
                   b"tags: []\ndeleted: false\n---\n" + body)

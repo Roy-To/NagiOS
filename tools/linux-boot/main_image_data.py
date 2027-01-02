@@ -56,6 +56,7 @@ NOTES_METADATA_FIELDS = {
 NOTES_QUOTED_STRING = rb'"(?:[^"\\\x00]|\\["\\nrt])*"'
 NOTES_TAG_LIST = rb"\[(?:" + NOTES_QUOTED_STRING + rb"(?:, " + NOTES_QUOTED_STRING + rb")*)?\]"
 NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-f]{16}"(?:, "[0-9a-f]{16}")*)?\]'
+LEGACY_NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-fA-F]{16}"(?:, "[0-9a-fA-F]{16}")*)?\]'
 MAX_CALENDAR_BYTES = 16 * 1024 * 1024
 MAX_CALENDAR_ITEMS = 65_536
 BLOCK_ID = re.compile(r"<!--nagi:block-id=[0-9a-f]+-->\n?")
@@ -407,6 +408,21 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
         if not required <= fields.keys():
             raise DataError("legacy Notes metadata is incomplete")
 
+        numeric_fields = ("created-at-ms", "updated-at-ms", "revision")
+        if any(not re.fullmatch(r"\+?[0-9]+", fields[name])
+               or int(fields[name]) >= 1 << 64 for name in numeric_fields):
+            raise DataError("invalid legacy Notes timestamp or revision")
+        revision = int(fields["revision"])
+        if revision < 1:
+            raise DataError("invalid legacy Notes revision")
+        if (not re.fullmatch(r"[0-9a-fA-F]{16}", fields["object-id"])
+                or not re.fullmatch(NOTES_QUOTED_STRING, fields["title"].encode("utf-8"))
+                or not re.fullmatch(r"-|[0-9a-fA-F]{16}", fields["workspace-id"])
+                or not re.fullmatch(LEGACY_NOTES_WORKSPACE_LIST,
+                                    fields["workspace-ids"].encode("utf-8"))
+                or not re.fullmatch(NOTES_TAG_LIST, fields["tags"].encode("utf-8"))):
+            raise DataError("invalid legacy Notes identity, title, workspace, or tags")
+
         body_start = match.end()
         length_text = fields.get("body-byte-length")
         if version == "1":
@@ -455,12 +471,6 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
             body = body_bytes.decode("utf-8")
         except UnicodeDecodeError as error:
             raise DataError("invalid UTF-8 in legacy Notes body") from error
-        try:
-            revision = int(fields["revision"])
-        except ValueError as error:
-            raise DataError("invalid legacy Notes revision") from error
-        if revision < 1:
-            raise DataError("invalid legacy Notes revision")
         if fields["deleted"] not in {"true", "false"}:
             raise DataError("invalid legacy Notes deleted flag")
         title = fields["title"]
