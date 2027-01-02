@@ -46,6 +46,10 @@ impl ServiceId {
         unsafe { core::slice::from_raw_parts(self.name.as_ptr(), self.name_len as usize) }
     }
 
+    const fn is_valid(&self) -> bool {
+        self.name_len > 0 && self.name_len as usize <= MAX_SERVICE_NAME && self.version > 0
+    }
+
     pub const fn version(&self) -> u16 {
         self.version
     }
@@ -91,8 +95,19 @@ impl ServiceManifest {
         dependencies: &[ServiceId],
         restart_policy: RestartPolicy,
     ) -> Option<Self> {
-        if dependencies.len() > MAX_DEPENDENCIES {
+        if !id.is_valid() || dependencies.len() > MAX_DEPENDENCIES {
             return None;
+        }
+        let mut index = 0;
+        while index < dependencies.len() {
+            let dependency = dependencies[index];
+            if !dependency.is_valid()
+                || dependency == id
+                || dependencies[..index].contains(&dependency)
+            {
+                return None;
+            }
+            index += 1;
         }
         let mut manifest = Self {
             id,
@@ -100,7 +115,7 @@ impl ServiceManifest {
             dependency_count: dependencies.len() as u8,
             restart_policy,
         };
-        let mut index = 0;
+        index = 0;
         while index < dependencies.len() {
             let destination = unsafe { manifest.dependencies.as_mut_ptr().add(index) };
             let source = unsafe { dependencies.as_ptr().add(index) };
@@ -632,6 +647,27 @@ mod tests {
             Err(RegistryError::RequestTooLarge)
         );
         assert_eq!(registry.health(handle), Ok(ServiceHealth::Healthy));
+    }
+
+    #[test]
+    fn rejects_invalid_service_manifest_identity_dependencies() {
+        let service = ServiceId::new(b"service", 1).expect("service id");
+        let dependency = ServiceId::new(b"dependency", 1).expect("dependency id");
+
+        assert!(ServiceManifest::new(ServiceId::empty(), &[], RestartPolicy::Never).is_none());
+        assert!(
+            ServiceManifest::new(service, &[ServiceId::empty()], RestartPolicy::Never).is_none()
+        );
+        assert!(ServiceManifest::new(service, &[service], RestartPolicy::Never).is_none());
+        assert!(
+            ServiceManifest::new(service, &[dependency, dependency], RestartPolicy::Never)
+                .is_none()
+        );
+
+        let valid = ServiceManifest::new(service, &[dependency], RestartPolicy::Never)
+            .expect("distinct valid service dependency");
+        assert_eq!(valid.id(), service);
+        assert_eq!(valid.dependencies(), &[dependency]);
     }
 
     #[test]
