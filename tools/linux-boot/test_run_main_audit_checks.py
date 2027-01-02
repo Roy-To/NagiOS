@@ -22,15 +22,31 @@ from run_main_image_flow import EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE, Flow
 
 def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
     stored_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
-    header = (b"\x01\x02---\nnagi-notes-version: 3\nobject-id: 000000000000019d\n"
-              + f'title: "{title}"\nrevision: {number}\ndeleted: false\n'
-              f"body-byte-length: {len(stored_body)}\n---\n".encode())
-    return header + stored_body
+    metadata = (f"nagi-notes-version: 3\nobject-id: 000000000000019d\n"
+                f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+                f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
+                f"deleted: false\nbody-byte-length: {len(stored_body)}\n"
+                f"body-sha256: {hashlib.sha256(stored_body).hexdigest()}").encode()
+    document_sha = hashlib.sha256(b"---\n" + metadata + b"\n---\n" + stored_body).hexdigest()
+    return (b"\x01\x02---\n" + metadata + b"\ndocument-sha256: "
+            + document_sha.encode() + b"\n---\n" + stored_body)
 
 
 def legacy_v1(body: str, title: str = NOTE_TITLE) -> bytes:
     return (b"\x01\x02---\nnagi-notes-version: 1\nobject-id: 000000000000019d\n"
-            + f'title: "{title}"\nrevision: 1\ndeleted: false\n---\n{body}'.encode())
+            + f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+            f"revision: 1\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
+            f"deleted: false\n---\n{body}".encode())
+
+
+def legacy_v2(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
+    stored_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
+    metadata = ("nagi-notes-version: 2\nobject-id: 000000000000019d\n"
+                f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+                f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
+                f"deleted: false\nbody-byte-length: {len(stored_body)}\n"
+                f"body-sha256: {hashlib.sha256(stored_body).hexdigest()}").encode()
+    return b"\x01\x02---\n" + metadata + b"\n---\n" + stored_body
 
 
 def profile_record(object_id: int, number: int, title: str, body: bytes,
@@ -143,9 +159,32 @@ class AuditChecksTest(unittest.TestCase):
         notes = parse_notes(revision(1, NOTE_BODY, title=r'quote \"here\"'))
         self.assertEqual(notes[0][1].title, 'quote "here"')
 
+    def test_v2_body_length_keeps_embedded_front_matter_in_the_note(self) -> None:
+        body = EDITED_BODY + "\n---\nnagi-notes-version: 2\nrevision: 0\n"
+        notes = parse_notes(legacy_v2(1, body))
+        self.assertEqual(len(notes), 1)
+        self.assertIn(body.rstrip("\n"), notes[0][1].body)
+
     def test_truncated_legacy_note_body_is_rejected(self) -> None:
-        store = revision(1, EDITED_BODY).replace(b"body-byte-length: ", b"body-byte-length: 999999")
+        store = revision(1, EDITED_BODY)
+        length_line = next(line for line in store.splitlines()
+                           if line.startswith(b"body-byte-length: "))
+        store = store.replace(length_line, b"body-byte-length: 999999", 1)
         with self.assertRaisesRegex(DataError, "truncated Notes body"):
+            parse_notes(store)
+
+    def test_underreported_legacy_body_length_with_stale_digest_is_rejected(self) -> None:
+        nested = revision(2, "nested payload").removeprefix(b"\x01\x02").decode()
+        store_body = EDITED_BODY + "\n" + nested
+        store = revision(1, store_body)
+        actual_body_length = len(b"<!--nagi:block-id=a44b-->\n" + store_body.encode() + b"\n")
+        underreported = len(b"<!--nagi:block-id=a44b-->\n" + EDITED_BODY.encode() + b"\n")
+        store = store.replace(
+            f"body-byte-length: {actual_body_length}\n".encode(),
+            f"body-byte-length: {underreported}\n".encode(), 1,
+        )
+
+        with self.assertRaisesRegex(DataError, "body digest mismatch"):
             parse_notes(store)
 
     def test_current_notes_writer_document_is_accepted(self) -> None:

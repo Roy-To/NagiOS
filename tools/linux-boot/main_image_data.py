@@ -375,9 +375,10 @@ def _decode_note_title(title: bytes) -> str:
 def _legacy_note_records(payload: bytes) -> list[tuple[dict[bytes, bytes], bytes]]:
     """Read length-framed flat Markdown records without scanning their bodies.
 
-    Version 1 predates body lengths and is a single document in this layout,
-    so its entire remainder is body text. Later versions must carry a length;
-    it is the only reliable boundary when body text contains front matter.
+    Version 1 predates body lengths. The legacy filesystem writer stores one
+    version-1 document per ``rev-*.md`` file, so its entire remainder is body
+    text. Later versions must carry a length; it is the only reliable boundary
+    when body text contains front matter.
     """
     records = []
     cursor = 0
@@ -387,24 +388,63 @@ def _legacy_note_records(payload: bytes) -> list[tuple[dict[bytes, bytes], bytes
         for line in match.group(2).splitlines():
             key, separator, value = line.partition(b": ")
             if not separator:
-                continue
+                raise DataError("invalid legacy Notes metadata line")
             if key in fields:
                 raise DataError("duplicate Notes metadata field")
             fields[key] = value
 
+        required = {
+            b"object-id", b"title", b"created-at-ms", b"updated-at-ms", b"revision",
+            b"workspace-id", b"workspace-ids", b"tags", b"deleted",
+        }
+        if not required <= fields.keys():
+            raise DataError("legacy Notes metadata is incomplete")
+        if version not in (b"1", b"2", b"3"):
+            raise DataError("unsupported legacy Notes record version")
+
         body_start = match.end()
         length_text = fields.get(b"body-byte-length")
-        if length_text is None:
-            if version != b"1":
-                raise DataError("length-framed Notes record has no body length")
-            records.append((fields, payload[body_start:]))
+        if version == b"1":
+            if any(key in fields for key in
+                   (b"body-byte-length", b"body-sha256", b"document-sha256")):
+                raise DataError("version 1 Notes record has integrity metadata")
+            body = payload[body_start:]
+            if len(body) > MAX_NOTE_BYTES:
+                raise DataError("legacy Notes body exceeds its limit")
+            records.append((fields, body))
             break
-        if version == b"1" or not re.fullmatch(rb"(?:0|[1-9][0-9]*)", length_text):
-            raise DataError("invalid Notes body length")
-        body_end = body_start + int(length_text)
+
+        if (length_text is None
+                or not re.fullmatch(rb"(?:0|[1-9][0-9]*)", length_text)):
+            raise DataError("invalid or missing Notes body length")
+        if version == b"2" and b"document-sha256" in fields:
+            raise DataError("version 2 Notes record has document integrity metadata")
+        if version == b"3" and b"document-sha256" not in fields:
+            raise DataError("version 3 Notes record has no document digest")
+        body_length = int(length_text)
+        if body_length > MAX_NOTE_BYTES:
+            raise DataError("legacy Notes body exceeds its limit")
+        body_end = body_start + body_length
         if body_end > len(payload):
             raise DataError("truncated Notes body")
-        records.append((fields, payload[body_start:body_end]))
+        body = payload[body_start:body_end]
+        body_digest = fields.get(b"body-sha256")
+        if (body_digest is None
+                or not re.fullmatch(rb"[0-9a-f]{64}", body_digest)
+                or body_digest != hashlib.sha256(body).hexdigest().encode()):
+            raise DataError("legacy Notes body digest mismatch")
+        if version == b"3":
+            metadata = b"nagi-notes-version: " + version + b"\n" + match.group(2)
+            without_digest = b"\n".join(
+                line for line in metadata.splitlines()
+                if not line.startswith(b"document-sha256:")
+            )
+            document_digest = fields[b"document-sha256"]
+            expected = hashlib.sha256(b"---\n" + without_digest + b"\n---\n" + body).hexdigest()
+            if (not re.fullmatch(rb"[0-9a-f]{64}", document_digest)
+                    or document_digest.decode() != expected):
+                raise DataError("legacy Notes document digest mismatch")
+        records.append((fields, body))
         cursor = body_end
     return records
 
