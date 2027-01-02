@@ -292,17 +292,53 @@ pub(super) fn restore_release_system_packages<'key>(
         &persistence,
     )
     .map_err(|_| BackendError::IdentityRejected)?;
-    #[cfg(nagi_dev_sdk_sample)]
-    let installed = {
-        let mut installed = installed;
-        install_development_sample(system, product_key, &mut installed, &open_store)?;
-        installed
+    let admit = |installed: &PackageServiceSessionOwner<'key>| {
+        admit_release_system_packages(product_key, system, installed)
     };
+    #[cfg(not(nagi_dev_sdk_sample))]
+    let (owner, system_store, admitted) = admit(&installed)?;
+    // The sample is written to Data, so a System that this boot refuses must
+    // be refused first.
+    #[cfg(nagi_dev_sdk_sample)]
+    let mut installed = installed;
+    #[cfg(nagi_dev_sdk_sample)]
+    let (owner, system_store, admitted) = PackageServiceSessionOwner::admit_system_around_install(
+        &mut installed,
+        admit,
+        |installed| install_development_sample(system, product_key, installed, &open_store),
+    )?;
+    for line in admitted {
+        super::log_pid1_stderr(format_args!("nagi-init: System package admitted {line}"));
+    }
+    Ok(ReleasePackages {
+        system: owner,
+        system_store,
+        #[cfg(nagi_dev_sdk_sample)]
+        installed,
+        #[cfg(nagi_dev_sdk_sample)]
+        installed_store: persistence,
+    })
+}
 
+/// Check every built-in package of this System without writing anything. The
+/// last value has one line for the boot log for each package.
+#[cfg(nagi_release_build)]
+fn admit_release_system_packages<'key>(
+    product_key: &'key [u8; 32],
+    system: &std::fs::File,
+    installed: &PackageServiceSessionOwner<'key>,
+) -> Result<
+    (
+        PackageServiceSessionOwner<'key>,
+        SystemPackageStore,
+        Vec<String>,
+    ),
+    BackendError,
+> {
     let directory = system.try_clone().map_err(|_| BackendError::Unavailable)?;
     let (owner, system_store) = PackageServiceSessionOwner::from_system_packages(
         product_key,
-        &installed,
+        installed,
         RELEASE_SYSTEM_PACKAGES.len(),
         Box::new(move |index| {
             let (filename, _) = RELEASE_SYSTEM_PACKAGES.get(index)?;
@@ -310,6 +346,7 @@ pub(super) fn restore_release_system_packages<'key>(
         }),
     )
     .map_err(|_| BackendError::IdentityRejected)?;
+    let mut lines = Vec::with_capacity(RELEASE_SYSTEM_PACKAGES.len());
     for &(_, manifest) in RELEASE_SYSTEM_PACKAGES {
         let id = nagi_package::PackageManifest::parse(manifest)
             .map_err(|_| BackendError::IdentityRejected)?;
@@ -324,22 +361,15 @@ pub(super) fn restore_release_system_packages<'key>(
         let hex = |digest: &[u8; 32]| -> String {
             digest.iter().map(|byte| format!("{byte:02x}")).collect()
         };
-        super::log_pid1_stderr(format_args!(
-            "nagi-init: System package admitted {} {} {} {}",
+        lines.push(format!(
+            "{} {} {} {}",
             String::from_utf8_lossy(id.id()),
             admitted.generation(),
             hex(admitted.signed_package_sha256()),
             hex(admitted.executable_sha256()),
         ));
     }
-    Ok(ReleasePackages {
-        system: owner,
-        system_store,
-        #[cfg(nagi_dev_sdk_sample)]
-        installed,
-        #[cfg(nagi_dev_sdk_sample)]
-        installed_store: persistence,
-    })
+    Ok((owner, system_store, lines))
 }
 
 /// Install the development sample on Data, or reuse an identical copy.

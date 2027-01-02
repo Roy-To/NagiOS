@@ -921,7 +921,6 @@ fn assert_persistent_update_retry(
 }
 
 /// Names in the store other than its lock and index.
-#[cfg(target_os = "linux")]
 fn stored_body_names(persistence: &TestPackagePersistence) -> Vec<String> {
     let mut names = fs::read_dir(&persistence.path)
         .unwrap()
@@ -1209,6 +1208,69 @@ fn each_system_runs_its_own_built_in_packages_across_update_and_rollback() {
                 Ok(old.clone())
             );
         }
+    }
+}
+
+#[test]
+fn a_refused_system_leaves_data_as_it_was_and_an_accepted_one_keeps_sets_apart() {
+    const NAMES: &[&str] = &["fixture.xapp", "other.xapp"];
+    const SAMPLE: &[u8] =
+        b"id=org.nagi.sample\nname=Sample\nversion=1.0.0\nentry=sample.elf\nsurfaces=compact\n";
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trusted = key.verifying_key().to_bytes();
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let sample = signed_package(SAMPLE, &key);
+    let data = TestPackagePersistence::new();
+    data.open_adapter().replace_snapshot(&[]).unwrap();
+    let system = TestPackagePersistence::new();
+    fs::write(system.path.join(NAMES[0]), signed_package(MANIFEST, &key)).unwrap();
+    let boot = || {
+        let mut installed = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&trusted),
+            policy,
+            &data.open_adapter(),
+            &data.open_adapter(),
+        )
+        .unwrap();
+        PackageServiceSessionOwner::admit_system_around_install(
+            &mut installed,
+            |installed| boot_system(&trusted, installed, &system.path, NAMES),
+            |installed| {
+                installed
+                    .install_with_persistent_storage(
+                        &sample,
+                        policy,
+                        &mut data.open_adapter(),
+                        &mut data.open_adapter(),
+                    )
+                    .map(|_| ())
+            },
+        )
+    };
+
+    // The sample is valid, but this System lacks one built-in package.
+    let (before, _) = durable_index_snapshot(&data, 0);
+    assert_eq!(
+        boot().err(),
+        Some(PackageServiceSessionOwnerError::PackageBlobUnavailable)
+    );
+    assert_eq!(durable_index_snapshot(&data, 0).0, before);
+    assert!(stored_body_names(&data).is_empty());
+
+    let other = signed_package(OTHER_MANIFEST, &key);
+    fs::write(system.path.join(NAMES[1]), &other).unwrap();
+    let (owner, store) = boot().unwrap();
+    let (_, records) = durable_index_snapshot(&data, 1);
+    let sample_generation = records.iter().flatten().next().unwrap().generation();
+    for id in [&b"org.nagi.fixture"[..], b"org.nagi.other"] {
+        let bytes = owner
+            .read_installed_system_service_package(id, &store)
+            .unwrap();
+        let admitted = owner.capture_for_system_service(&bytes, id).unwrap();
+        assert!(admitted.generation() > sample_generation);
     }
 }
 

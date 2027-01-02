@@ -690,6 +690,19 @@ impl<'key> PackageServiceSessionOwner<'key> {
         Ok((owner, SystemPackageStore { admitted, read }))
     }
 
+    /// Admit this boot's System, and let `install` change Data only if that
+    /// succeeded. The System is then admitted again, because its generations
+    /// must stay above those that `install` has just added.
+    pub fn admit_system_around_install<T, E>(
+        installed: &mut Self,
+        admit: impl Fn(&Self) -> Result<T, E>,
+        install: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<T, E> {
+        drop(admit(installed)?);
+        install(installed)?;
+        admit(installed)
+    }
+
     fn ensure_mutable(&self) -> Result<(), PackageServiceSessionOwnerError> {
         self.ensure_not_quarantined()?;
         if self.system_image {
