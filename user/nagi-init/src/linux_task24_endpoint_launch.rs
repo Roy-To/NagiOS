@@ -978,6 +978,17 @@ pub(super) fn run_release_login(
     let name = recovered
         .release_owner_login_name(&mut console)
         .map_err(|_| BackendError::Unavailable)?;
+    #[cfg(all(feature = "linux-dev-second-profile", nagi_dev_second_profile))]
+    {
+        recovered
+            .register_development_second_profile()
+            .and_then(|(user, profile)| storage.prepare_development_second_profile(user, &profile))
+            .map_err(|error| {
+                super::log_pid1_stderr(format_args!("NAGI_DEV_SECOND_PROFILE_FAILED {error}"));
+                BackendError::Unavailable
+            })?;
+        super::log_pid1_stderr(format_args!("NAGI_DEV_SECOND_PROFILE_READY"));
+    }
     let mut locale = recovered.system_locale();
     let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
     // Failing earlier than this leaves the reason for the caller to show.

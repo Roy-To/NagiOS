@@ -214,6 +214,9 @@ compile_error!(
     "nagi_dev_sdk_sample is only for the Linux development image with the release Desktop"
 );
 
+#[cfg(all(nagi_dev_second_profile, not(feature = "linux-dev-second-profile")))]
+compile_error!("nagi_dev_second_profile requires the linux-dev-second-profile feature");
+
 #[cfg(all(nagi_dev_optional_child_failure, not(nagi_dev_sdk_sample)))]
 compile_error!("nagi_dev_optional_child_failure requires the development SDK sample");
 

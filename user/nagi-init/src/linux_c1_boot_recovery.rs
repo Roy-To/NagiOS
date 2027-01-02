@@ -356,6 +356,44 @@ impl<'boot, 'package> SelectedBootIdentityRuntime<'boot, 'package> {
             .map_err(|_| io::Error::other("owner account unavailable"))
     }
 
+    /// Development images only: give this installation a second local user and
+    /// Profile through the gates that registered the owner.
+    #[cfg(all(feature = "linux-dev-second-profile", nagi_dev_second_profile))]
+    pub(in crate::linux_init) fn register_development_second_profile(
+        &mut self,
+    ) -> io::Result<(
+        nagi_identity_session::UserId,
+        nagi_identity_session::ProfileId,
+    )> {
+        let admission = self
+            .identity
+            .enter_system_service_runtime_admission(&self.handoff, self.boot.recovery_scope())
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let correlation = c1_runtime_admission_c3_correlation(&admission)?;
+        let (second, receipt) = with_c3_gate(
+            correlation,
+            |scope, claim, effect| {
+                self.boot.owner.c3.with_durable_live_continuation_gate(
+                    scope,
+                    &self.boot.proof,
+                    claim,
+                    effect,
+                )
+            },
+            || {
+                nagi_identity_session::register_development_second_profile_with_runtime_admission(
+                    &mut self.identity,
+                    &self.principal,
+                    &admission,
+                )
+                .map_err(|error| io::Error::other(format!("{error:?}")))
+            },
+        )?;
+        require_correlated_live_receipt(correlation.scope, correlation.claim, &receipt)?;
+        self.receipt = receipt;
+        Ok(second)
+    }
+
     pub(in crate::linux_init) fn system_locale(&self) -> nagi_localization::Locale {
         pre_login_locale(&self.verifier)
     }

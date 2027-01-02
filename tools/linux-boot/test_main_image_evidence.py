@@ -12,12 +12,44 @@ from unittest.mock import patch
 
 from build_main_image import newc
 from main_image_evidence import (
-    BUNDLE_FILES, FOCUS_PAINT_MARKER, OPTIONAL_CHILD_REAPED, PACKAGE_LOGIN_WITNESS, evidence, input_acceptance_preflight, require_guest_check,
+    BUNDLE_FILES, FOCUS_PAINT_MARKER, SECOND_PROFILE_READY, OPTIONAL_CHILD_REAPED, PACKAGE_LOGIN_WITNESS, evidence, input_acceptance_preflight, require_guest_check,
     require_input_acceptance,
 )
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_only_the_saved_work_scenario_can_use_a_second_profile_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, source = Path(tmp), "a" * 40
+            for linked, recorded, requested, rejected in (
+                (False, False, False, None),
+                (False, None, False, None),
+                (True, True, True, None),
+                (True, True, False, "need each other"),
+                (False, False, True, "need each other"),
+                (False, None, True, "need each other"),
+                (True, False, False, "pinned init"),
+                (False, True, True, "pinned init"),
+                (True, "true", True, "true or false"),
+                (True, 1, True, "true or false"),
+            ):
+                with self.subTest(linked=linked, recorded=recorded, requested=requested):
+                    init = SECOND_PROFILE_READY.encode() if linked else b"init"
+                    build = {"source": source, "init": hashlib.sha256(init).hexdigest()}
+                    for name in BUNDLE_FILES:
+                        contents = (newc([("init", 0o100755, init)], {})
+                                    if name == "initramfs.cpio" else name.encode())
+                        (bundle / name).write_bytes(contents)
+                        build[name] = hashlib.sha256(contents).hexdigest()
+                    if recorded is not None:
+                        build["second_profile"] = recorded
+                    (bundle / "build.json").write_text(json.dumps(build))
+                    if rejected:
+                        with self.assertRaisesRegex(ValueError, rejected):
+                            evidence(bundle, source, second_profile=requested)
+                    else:
+                        evidence(bundle, source, second_profile=requested)
+
     def test_home_focus_witness_requires_matching_init_manifest_and_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)

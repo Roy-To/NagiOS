@@ -1192,6 +1192,40 @@ impl AppStorageOwners {
         Ok(input)
     }
 
+    /// Development images only: reserve the second Profile's Files root as a
+    /// sign-in would, and keep one file there that the owner must never see.
+    /// The reservation is separate from the one the signed-in owner attaches.
+    #[cfg(all(feature = "linux-dev-second-profile", nagi_dev_second_profile))]
+    pub(crate) fn prepare_development_second_profile(
+        &self,
+        user: nagi_identity_session::UserId,
+        profile: &nagi_identity_session::ProfileId,
+    ) -> io::Result<()> {
+        use nagi_profile_volume_notes_owner::ProfileVolumeAppOwner;
+
+        let failed = |error| io::Error::other(format!("{error:?}"));
+        let volume = self.verified_boot_volume()?;
+        let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
+        owner
+            .attach_linux_profile(
+                &volume.directory,
+                volume.identity.mount_id,
+                volume.identity.notes_app_root_data_identity_sha256(),
+                user.to_model(),
+                profile.as_str(),
+                &format!("user:{}", user.get()),
+            )
+            .map_err(failed)?;
+        let root = owner.issue_files_root().map_err(failed)?;
+        root.with_active_root(|root| {
+            match root.create_file_new(std::path::Path::new("m23-hidden"), b"neighbour\n") {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+                _ => Ok(()),
+            }
+        })
+        .map_err(failed)?
+    }
+
     pub(crate) fn status(&self) -> ProfileVolumeNotesOwnerStatus {
         self.inner.notes().status()
     }

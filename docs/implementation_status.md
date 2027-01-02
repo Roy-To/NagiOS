@@ -7,6 +7,10 @@ Host tests pass; no guest has run it. Files only: ten other checklist
 items are left out with reasons.
 See [Files identity probe](architecture/files-identity-probe.md).
 
+A development image can hold a second registered Profile for the `saved-work`
+isolation checks (M23.06, M19.02). No guest has run it yet. See
+[Development second Profile](architecture/development-second-profile.md).
+
 ## M15.04 / M15.06 development A/B Identity recovery — 2027-01-01
 
 Status: `PARTIAL`. Pair the development C1 snapshot store with the

@@ -34,7 +34,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boot_acceptance import _parse_newc_records  # noqa: E402
 from build_dev_service_cpio import _entry  # noqa: E402
 from development_local_ai_bundle import IMAGE_NAME, stage as stage_local_ai_media  # noqa: E402
-from main_image_evidence import FOCUS_PAINT_MARKER, OPTIONAL_CHILD_REAPED, PACKAGE_LOGIN_WITNESS  # noqa: E402
+from main_image_evidence import (  # noqa: E402
+    FOCUS_PAINT_MARKER, OPTIONAL_CHILD_REAPED, PACKAGE_LOGIN_WITNESS, SECOND_PROFILE_READY,
+)
 from prepare_development_servo_media import BOOT_IMAGE as SERVO_IMAGE, stage as stage_servo_media  # noqa: E402
 from system_verity_build_inputs import sha256_file  # noqa: E402
 from task24_release_gate import (  # noqa: E402
@@ -185,7 +187,15 @@ def build_executables(
     reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
     development_ab_identity: bool = False, servo_public_key: bytes | None = None,
     cargo_target_dir: Path | None = None, files_identity_probe: bool = False,
+    second_profile: bool = False,
 ) -> dict[str, Path]:
+    if second_profile and (
+        include_home or include_terminal or sdk_sample or notification_reboot
+        or home_notification_display or package_bootstrap_interrupt or local_ai_media
+        or reuse_builtin_apps or reuse_boot_identity or development_ab_identity
+        or servo_public_key is not None or files_identity_probe
+    ):
+        raise ValueError("the second Profile requires a separate base development image")
     if files_identity_probe and (
         include_home or include_terminal or sdk_sample or notification_reboot
         or home_notification_display or package_bootstrap_interrupt or local_ai_media
@@ -293,6 +303,9 @@ def build_executables(
         cfgs.extend(("--cfg", "nagi_dev_sdk_sample"))
     if optional_child_failure:
         cfgs.extend(("--cfg", "nagi_dev_optional_child_failure"))
+    if second_profile:
+        features += ",linux-dev-second-profile"
+        cfgs.extend(("--cfg", "nagi_dev_second_profile"))
     if package_bootstrap_interrupt:
         features += ",linux-dev-package-bootstrap-interruption"
         cfgs.extend(("--cfg", "nagi_dev_package_bootstrap_interrupt"))
@@ -310,6 +323,8 @@ def build_executables(
     has_package_pause = b"NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish" in elf
     if has_package_pause != package_bootstrap_interrupt:
         raise RuntimeError("PID 1 package bootstrap pause does not match the pinned development mode")
+    if (SECOND_PROFILE_READY.encode("ascii") in elf) != second_profile:
+        raise RuntimeError("PID 1 second Profile entry does not match the pinned development mode")
     if (SDK_SAMPLE_PACKAGE.encode("ascii") in elf) != sdk_sample:
         raise RuntimeError("PID 1 SDK sample installer does not match the pinned development mode")
     if (OPTIONAL_CHILD_REAPED.encode("ascii") in elf) != optional_child_failure:
@@ -517,12 +532,21 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           test_data_filesystem_uuid: str | None = None,
           test_e2fs_time: int | None = None,
           cargo_target_dir: Path | None = None,
-          files_identity_probe: bool = False) -> DataFixture:
+          files_identity_probe: bool = False, second_profile: bool = False) -> DataFixture:
     projection_options = (unsigned_projection_output, test_data_filesystem_uuid, test_e2fs_time)
     if any(value is not None for value in projection_options) and not all(
         value is not None for value in projection_options
     ):
         raise ValueError("the unsigned projection needs an output, fixed test UUID, and fixed test time")
+    if second_profile and (
+        include_home or include_terminal or sdk_sample or notification_reboot
+        or home_notification_display or package_bootstrap_interrupt or files_identity_probe
+        or unsigned_projection_output is not None
+        or local_ai_media is not None or servo_media is not None
+        or shared_signer is not None or data_fixture is not None or shared_apps is not None
+        or shared_identity is not None or trial_identity_generation is not None
+    ):
+        raise ValueError("the second Profile requires a separate base development image")
     if files_identity_probe and (
         include_home or include_terminal or sdk_sample or notification_reboot
         or home_notification_display or package_bootstrap_interrupt
@@ -641,6 +665,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                       development_ab_identity=trial_identity_generation is not None,
                                       servo_public_key=servo_signer.public if servo_signer else None,
                                       files_identity_probe=files_identity_probe,
+                                      second_profile=second_profile,
                                       **executable_options)
         finally:
             if unsigned_projection_output is not None:
@@ -783,6 +808,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         record["optional_child_failure"] = True
     if files_identity_probe:
         record["files_identity_probe"] = True
+    if second_profile:
+        record["second_profile"] = True
     if include_terminal:
         record["terminal_input"] = True
     if notification_reboot:
@@ -844,6 +871,8 @@ def main() -> None:
                         help="make the development SDK sample exit 29 after acknowledgment")
     parser.add_argument("--files-identity-probe", action="store_true",
                         help="replace the Files executable with the development identity probe")
+    parser.add_argument("--second-profile", action="store_true",
+                        help="register a second local Profile at boot for the saved-work isolation checks")
     parser.add_argument("--home-search-acceptance", action="store_true",
                         help="use the Home manifest that declares resource search for this separate development image")
     parser.add_argument("--local-ai-media", type=Path,
@@ -893,7 +922,7 @@ def main() -> None:
           unsigned_projection_output=args.unsigned_projection_output,
           test_data_filesystem_uuid=args.test_data_filesystem_uuid,
           test_e2fs_time=args.test_e2fs_time, cargo_target_dir=args.cargo_target_dir,
-          files_identity_probe=args.files_identity_probe)
+          files_identity_probe=args.files_identity_probe, second_profile=args.second_profile)
 
 
 if __name__ == "__main__":

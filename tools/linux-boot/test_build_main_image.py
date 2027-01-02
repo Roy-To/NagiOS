@@ -5,6 +5,7 @@ import json
 import subprocess
 import tempfile
 import struct
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1065,6 +1066,73 @@ def subject_spki(raw: bytes) -> bytes:
     return bytes.fromhex("302a300506032b6570032100") + raw
 
 
+class SecondProfileImageTests(unittest.TestCase):
+    REPO = Path(__file__).resolve().parents[2]
+
+    def compile(self, work, *, enabled, marker):
+        init, other = work / "init.elf", work / "other.elf"
+        other.write_bytes(bytes(24) + b"\1" + bytes(7))
+        init.write_bytes(other.read_bytes() + (subject.SECOND_PROFILE_READY.encode() if marker else b""))
+
+        def cargo(_repo, _manifest, binary, *_):
+            return init if binary == "nagi-init" else other
+
+        with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+             mock.patch.object(subject, "cargo_build", side_effect=cargo) as built, \
+             mock.patch.object(subject, "check_rustflags"), \
+             mock.patch.object(subject, "validate_marker_counts"), \
+             mock.patch.object(subject, "validate_login_markers"):
+            subject.build_executables(self.REPO, work, work / "public", second_profile=enabled)
+        return built.call_args_list
+
+    def test_only_pid1_changes_and_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ordinary = self.compile(Path(directory), enabled=False, marker=False)
+            second = self.compile(Path(directory), enabled=True, marker=True)
+        # Arguments 4 and 5 are the environment and the compiler flags; only names are compared,
+        # so that a failure never prints the environment.
+        changed = [(after.args[2], set(after.args[3].split(",")) - set(before.args[3].split(",")),
+                    [flag for flag in after.args[5] if flag not in before.args[5]])
+                   for before, after in zip(ordinary, second, strict=True) if before != after]
+        self.assertEqual(changed, [("nagi-init", {"linux-dev-second-profile"}, ["nagi_dev_second_profile"])])
+        for call in ordinary:
+            self.assertNotIn("second-profile", call.args[3] or "")
+
+    def test_pid1_must_match_the_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for enabled in (False, True):
+                with self.subTest(enabled=enabled), self.assertRaisesRegex(RuntimeError, "second Profile entry"):
+                    self.compile(Path(directory), enabled=enabled, marker=not enabled)
+
+    def test_the_mode_is_refused_with_any_other_mode(self):
+        for option in ("include_home", "include_terminal", "sdk_sample", "notification_reboot",
+                       "home_notification_display", "package_bootstrap_interrupt", "files_identity_probe"):
+            with self.subTest(option=option):
+                with self.assertRaisesRegex(ValueError, "separate base development image"):
+                    subject.build_executables(self.REPO, self.REPO, self.REPO,
+                                              second_profile=True, **{option: True})
+                with mock.patch.object(subject, "Signer") as signer, \
+                     self.assertRaisesRegex(ValueError, "separate base development image"):
+                    subject.build(self.REPO, self.REPO, self.REPO, self.REPO,
+                                  second_profile=True, **{option: True})
+                signer.assert_not_called()
+
+    def test_the_release_configuration_has_no_entry(self):
+        script = (self.REPO / "tools/linux-boot/build_task24_acceptance_elf.sh").read_text()
+        self.assertNotRegex(script, r"second[-_]profile")
+        manifest = tomllib.loads((self.REPO / "user/nagi-init/Cargo.toml").read_text())
+        name = "linux-dev-second-profile"
+        users = [feature for feature, needs in manifest["features"].items() if name in needs]
+        self.assertEqual(users, [])
+        self.assertIn(name, manifest["features"])
+        # Every PID 1 use needs both the feature and the compiler cfg.
+        sources = list((self.REPO / "user/nagi-init/src").rglob("*.rs"))
+        gate = f'#[cfg(all(feature = "{name}", nagi_dev_second_profile))]'
+        text = "\n".join(path.read_text() for path in sources)
+        self.assertEqual(text.count(gate), 3)
+        self.assertEqual(text.count(f'"{name}"'), 4)  # The fourth is the compile_error guard.
+
+
 class KeySwapTests(unittest.TestCase):
     def test_public_key_is_restored_when_the_build_fails(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1080,7 +1148,8 @@ class KeySwapTests(unittest.TestCase):
                      home_notification_display, home_focus_witness, package_bootstrap_interrupt,
                      include_terminal, sdk_sample, optional_child_failure, local_ai_media, home_search_acceptance,
                      reuse_builtin_apps, reuse_boot_identity, development_ab_identity, servo_public_key,
-                     files_identity_probe):
+                     files_identity_probe, second_profile):
+                self.assertFalse(second_profile)
                 self.assertIsNone(servo_public_key)
                 self.assertFalse(files_identity_probe)
                 self.assertFalse(reuse_builtin_apps)

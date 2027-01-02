@@ -77,6 +77,14 @@ pub use linux_interactive_account::{
     C1PendingInitialInteractiveSession,
 };
 #[cfg(all(
+    any(test, feature = "linux-development-second-profile"),
+    feature = "system-service-recovery-contract",
+    feature = "linux-interactive-account",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub use linux_runtime::register_development_second_profile_with_runtime_admission;
+#[cfg(all(
     feature = "system-service-recovery-contract",
     target_os = "linux",
     target_arch = "x86_64"

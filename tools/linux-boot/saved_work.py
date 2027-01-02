@@ -3,9 +3,9 @@
 One synthetic Data copy is used for four boots. The stopped image is read and
 prepared with the e2fsprogs tools only; the guest gets no extra permission.
 
-The product registers its first owner and has no way to add a second Profile.
-The directory laid beside the real one is therefore not a Profile, and its
-check counts for neither M19.02 nor M23.06.
+The product has one user and no way to add a second Profile. This scenario needs
+a development image built with --second-profile: PID 1 registers a second user
+and Profile with Identity at each start, and keeps one file in its Files root.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from main_image_data import (
     DataError, INDEX_RECORD_HEADER, MAX_NOTE_REVISIONS, Note, PROFILE_NOTES_MAGIC,
     SNAPSHOT_HEADER, SNAPSHOT_MAGIC, parse_notes, read_data, read_data_tree, read_files_volume_id,
 )
+from main_image_evidence import SECOND_PROFILE_READY
 from run_main_image_flow import DISPLAY_READY, FlowError, Guest, l9_surface_pixels, next_app
 from run_main_image_scenarios import (
     FILES_PUBLIC_CHECKS, Scenario, debugfs, files_ascii_glyphs, files_search_prompt, files_search_reply,
@@ -41,11 +42,12 @@ FRAMES = (
 SPACE = ("Notes store bytes", "free bytes before the save", "free bytes after the refused save")
 
 # Published with the result, whatever it is.
-NOT_COVERED = ("M19.02 M23.06 no leak from a second registered Profile",)
+NOT_COVERED = (
+    "M08.01 a direct read of another Profile's file, which no screen of the signed-in user can ask for",
+)
 
 PARENT, TWIN, SOURCE, MOVED = "a-dest", "b-twin", "z-source", "z-kept"
 HIDDEN, UNKNOWN = "m23-hidden", "m23-absent"
-NEIGHBOUR = "profile_neighbour"  # A directory only; no such Profile is registered.
 TITLE, BODY, TYPED, AFTER = "kept note", "kept body", " then more", " saved later"
 
 # A save writes the whole Notes history to a new file before it replaces the
@@ -128,21 +130,23 @@ def wait_for_identities(image: Path, paths: tuple[str, ...],
 
 
 def live_profile(image: Path) -> str:
-    """The registered Profile of a running guest, read on a replayed copy."""
+    """The signed-in Profile of a running guest, read on a replayed copy."""
     found = []
-    with read_data_tree(image, validate_image=lambda copy: found.append(only_profile(copy))):
+    with read_data_tree(image, validate_image=lambda copy: found.append(owner_and_neighbour(copy))):
         pass
-    return found[0]
+    return found[0][0]
 
 
-def only_profile(image: Path) -> str:
-    """Name of the one registered Profile; the added neighbour does not count."""
+def owner_and_neighbour(image: Path) -> tuple[str, str]:
+    """Names of the signed-in Profile and of the second one, which holds HIDDEN."""
     names = re.findall(r"^/[1-9]\d*/04[0-7]{4}/\d+/\d+/(profile_[A-Za-z0-9_-]{1,128})//$",
                        debugfs(image, "ls -p /profile-files-v1"), re.M)
-    names = [name for name in names if name != NEIGHBOUR]
-    if len(names) != 1:
-        raise DataError("expected one registered Files Profile")
-    return names[0]
+    holders = [name for name in names if re.search(
+        rf"^/[1-9]\d*/100600/\d+/\d+/{HIDDEN}/\d+/$",
+        debugfs(image, f"ls -p /profile-files-v1/{name}/root"), re.M)]
+    if len(names) != 2 or len(holders) != 1:
+        raise DataError("expected the signed-in Profile and the second Profile with its file")
+    return next(name for name in names if name != holders[0]), holders[0]
 
 
 def block_size(image: Path) -> int:
@@ -156,25 +160,9 @@ def require_sound(image: Path, when: str) -> None:
         raise DataError(f"Data was damaged {when}")
 
 
-def add_neighbour(image: Path) -> None:
-    """Lay an unregistered directory, holding one file, next to the real Profile."""
-    require_sound(image, "before the neighbour was added")
-    directory = f"/profile-files-v1/{NEIGHBOUR}"
-    with tempfile.TemporaryDirectory(prefix="minagi-neighbour-") as scratch:
-        body = Path(scratch) / "body"
-        body.write_bytes(b"neighbour\n")
-        debugfs(image, f"mkdir {directory}", f"sif {directory} mode 040700",
-                f"mkdir {directory}/root", f"sif {directory}/root mode 040700",
-                f'write "{body}" {directory}/root/{HIDDEN}',
-                f"sif {directory}/root/{HIDDEN} mode 0100600", write=True)
-    require_sound(image, "after the neighbour was added")
-    if not neighbour_holds_hidden_name(image):
-        raise DataError("the neighbour's file did not persist")
-
-
-def neighbour_holds_hidden_name(image: Path) -> bool:
+def neighbour_holds_hidden_name(image: Path, neighbour: str) -> bool:
     with read_data_tree(image) as (tree, _, _):
-        file = tree / "profile-files-v1" / NEIGHBOUR / "root" / HIDDEN
+        file = tree / "profile-files-v1" / neighbour / "root" / HIDDEN
         return file.is_file() and file.read_bytes() == b"neighbour\n"
 
 
@@ -216,7 +204,7 @@ def longer_history(snapshot: bytes, size: int) -> bytes:
     return result
 
 
-def leave_less_space_than_a_save(image: Path, profile: str) -> dict[str, int]:
+def leave_less_space_than_a_save(image: Path, profile: str, neighbour: str) -> dict[str, int]:
     """Lengthen the saved history, then use up Data until a save cannot fit."""
     require_sound(image, "before the Notes history was lengthened")
     objects = f"/profile-notes-v1/{profile}/objects"
@@ -230,7 +218,7 @@ def leave_less_space_than_a_save(image: Path, profile: str) -> dict[str, int]:
                       debugfs(image, f"ls -p {objects}"), re.M)
     if owner is None:
         raise DataError("expected a private Notes store")
-    filler = f"/profile-files-v1/{NEIGHBOUR}/root/filler"
+    filler = f"/profile-files-v1/{neighbour}/root/filler"
     size = block_size(image)
     with tempfile.TemporaryDirectory(prefix="minagi-space-") as scratch:
         source = Path(scratch) / "bytes"
@@ -251,9 +239,9 @@ def leave_less_space_than_a_save(image: Path, profile: str) -> dict[str, int]:
     return {SPACE[0]: len(snapshot), SPACE[1]: free}
 
 
-def remove_filler(image: Path) -> None:
+def remove_filler(image: Path, neighbour: str) -> None:
     require_sound(image, "while it had little space")
-    debugfs(image, f"rm /profile-files-v1/{NEIGHBOUR}/root/filler", write=True)
+    debugfs(image, f"rm /profile-files-v1/{neighbour}/root/filler", write=True)
     require_sound(image, "after space was freed")
     if free_blocks(image) * block_size(image) < 2 * HISTORY_BYTES:
         raise DataError("freeing space left too little for a save")
@@ -307,6 +295,8 @@ def saved_work(s: Scenario) -> dict[str, bool]:
             else:
                 guest.wait_for(DISPLAY_READY, 120)
             s.unlock(guest, f"{phase}-unlock")
+            if not any(SECOND_PROFILE_READY in line for line in guest.lines()):
+                raise FlowError(f"{phase} did not register the second Profile")
             act(guest)
         finally:
             guest.stop()
@@ -411,10 +401,9 @@ def saved_work(s: Scenario) -> dict[str, bool]:
     twin_copy = f"{TWIN} copy"
     first_paths = (PARENT, TWIN, twin_copy, SOURCE)
     session("create", create)
-    profile = only_profile(s.data)
+    profile, neighbour = owner_and_neighbour(s.data)
     before = read_identities(s.data, profile, first_paths)
     volume = read_files_volume_id(s.data)
-    add_neighbour(s.data)
 
     session("change", change)
     moved_path = f"{PARENT}/{MOVED}"
@@ -423,12 +412,13 @@ def saved_work(s: Scenario) -> dict[str, bool]:
         root = tree / "profile-files-v1" / profile / "root"
         relocated = not (root / SOURCE).exists() and not (root / MOVED).exists()
     same_volume = read_files_volume_id(s.data) == volume
-    if not neighbour_holds_hidden_name(s.data):
-        raise DataError("the neighbour's file was lost")
+    if (owner_and_neighbour(s.data) != (profile, neighbour)
+            or not neighbour_holds_hidden_name(s.data, neighbour)):
+        raise DataError("the second Profile or its file changed")
     if not all(before.values()):
         raise DataError("a Files fixture has no durable ID")
 
-    s.info["Notes save space"] = space = leave_less_space_than_a_save(s.data, profile)
+    s.info["Notes save space"] = space = leave_less_space_than_a_save(s.data, profile, neighbour)
     revisions = saved_revisions(s.data)
     session("no_space", refuse)
     after_refusal = saved_revisions(s.data)
@@ -437,7 +427,7 @@ def saved_work(s: Scenario) -> dict[str, bool]:
     if remaining >= space[SPACE[0]]:
         raise DataError("Data had room for the save that should not fit")
 
-    remove_filler(s.data)
+    remove_filler(s.data, neighbour)
     session("space_freed", save_again)
     final = saved_revisions(s.data)
 

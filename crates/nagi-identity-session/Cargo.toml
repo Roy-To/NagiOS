@@ -23,6 +23,8 @@ getrandom = "=0.4.3"
 default = []
 system-service-recovery-contract = ["dep:sha2"]
 c2-accepted-peer = ["dep:nagi-peer-authenticated-connection", "dep:nagi-c2-accepted-connection-proof-contract"]
+# Development images only: lets PID 1 add one fixed second local user and Profile.
+linux-development-second-profile = ["linux-interactive-account", "system-service-recovery-contract"]
 linux-interactive-account = ["c2-accepted-peer", "dep:nagi-linux-account-verifier"]
 
 [dev-dependencies]

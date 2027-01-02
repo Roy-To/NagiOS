@@ -15,10 +15,12 @@ from home_search_frames import DANGER, PRIMARY, SURFACE, load_glyphs, text_pixel
 from main_image_data import (
     DataError, INDEX_RECORD_HEADER, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, parse_notes,
 )
+from main_image_evidence import SECOND_PROFILE_READY
 from test_main_image_scenarios import search_prompt_frame, search_reply_frame
 from test_run_main_audit_checks import profile_record
 
 PROFILE = "profile_fixture"
+NEIGHBOUR = "profile_second"
 ROOT = f"/profile-files-v1/{PROFILE}/root"
 STORE = f"/profile-notes-v1/{PROFILE}/objects/0123456789abcdef"
 SOURCE_COMMIT = "1" * 40
@@ -93,6 +95,10 @@ class SavedWorkImageTests(unittest.TestCase):
         self.scratch = Path(scratch.name)
         tree = self.scratch / "tree"
         (tree / ROOT[1:]).mkdir(parents=True)
+        hidden = tree / "profile-files-v1" / NEIGHBOUR / "root" / work.HIDDEN
+        hidden.parent.mkdir(parents=True)
+        hidden.write_bytes(b"neighbour\n")
+        hidden.chmod(0o600)
         store = tree / STORE[1:]
         store.parent.mkdir(parents=True)
         store.write_bytes(snapshot(note(1, work.BODY)))
@@ -131,7 +137,8 @@ class SavedWorkImageTests(unittest.TestCase):
                 work.read_identities(self.data, PROFILE, (path,))
 
     def run_scenario(self, *, locale="en", frames=(), moved_id=4, twin_id=3, on_refusal=None,
-                     again=work.BODY + work.AFTER, exit_codes=(0, 0, 0, 0)):
+                     again=work.BODY + work.AFTER, exit_codes=(0, 0, 0, 0),
+                     unregistered=None):
         empty = search_reply_frame((166, "No matching files or folders"))
         shown = {
             "create-prompt": search_prompt_frame(), "create-prompt-allow": search_prompt_frame(156),
@@ -176,8 +183,9 @@ class SavedWorkImageTests(unittest.TestCase):
 
         self.created = False
         guests = []
-        for code, at_stop in zip(exit_codes, (None, change, on_refusal, save_again)):
+        for phase, code, at_stop in zip(work.PHASES, exit_codes, (None, change, on_refusal, save_again)):
             guest = Mock()
+            guest.lines.return_value = [] if phase == unregistered else [f"[1.0] {SECOND_PROFILE_READY}"]
             guest.boot_media.return_value = ["system", "data"]
             guest.process.returncode = code
             guest.stop.side_effect = at_stop
@@ -286,6 +294,31 @@ class SavedWorkImageTests(unittest.TestCase):
         with self.assertRaisesRegex(scenarios.FlowError, "change did not stop cleanly"):
             scenarios.SCENARIOS["saved-work"](s)
         self.assertEqual(s.boot.call_count, 2)
+
+    def test_a_boot_without_the_second_profile_stops_the_run(self):
+        for boot, phase in enumerate(work.PHASES[:2], 1):
+            shutil.copyfile(self.data, self.scratch / "original")
+            with self.subTest(phase=phase):
+                s, _ = self.run_scenario(unregistered=phase)
+                with self.assertRaisesRegex(scenarios.FlowError, f"{phase} did not register"):
+                    scenarios.SCENARIOS["saved-work"](s)
+                self.assertEqual(s.boot.call_count, boot)
+            shutil.copyfile(self.scratch / "original", self.data)
+
+    def test_the_two_profiles_are_told_apart_by_the_hidden_file(self):
+        self.assertEqual(work.owner_and_neighbour(self.data), (PROFILE, NEIGHBOUR))
+        hidden = f"/profile-files-v1/{NEIGHBOUR}/root/{work.HIDDEN}"
+        body = self.scratch / "hidden"
+        body.write_bytes(b"neighbour\n")
+        for change in (
+            (f"rm {hidden}",),
+            (f"write {body} {hidden}", f"sif {hidden} mode 0100600",
+             f"write {body} {ROOT}/{work.HIDDEN}", f"sif {ROOT}/{work.HIDDEN} mode 0100600"),
+            (f"rm {ROOT}/{work.HIDDEN}", "mkdir /profile-files-v1/profile_third"),
+        ):
+            self.edit(*change)
+            with self.subTest(change=change), self.assertRaisesRegex(DataError, "second Profile"):
+                work.owner_and_neighbour(self.data)
 
     def test_japanese_is_refused_before_a_boot(self):
         s, _ = self.run_scenario(locale="ja")

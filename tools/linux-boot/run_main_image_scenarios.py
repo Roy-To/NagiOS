@@ -17,7 +17,8 @@ Scenarios:
   files-search-consent  check trusted Desktop confirmation across Files launches.
   files-search-consent-reboot  repeat trusted confirmation on the same saved Data.
   saved-work  rename, move and search Files items and refuse a Notes save for
-              lack of space, over four boots of the same Data.
+              lack of space, over four boots of the same Data. Needs an image
+              built with --second-profile.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -2550,7 +2551,7 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
                     "release_accepted": False,
                     "note": "Scheduled check of main. Not 0.2 release acceptance."}
     try:
-        result.update(evidence(bundle, expected_source))
+        result.update(evidence(bundle, expected_source, second_profile=name == "saved-work"))
         shutil.copyfile(bundle / "data-template.raw", s.data)
         # Retain the verified file for the whole scenario so that its inode
         # cannot be recycled if the working path is replaced.
@@ -2680,7 +2681,7 @@ FILES_PUBLIC_CHECKS = {
         "M23.03 a duplicate gets its own durable Files ID",
         "M23.06 the next boot asks again before it searches",
         "M19.03 search follows the rename and move, and drops the old name",
-        "a name held only by an unregistered directory beside the Profile gets the reply of an unknown name",
+        "M23.06 M19.02 a name held only by a second registered Profile gets the reply of an unknown name",
         "M24.02 a refused save shows the warning and keeps the typed text",
         "M24.02 a refused save leaves every saved revision unchanged",
         "M24.02 the same note saves again after space is freed",
