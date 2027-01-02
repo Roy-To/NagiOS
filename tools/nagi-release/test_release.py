@@ -31,7 +31,7 @@ class ReleaseToolTests(unittest.TestCase):
                     with self.assertRaisesRegex(release.ReleaseError, name):
                         release.required_document_inputs(root)
 
-    def test_assembly_preserves_and_indexes_root_license_documents(self):
+    def test_assembly_verifies_reproducible_outputs_and_indexes_license_documents(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
             root.mkdir()
@@ -78,10 +78,27 @@ class ReleaseToolTests(unittest.TestCase):
                     "format_version": 1,
                     "source_revision": revision,
                     "image_sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
-                }),
+                }) as provenance,
                 patch.object(release, "toolchain_versions", return_value={"fixture": "only"}),
             ):
-                release.assemble(root, image, root / "synthetic-kernel", bundle)
+                repeat = bundle.with_name("repeat")
+                for output in (bundle, repeat):
+                    release.assemble(root, image, root / "synthetic-kernel", output)
+                valid_provenance = provenance.return_value
+                provenance.return_value = {**valid_provenance, "image_sha256": "0" * 64}
+                invalid = bundle.with_name("invalid")
+                with self.assertRaisesRegex(release.ReleaseError, "image provenance disagrees"):
+                    release.assemble(root, image, root / "synthetic-kernel", invalid)
+                self.assertFalse(invalid.exists())
+                provenance.return_value = valid_provenance
+                release.assemble(root, image, root / "synthetic-kernel", invalid)
+
+            def files(directory):
+                return {path.relative_to(directory): path.read_bytes()
+                        for path in directory.rglob("*") if path.is_file()}
+
+            self.assertEqual(files(bundle), files(repeat))
+            self.assertEqual(files(bundle), files(invalid))
             manifest = json.loads((bundle / release.MANIFEST_NAME).read_bytes())
             records = {record["path"]: record for record in manifest["artifacts"]}
             sums = (bundle / release.SUMS_NAME).read_text(encoding="ascii")
