@@ -570,7 +570,7 @@
 
 正式な（リリース設定の）起動イメージでの確認が要る項目は、その起動イメージを作る実装（M05.05）が先に要るので、(b) を付けています。残りの作業が、まだない 0.2 のリリース（のコミット・タグ・公開物・成果物）を前提にする項目は、どの版をリリースにするかが本人の判断（M30.02）なので、(c) を付けています（M02.06、M03.04、M03.06、M05.06、M21.01、M28.12、M29.03、M29.04、M29.05、M30.01、M30.02、M30.03、M30.04、M30.05、M30.06、M30.07、M30.08）。「リリース設定の起動イメージ」や「配布候補」だけを求める項目は、リリースのコミットを前提にしないので (c) を付けていません。
 
-(b) の143項目のうち119項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。この143項目を、機能はあり正式な起動イメージ（M05.05）ができれば確かめられるもの（(i) 2）と、機能や試験が足りないもの（(ii) 141）に分け直しました（「(b) の分け直し」）。
+(b) の143項目のうち119項目は種類が (a)(b) で、実装（多くは M05.05 の正式な起動イメージ）ができた後は、起動して確かめることが残ります。この143項目を、機能はあり正式な起動イメージ（M05.05）ができれば確かめられるもの（(i) 1）と、機能や試験が足りないもの（(ii) 142）に分け直しました（「(b) の分け直し」）。
 
 | 分け方 | 項目数 |
 | --- | --- |
@@ -741,7 +741,7 @@
 
 ### (b) の分け直し（2027-01-02）
 
-(b) の143項目を、(i) 機能はあり、正式な起動イメージ（M05.05）ができれば確かめられる、(ii) 機能や試験が足りない、の2つに分けました。(i) 2・(ii) 141 です。4章の判定（ある・一部・ない）と1章の条件は変えていません。(a)(b)(c) の種類も変えていません。
+(b) の143項目を、(i) 機能はあり、正式な起動イメージ（M05.05）ができれば確かめられる、(ii) 機能や試験が足りない、の2つに分けました。(i) 1・(ii) 142 です。4章の判定（ある・一部・ない）と1章の条件は変えていません。(a)(b)(c) の種類も変えていません。
 
 分け方の決まり:
 
@@ -768,7 +768,6 @@
 
 | 項目 | 今の判定 | 種類 | 残り | 根拠 |
 | --- | --- | --- | --- | --- |
-| M24.01 | 一部 | (a)(b) | 正式な起動イメージで、毎日の起動試験を流す | Notes は基本の起動イメージに入る。毎日の Minagi main boot check（run 53218519566）の `run_main_image_flow.py` で英日とも Notes が persisted・saved_text true、`edits` で「note title and body edited」 |
 | M28.11 | 一部 | (a)(b)（推測） | 正式な起動イメージで、毎日の英日の起動試験を流す | 毎日の Minagi main boot check（run 53218519566）で `run_main_image_flow.py` の en・ja、`edits`・`power-cut`・`fast-typing` が英日とも passed。基本の起動イメージのアプリだけで動く（`data-full` の #1119 は M28.08）。種類の「（推測）」は4章から引き継いだ種類の付け方についてで、(i) の根拠の run はログで確かめた |
 
 #### (ii) 機能や試験が足りない
@@ -878,6 +877,7 @@
 | M23.06 | 一部 | (a)(b) | 【起】別の Profile から資源の存在が漏れないことを確かめる起動試験と、`files-search-consent-reboot` の実行 | `FILES_SEARCH_CONSENT_REBOOT` は一度も実行されていない（5章） |
 | M23.07 | 一部 | (a)(b)（推測） | 【H】【起】アプリとエージェントの変更が Activity に残ることを確かめる起動試験 | 4章の根拠は Host だけ |
 | M23.08 | 一部 | (a)(b)（推測） | 【起】Files の変更の checkpoint と復元を確かめる起動試験 | Host の `files_read_authorized_rename_captures_a_real_wayback_snapshot`（run 53247818259）ほかだけ |
+| M24.01 | 一部 | (a)(b) | 毎日の起動試験が使う基本の起動イメージ（Home なし）で、Notes の編集が Activity に残ることを確かめる起動試験。今の `notes-activity` は Home を入れた開発用の候補でしか動かない（まとまった Activity そのものは M24.06） | 対応表の M24 の Linux acceptance work は、target での繰り返しに加えて Activity の確認を求める（4章の残り）。毎日の Minagi main boot check が流すのは `run_main_image_flow.py` の英日と `edits`・`power-cut`・`data-full`・`data-full-start`・`fast-typing` だけで、run 53218519566・53056933272・52864098411・52639364671 のログに Activity の確認は一つもない。保存と読み戻し（英日とも Notes が persisted・saved_text true、`edits` の「note title and body edited」）は run 53218519566 で通っている。Activity から編集したノートを開く `notes-activity`（run 52437058789）は `qemu-pinned-candidate.yml` の `FIVE_APP_INPUT`（Home を入れる）と組でしか動かない |
 | M24.02 | 一部 | (a)(b) | #1119（Data の空きが 0 のとき起動できない）の修正と、自動保存の障害で成功と表示しないことを確かめる起動試験 | `data-full`（run 53218519566）の「starts with Data completely full」が英日とも既知の失敗 |
 | M24.03 | 一部 | (a)(b) | 「Minagi Notes revision checks」（`qemu-notes-revision-checks.yml`）の Actions での実行。版の順序の確認は毎日の起動試験にない | 毎日の起動試験（run 53218519566）の `edits` は「original note revisions unchanged after edit and reboot」（変わらないこと）だけ。順序の確認（`run_notes_revision_checks.py` の「revisions are not 1..n in order」）は `qemu-notes-revision-checks.yml` にあり、この workflow の run は0件 |
 | M24.04 | 一部 | (a)(b) | 起動した Notes で前の版を選んで戻す画面 | `revision_restore_is_reversible_and_restore_as_copy_gets_new_object_ids`（run 53252357377）は Host だけ。`guest_written_notes_object_restores_and_returns` は CI で ignored |
