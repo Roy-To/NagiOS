@@ -152,6 +152,67 @@ mod host {
             .map_err(|_| "public key file must contain exactly 32 bytes".into())
     }
 
+    fn receipt_from_arguments(arguments: &[std::ffi::OsString]) -> Result<Receipt, String> {
+        if let [mode, package, key, identifier] = arguments {
+            if mode == "--system-package" {
+                let identifier = identifier
+                    .to_str()
+                    .ok_or("package identifier must be UTF-8")?;
+                let key = File::open(key).map_err(|error| format!("open public key: {error}"))?;
+                return report_system_package(
+                    Path::new(package),
+                    &read_public_key(key)?,
+                    identifier,
+                );
+            }
+        }
+        let [store, owner, key, identifier, remainder @ ..] = arguments else {
+            return Err("usage: installed_package_receipt <isolated-store> <owner-uid> <public-key-file> <app-id> [expected-count]".into());
+        };
+        let expected_count = match remainder {
+            [] => None,
+            [value] => Some(
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|count| (1..=MAX_SLOTS).contains(count))
+                    .ok_or("invalid expected package count")?,
+            ),
+            _ => return Err("expected at most one inventory count".into()),
+        };
+        let owner_uid = owner
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or("invalid owner uid")?;
+        let identifier = identifier
+            .to_str()
+            .ok_or("package identifier must be UTF-8")?;
+        let key_file = File::open(key).map_err(|error| format!("open public key: {error}"))?;
+        let public_key = read_public_key(key_file)?;
+        report(
+            Path::new(store),
+            owner_uid,
+            &public_key,
+            identifier,
+            expected_count,
+        )
+    }
+
+    fn write_receipt(
+        arguments: &[std::ffi::OsString],
+        mut output: impl Write,
+    ) -> Result<(), String> {
+        let receipt = receipt_from_arguments(arguments)?;
+        write!(output, "{receipt}")
+            .and_then(|()| output.flush())
+            .map_err(|error| format!("write receipt: {error}"))
+    }
+
+    pub fn run() -> Result<(), String> {
+        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+        write_receipt(&arguments, io::stdout().lock())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -616,67 +677,6 @@ mod host {
                 expected
             );
         }
-    }
-
-    fn receipt_from_arguments(arguments: &[std::ffi::OsString]) -> Result<Receipt, String> {
-        if let [mode, package, key, identifier] = arguments {
-            if mode == "--system-package" {
-                let identifier = identifier
-                    .to_str()
-                    .ok_or("package identifier must be UTF-8")?;
-                let key = File::open(key).map_err(|error| format!("open public key: {error}"))?;
-                return report_system_package(
-                    Path::new(package),
-                    &read_public_key(key)?,
-                    identifier,
-                );
-            }
-        }
-        let [store, owner, key, identifier, remainder @ ..] = arguments else {
-            return Err("usage: installed_package_receipt <isolated-store> <owner-uid> <public-key-file> <app-id> [expected-count]".into());
-        };
-        let expected_count = match remainder {
-            [] => None,
-            [value] => Some(
-                value
-                    .to_str()
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .filter(|count| (1..=MAX_SLOTS).contains(count))
-                    .ok_or("invalid expected package count")?,
-            ),
-            _ => return Err("expected at most one inventory count".into()),
-        };
-        let owner_uid = owner
-            .to_str()
-            .and_then(|value| value.parse().ok())
-            .ok_or("invalid owner uid")?;
-        let identifier = identifier
-            .to_str()
-            .ok_or("package identifier must be UTF-8")?;
-        let key_file = File::open(key).map_err(|error| format!("open public key: {error}"))?;
-        let public_key = read_public_key(key_file)?;
-        report(
-            Path::new(store),
-            owner_uid,
-            &public_key,
-            identifier,
-            expected_count,
-        )
-    }
-
-    fn write_receipt(
-        arguments: &[std::ffi::OsString],
-        mut output: impl Write,
-    ) -> Result<(), String> {
-        let receipt = receipt_from_arguments(arguments)?;
-        write!(output, "{receipt}")
-            .and_then(|()| output.flush())
-            .map_err(|error| format!("write receipt: {error}"))
-    }
-
-    pub fn run() -> Result<(), String> {
-        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-        write_receipt(&arguments, io::stdout().lock())
     }
 }
 
