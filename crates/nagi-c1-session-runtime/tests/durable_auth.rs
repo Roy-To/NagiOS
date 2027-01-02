@@ -197,12 +197,21 @@ fn identity_service(
 }
 
 fn test_account() -> AccountRecord {
-    let credential = Credential::derive(&synthetic_test_password(), [0x53; 16], 10_000).unwrap();
+    let credential =
+        Credential::derive(&synthetic_test_password(), synthetic_test_salt(), 10_000).unwrap();
     AccountRecord::new(b"owner", credential).unwrap()
 }
 
 fn synthetic_test_password() -> [u8; 4] {
     std::process::id().to_ne_bytes()
+}
+
+fn synthetic_test_salt() -> [u8; 16] {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    (time ^ u128::from(std::process::id())).to_ne_bytes()
 }
 
 fn expires_later() -> UnixMillis {
