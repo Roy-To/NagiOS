@@ -170,7 +170,12 @@ def require_unpublished_bootstrap_index(data):
 def read_installed_inventory(data, system, public_key, receipt_tool, lines, *,
                              include_home=False, require_bootstrap_recovery=False,
                              include_sdk_sample=False, expected_data_identity=None):
-    """Match each package of one stopped boot to System, its log and Data."""
+    """Match each package of one stopped boot to System, its log and Data.
+
+    Only for a run that started with fresh Data. Data from a System that still
+    installed the built-in packages keeps those copies for a rollback, so this
+    check refuses it; package_trust.rs covers that case on the Host.
+    """
     with public_key.open("rb") as stream:
         key = stream.read(33)
     if len(key) != 32:
@@ -208,7 +213,7 @@ def read_installed_inventory(data, system, public_key, receipt_tool, lines, *,
         if not include_sdk_sample and (
             (store / INDEX_NAME).read_bytes() != empty_index() or any(store.glob("package-*.xapp"))
         ):
-            raise DataError("the built-in packages must not be installed on Data")
+            raise DataError("a run with fresh Data must not install the built-in packages on it")
         for app, identifier in packages:
             installed = app == SDK_SAMPLE_PACKAGE
             try:
