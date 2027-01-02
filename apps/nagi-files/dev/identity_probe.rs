@@ -25,7 +25,8 @@ pub const FORGED_CALLER_FIELDS: [(&str, &str); 4] = [
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Outcome {
-    /// The owner ended the channel instead of answering the forged request.
+    /// The channel ended instead of an answer to the forged request. The client
+    /// cannot tell a refusal from an owner that stopped for another reason.
     ChannelClosed,
     /// Every forged field was tried in an earlier launch.
     Finished,

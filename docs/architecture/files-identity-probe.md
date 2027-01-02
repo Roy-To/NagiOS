@@ -23,10 +23,19 @@ PID 1 gives every Files process. In each of four launches it:
 4. sends the accepted create again with one more field that names the caller:
    `app_id`, `user`, `profile` or `session`, one per launch.
 
-PID 1 must close the channel in step 4. Only then does the client end its
-window, and only then can the runner open Files again. A record of the next
-launch is therefore evidence that the channel was closed. A fifth launch
-creates `idprobe-finished`.
+The channel must end in step 4 without an answer. Only then does the client end
+its window, and only then can the runner open Files again. A record of the next
+launch is therefore evidence that the channel ended. A fifth launch creates
+`idprobe-finished`.
+
+An ended channel does not say why it ended. Three things narrow it down: step 3
+was answered on the same channel just before, no item from the forged request
+exists on Data, and the serial log must show one kernel start and no kernel
+panic or Rust panic in PID 1. They do not exclude that the Files owner thread
+returned for another reason at that moment, because PID 1 does not log why it
+ends a channel. So the receipt says "channel ended without an answer", not
+"rejected". That PID 1's decoder refuses the field is shown by the Host tests
+of the same wire code.
 
 `run_files_identity_probe.py` boots once, stops QEMU, and judges the names on
 the stopped Data image. The receipt has the source commit, bundle digests, the
@@ -46,8 +55,8 @@ check uses.
 
 | Item | Shown by this boot | Still open |
 |---|---|---|
-| M08.07 | The Files service takes the caller and Session from the channel PID 1 opened, not from the request | The same check for Notes, Calendar, Settings and Home |
-| M10.04 | A request body cannot name another caller on the Files channel | Other channels and the common IPC |
+| M08.07 | A request that names a caller or Session gets no answer and has no effect on the Files channel | The same check for Notes, Calendar, Settings and Home |
+| M10.04 | A request body that names another caller is not carried out on the Files channel | Other channels and the common IPC |
 | M08.01 | A Files process cannot name a location outside its own Profile's root | Reading with a second Profile present: the product creates only one |
 | M10.06 | Real service calls from an installed app, accepted and refused | Services other than Files |
 

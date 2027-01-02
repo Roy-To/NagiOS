@@ -39,14 +39,14 @@ class JudgeTests(unittest.TestCase):
         for end in ("forged", "answered", "after"):
             with self.subTest(end=end):
                 self.assertEqual(failed(PASSING | {f"idprobe-1-{end}"}), {
-                    "channel closed on a forged user",
+                    "channel ended without an answer after a forged user",
                     "the Files root holds only the probe records",
                 })
 
-    def test_a_missing_later_launch_is_not_a_closed_channel(self):
-        self.assertIn("channel closed on a forged session", failed(PASSING - {"idprobe-finished"}))
+    def test_a_missing_later_launch_is_not_an_ended_channel(self):
+        self.assertIn("channel ended without an answer after a forged session", failed(PASSING - {"idprobe-finished"}))
         stopped = failed({"idprobe-0-refused-1ff"})
-        self.assertIn("channel closed on a forged app_id", stopped)
+        self.assertIn("channel ended without an answer after a forged app_id", stopped)
         self.assertIn("refused: list an absolute path", stopped)
 
     def test_empty_duplicate_and_escaped_records_fail(self):
@@ -116,7 +116,9 @@ class LaunchTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    def run_once(self, names, *, clean=True, installed="e" * 64, fixed=()):
+    LOG = ("[    0.000000] Linux version 6.18.63-nagi (x86_64)", "nagi-init: started")
+
+    def run_once(self, names, *, clean=True, installed="e" * 64, fixed=(), log=LOG):
         with tempfile.TemporaryDirectory() as directory:
             bundle, scratch = Path(directory) / "bundle", Path(directory) / "scratch"
             bundle.mkdir()
@@ -128,6 +130,7 @@ class RunTests(unittest.TestCase):
                 "data-template.raw": hashlib.sha256(b"data").hexdigest()}}
             guest = mock.Mock()
             guest.stop.return_value = clean
+            guest.lines.return_value = list(log)
             guest.boot_media.return_value = ["system", "data"]
             with mock.patch.object(subject, "evidence", return_value=identity) as evidence, \
                  mock.patch.object(subject, "Guest", return_value=guest) as boot, \
@@ -153,6 +156,14 @@ class RunTests(unittest.TestCase):
         for options in ({"clean": False}, {"installed": "f" * 64}, {"fixed": ["inode 12"]}):
             with self.subTest(options=options), self.assertRaises((ValueError, subject.DataError)):
                 self.run_once(PASSING, **options)
+
+
+    def test_a_restart_or_crash_during_the_launches_gives_no_receipt(self):
+        for log in ((), self.LOG * 2,
+                    (*self.LOG, "Kernel panic - not syncing: Attempted to kill init!"),
+                    (*self.LOG, "thread 'nagi-files' panicked at src/owner.rs:1:1:")):
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "one PID 1"):
+                self.run_once(PASSING, log=log)
 
 
 class ImageModeTests(unittest.TestCase):
@@ -213,6 +224,14 @@ class ImageModeTests(unittest.TestCase):
                 bundle_evidence.evidence(bundle, source, files_identity_probe=recorded)
                 with self.assertRaisesRegex(ValueError, "identity probe runner"):
                     bundle_evidence.evidence(bundle, source, files_identity_probe=not recorded)
+            (bundle / "build.json").write_text(json.dumps(build))
+            bundle_evidence.evidence(bundle, source)
+            for malformed in (1, 0, "true", None, [], {}):
+                (bundle / "build.json").write_text(json.dumps(dict(build, files_identity_probe=malformed)))
+                for requested in (False, True):
+                    with (self.subTest(malformed=malformed, requested=requested),
+                          self.assertRaisesRegex(ValueError, "must be true or false")):
+                        bundle_evidence.evidence(bundle, source, files_identity_probe=requested)
 
 
 if __name__ == "__main__":

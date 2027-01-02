@@ -4,8 +4,8 @@
 The bundle comes from `build_main_image.py --files-identity-probe`. The probe
 runs as org.nagi.files with the product manifest, sandbox and owner channel,
 and sends requests that Files must not get away with. Each launch ends its own
-window only after PID 1 has closed the channel on a forged caller field, so a
-later launch is evidence of that closure. See
+window only after its channel has ended on a forged caller field, so a later
+launch is evidence of that ending, though not of PID 1's reason for it. See
 docs/architecture/files-identity-probe.md for what this does not cover.
 """
 
@@ -25,7 +25,7 @@ from pathlib import Path
 from main_image_data import DataError, read_data_tree
 from main_image_evidence import evidence
 from package_inventory_observation import read_installed_inventory
-from run_main_image_flow import Flow, FlowError, Guest
+from run_main_image_flow import FAILURE_MARKERS, Flow, FlowError, Guest
 
 SCOPE = "development_files_identity_probe"
 FILES_ID = "org.nagi.files"
@@ -79,12 +79,21 @@ def judge(inside: set[str], elsewhere: set[str]) -> dict[str, bool]:
         followed = launch + 1 in masks or (
             launch + 1 == len(FORGED_CALLER_FIELDS) and FINISHED in inside)
         leftovers = {f"{PREFIX}{launch}-{end}" for end in ("started", "forged", "answered", "after")}
-        checks[f"channel closed on a forged {field}"] = (
+        checks[f"channel ended without an answer after a forged {field}"] = (
             launch in masks and followed and not leftovers & inside)
     expected = {name for name in inside if RECORD.fullmatch(name)} | {FINISHED}
     checks["the Files root holds only the probe records"] = complete and inside == expected
     checks["no probe name outside the Files root"] = not elsewhere
     return checks
+
+
+def require_one_running_pid1(lines: list[str]) -> None:
+    """One kernel start means one PID 1. Its Files owner is a thread, so a crash
+    there would also end a channel; Rust reports it on the serial console."""
+    if (sum("Linux version " in line for line in lines) != 1
+            or any(marker in line for line in lines
+                   for marker in (*FAILURE_MARKERS, "panicked at "))):
+        raise ValueError("the launches were not all served by one PID 1 without a crash")
 
 
 def wait_for_name(data: Path, wanted, timeout: float) -> bool:
@@ -149,6 +158,7 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, receipt_tool
             raise
         if not guest.stop():
             raise ValueError("QEMU did not confirm a clean quit")
+        require_one_running_pid1(guest.lines())
         installed = read_installed_inventory(
             data, bundle / "system.raw", public_key, receipt_tool, expected_data_identity=before,
         )[FILES_ID]
