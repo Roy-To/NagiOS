@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for build_main_image.py (no Cargo or QEMU)."""
 
+import hashlib
 import json
 import re
 import subprocess
@@ -994,10 +995,17 @@ class ItemKeptTests(unittest.TestCase):
 class DataTests(unittest.TestCase):
     def test_note_records_keep_the_newest_revision_text(self):
         def record(revision, title, body, deleted="false"):
-            text = f"<!--nagi:block-id=c2e1ca0ae7385749-->\n{body}\n".encode()
-            return (b"\x00binary\x00---\nnagi-notes-version: 3\nobject-id: e074\n"
-                    + f'title: "{title}"\nrevision: {revision}\ndeleted: {deleted}\n'.encode()
-                    + f"body-byte-length: {len(text)}\n---\n".encode() + text)
+            note_body = f"<!--nagi:block-id=c2e1ca0ae7385749-->\n{body}\n".encode()
+            metadata = ("nagi-notes-version: 3\nobject-id: 000000000000e074\n"
+                        f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+                        f"revision: {revision}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
+                        f"deleted: {deleted}\nbody-byte-length: {len(note_body)}\n"
+                        f"body-sha256: {hashlib.sha256(note_body).hexdigest()}").encode()
+            document_sha = hashlib.sha256(
+                b"---\n" + metadata + b"\n---\n" + note_body
+            ).hexdigest()
+            return (b"\x00binary\x00---\n" + metadata + b"\ndocument-sha256: "
+                    + document_sha.encode() + b"\n---\n" + note_body)
         records = data.parse_notes(record(1, "draft", "first") + record(2, "kept", "second", "true"))
         self.assertEqual([note.title for _, note in records], ["draft", "kept"])
         self.assertEqual((records[1][1].body, records[1][1].deleted), ("second", True))

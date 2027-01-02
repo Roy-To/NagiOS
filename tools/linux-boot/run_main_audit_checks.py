@@ -24,13 +24,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from main_image_data import DataError, calendar_titles, profile_note_records
+from main_image_data import DataError, Note, calendar_titles, legacy_note_records, parse_notes
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE,
     Flow, FlowError, Guest, scrub_secret,
@@ -42,49 +41,72 @@ LOCALE_TAGS = {"en": b"en-US", "ja": b"ja-JP"}
 # Only these paths leave the Data disk; account records stay inside it.
 DATA_PATHS = ("profile-notes-v1", "profile-calendar-v1", "profile-files-v1",
               "accounts/system-locale.v1")
-REVISION_SPLIT = re.compile(rb"---\nnagi-notes-version: ")
 
 
 def newest_note_revision(store: bytes) -> bytes:
     """Return the newest revision record of a Notes object file.
 
-    Each saved revision starts with a front matter block that opens with
-    "---\\nnagi-notes-version: ". Records are appended, so the last one is the
-    newest; its revision number is checked too.
+    The shared reader uses the stored byte length, so front matter text inside
+    a note body cannot add fake revisions or change the selected record.
     """
-    parts = REVISION_SPLIT.split(store)
-    if len(parts) < 2:
+    try:
+        records = legacy_note_records(store)
+    except DataError as error:
+        raise FlowError(str(error)) from error
+    if not records:
         raise FlowError("no Notes revision record found on the Data disk")
-    numbers = [int(match) for match in re.findall(rb"\nrevision: (\d+)\n", store)]
+    numbers = [note.revision for _, note, _ in records]
     if not numbers or numbers != sorted(numbers):
         raise FlowError(f"Notes revisions are missing or out of order: {numbers}")
-    return parts[-1]
+    return records[-1][2]
+
+
+def latest_live_notes(root: Path) -> list[Note]:
+    """Select each note's newest revision across all files in its Profile."""
+    notes_root = root / "profile-notes-v1"
+    latest: dict[tuple[str, str], Note] = {}
+    for path in sorted(path for path in notes_root.rglob("*") if path.is_file()):
+        if path.name.startswith("."):
+            continue
+        store = path.read_bytes()
+        is_snapshot = store.startswith(b"NAGSNP01")
+        has_legacy_marker = b"nagi-notes-version: " in store
+        if not is_snapshot and not has_legacy_marker:
+            continue
+        try:
+            records = parse_notes(store)
+        except DataError as error:
+            raise FlowError(str(error)) from error
+        if has_legacy_marker and not is_snapshot and not records:
+            raise FlowError("no Notes revision record found on the Data disk")
+        if has_legacy_marker and not is_snapshot:
+            file_revisions: dict[str, int] = {}
+            for object_id, note in records:
+                previous_revision = file_revisions.get(object_id)
+                if previous_revision is not None and note.revision <= previous_revision:
+                    raise FlowError(
+                        "Notes revisions are duplicated or out of order within a legacy file"
+                    )
+                file_revisions[object_id] = note.revision
+        relative = path.relative_to(notes_root)
+        profile = relative.parts[0] if relative.parts else ""
+        for object_id, note in records:
+            identity = (profile, object_id.lower())
+            previous = latest.get(identity)
+            if previous is None or note.revision > previous.revision:
+                latest[identity] = note
+            elif note.revision == previous.revision and note != previous:
+                raise FlowError("conflicting Notes records have the same revision")
+    return [note for note in latest.values() if not note.deleted]
 
 
 def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
     """Look for the typed text in the files copied out of the Data disk."""
 
-    def files(name: str) -> list[Path]:
-        return sorted(path for path in (root / name).rglob("*") if path.is_file())
-
-    title = f'"{NOTE_TITLE}"'.encode()
-    note_title = note_body_edited = False
-    for path in files("profile-notes-v1"):
-        if path.name.startswith("."):
-            continue
-        store = path.read_bytes()
-        try:
-            notes = profile_note_records(store)
-        except DataError as error:
-            raise FlowError(str(error)) from error
-        if notes is not None:
-            note_title |= any(name == title for name, _ in notes)
-            note_body_edited |= any(name == title and EDITED_BODY.encode() in body
-                                    for name, body in notes)
-        elif b"nagi-notes-version: " in store:
-            newest = newest_note_revision(store)
-            note_title |= b"title: " + title in newest
-            note_body_edited |= EDITED_BODY.encode() in newest
+    live_notes = latest_live_notes(root)
+    note_title = any(note.title == NOTE_TITLE for note in live_notes)
+    note_body_edited = any(note.title == NOTE_TITLE and EDITED_BODY in note.body
+                           for note in live_notes)
     event_title = False
     for path in sorted(root.glob("profile-calendar-v1/*/objects/snapshot-*")):
         if not path.is_file():
