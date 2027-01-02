@@ -172,6 +172,8 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 **Current evidence.** Capability state PARTIAL; #163 and #242 cover limited dev owner/session/storage paths. [crates/nagi-identity-session](../crates/nagi-identity-session) · [crates/nagi-c1-session-runtime](../crates/nagi-c1-session-runtime) · [crates/nagi-capability](../crates/nagi-capability) · [crates/nagi-peer-authenticated-connection](../crates/nagi-peer-authenticated-connection)
 
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** Minagi 0.2 has one user and no way to create a second user. For `M08.01`, reads across different users' profiles are checked only in development boots, not in the release boot image. Host tests continue alongside as development checks. Isolation between profiles of the same user and `M08.05` are unchanged.
+
 **Linux acceptance work.** Real service requests bind principal and session; run two-profile, invalid/expired/revoked, attenuation, guest cleanup, AI/job denial and cross-app Linux enforcement tests.
 
 ## 0.2-M09 — OS Core and Public ABI Stabilization
@@ -215,6 +217,8 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 - `M11.06` language/notification/model representative settings use the common service.
 
 **Current evidence.** Settings L9 (#243) provides a bounded caller, with no common 0.2 service acceptance. [linux_task24_desktop_shell/settings.rs](../user/nagi-init/src/linux_task24_desktop_shell/settings.rs)
+
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M11.03`, isolation between different users is checked only in development boots, not in the release boot image, because 0.2 has one user. Host tests continue alongside as development checks. Isolation between profiles of the same user is unchanged.
 
 **Linux acceptance work.** Wire common typed scopes to language, notifications and model consumers. Test invalid and cross-profile writes, atomic recovery, versioned subscription and restart.
 
@@ -265,6 +269,8 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 **Current evidence.** Host notification store/tests present. [crates/nagi-notification-core](../crates/nagi-notification-core) · [tests/notification-core](../tests/notification-core)
 
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M14.03`, isolation between different users is checked only in development boots, not in the release boot image, because 0.2 has one user. Host tests continue alongside as development checks. Isolation between profiles of the same user is unchanged.
+
 **Linux acceptance work.** Prove durable publish/query/read/dismiss after restart in Linux, profile isolation, redact at storage/query/export and fresh authorization on actions. Connect quiet policy and real UI.
 
 ## 0.2-M15 — Update / Installation Runtime
@@ -281,6 +287,16 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 - `M15.08` package provenance can be reported.
 
 **Current evidence.** Installer and recovery contracts exist. Legacy installer/update tests and development Data recovery cover only their own scopes. [tools/nagi-installer](../tools/nagi-installer) · [user/nagi-init-package-provider](../user/nagi-init-package-provider) · [crates/nagi-persistence-contract](../crates/nagi-persistence-contract) · [crates/nagi-system-service-recovery-contract](../crates/nagi-system-service-recovery-contract)
+
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** Installing, updating and removing external apps moves to 0.3. The 0.2 product has only built-in apps, which are updated together with the OS. The external-app parts below are outside the 0.2 scope; the rest of each item stays:
+
+- `M15.02`: installing and launching an external app in the product is outside 0.2. A built-in app serves as the reference package.
+- `M15.03`: recovering an interrupted external app install or update is outside 0.2. Interrupted handling of built-in apps and of OS updates stays.
+- `M15.04`: rolling back an external app update is outside 0.2. System A/B rollback stays.
+- `M15.06`: user data surviving an external app update is outside 0.2. User data surviving an OS update, which also updates the built-in apps, stays.
+- `M15.07`: inventory after installing, updating or removing an external app is outside 0.2. The built-in app inventory matching durable state after an OS update stays.
+
+`M15.01`, `M15.05` and `M15.08` are unchanged.
 
 **Linux acceptance work.** Keep old host tests; install/launch real reference package, inject interruption and failed switch, verify inventory/provenance, safe paths and Data preservation. Treat system A/B and app package rollback as separate contracts.
 
@@ -366,13 +382,15 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 [Source §32 M21](https://github.com/Roy-To/NagiOS/blob/1999e58b31c7c93817a420cfc5f8dc40f75fecec/docs/Nagi_OS_0.2_Codex_Implementation_Spec.md#L1868). Lane H. Dependencies: M08–M10; M12; M17–M20 (deeper SDK levels).
 
 - `M21.01` out-of-tree sample builds using published SDK only;
-- `M21.02` package validates/installs/launches;
-- `M21.03` sample app receives only declared authority;
+- `M21.02` package validates/installs/launches — outside the 0.2 scope ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md));
+- `M21.03` sample app receives only declared authority — outside the 0.2 scope ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md));
 - `M21.04` SDK API versions are explicit;
 - `M21.05` generated bindings roundtrip contract fixtures;
 - `M21.06` sample can opt into Level 0 then deeper integration without private first-party APIs.
 
 **Current evidence.** Existing SDK contract foundation PASS; #246 host-only and dedicated CI red. [sdk/rust](../sdk/rust) · [sdk/c](../sdk/c) · [tools/nagi-idl](../tools/nagi-idl) · [app-sdk-contract/state.json](../.dev/workstreams/app-sdk-contract/state.json)
+
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** The 0.2 product has no path to install external apps, so `M21.02` and `M21.03` are outside the 0.2 scope. Their SDK tests continue as development checks on Host and in development boots. Authority of built-in apps stays under `M22.05`. `M21.01`, `M21.04`, `M21.05` and `M21.06` are unchanged.
 
 **Linux acceptance work.** Retain Rust SDK/C ABI and levels 0–3. Generate and roundtrip bindings; from a clean external tree validate/install/launch on Linux with declared rights only and versioned opt-in to deeper APIs.
 
@@ -454,6 +472,8 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 - `M26.07` result actions use typed platform Actions.
 
 **Current evidence.** 0.1 launcher and host registry/provider foundations cover limited paths. [user/nagi-home-search](../user/nagi-home-search) · [src/linux_task24_desktop_shell.rs](../user/nagi-init/src/linux_task24_desktop_shell.rs)
+
+**0.2 scope decision ([DEC-134](product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)).** For `M26.01`, list changes caused by installing external apps are outside 0.2; listing the built-in apps from the real registry with correct launch state stays. For `M26.04`, another user's private results are checked only in development boots, and checking them in the release boot image is outside 0.2 because 0.2 has one user. Filtering other unauthorized private results, including those of another profile of the same user, stays.
 
 **Linux acceptance work.** Prove real app availability/install/launch state and lexical/permission-filtered queries with AI off, stale/cancel rejection and typed actions in Linux UI.
 

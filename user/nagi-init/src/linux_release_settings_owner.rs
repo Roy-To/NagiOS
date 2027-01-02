@@ -85,9 +85,11 @@ pub(super) fn start(
         },
         channel,
         move |owner, socket, stopped| {
-            if let Ok(child_fd) = child.as_raw_fd() {
-                let _ = serve(owner, socket, child_fd, stopped);
-            }
+            super::serve_app_saves(|| {
+                if let Ok(child_fd) = child.as_raw_fd() {
+                    let _ = serve(owner, socket, child_fd, stopped);
+                }
+            });
         },
     )
     .map(|broker| (broker, requests))

@@ -10,6 +10,7 @@ from test_prepare import synthetic_static_elf
 from task24_release_gate import (
     EXPECTED_MARKERS,
     DEVELOPMENT_LOGIN_MARKERS,
+    DEVELOPMENT_LOCAL_AI_MARKERS,
     validate_login_markers,
     EXPECTED_MARKER_COUNT,
     GateError,
@@ -358,6 +359,19 @@ class DevelopmentLoginMarkerTests(unittest.TestCase):
         ):
             with self.subTest(marker=marker):
                 data = b"\0" + marker.encode("ascii") + b"\0"
+                with self.assertRaisesRegex(GateError, marker):
+                    validate_login_markers(data, "release")
+                self.assertEqual(validate_login_markers(data, "debug"),
+                                 dict.fromkeys(DEVELOPMENT_LOGIN_MARKERS, 0))
+
+    def test_local_ai_development_marker_fails_the_release_gate(self):
+        marker = DEVELOPMENT_LOCAL_AI_MARKERS[0]
+        for emitted_marker in (
+            "NAGI_DEV_LOCAL_AI owner=accepted home_launch=2 attempt=1",
+            "NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE reason=missing",
+        ):
+            with self.subTest(emitted_marker=emitted_marker):
+                data = b"\0" + emitted_marker.encode("ascii") + b"\0"
                 with self.assertRaisesRegex(GateError, marker):
                     validate_login_markers(data, "release")
                 self.assertEqual(validate_login_markers(data, "debug"),

@@ -38,7 +38,9 @@ pub(super) fn start(
         },
         channel,
         move |owner, socket, stopped| {
-            let _ = serve(owner, socket, &child, stopped);
+            super::serve_app_saves(|| {
+                let _ = serve(owner, socket, &child, stopped);
+            });
         },
     )
 }

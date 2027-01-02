@@ -24,9 +24,10 @@ Scenarios:
              once a saved note is on screen; the next boot must unlock and
              keep what was saved before. Whether the first cut came before
              or after the item reached Data is recorded in the steps.
-  data-full  Data is filled from outside to just above ext4's reserved
-             blocks, then the user's own saves take it below that line and
-             the last blocks are used up from outside; each start must reach
+  data-full  Data is filled from outside up to the blocks that app saves may
+             not use, then the user tries to save; a save must be refused and
+             ext4's reserved blocks must be left for the next start. Then the last blocks are
+             used up from outside; each start must reach
              the Desktop, nothing saved before may be lost, and saving must
              work again once space is freed. (The start at 0 free blocks
              does not reach the Desktop today: #1119. It must then show the
@@ -37,6 +38,11 @@ Scenarios:
              the earlier note and item must stay on Data. (The start with
              Data full does not reach the Desktop today: #1119. It must then
              show the Data full screen.)
+  data-full-delete
+             Data is filled from outside; the next start must reach the
+             Desktop, where the user deletes a large item for good in Files
+             and saves a new one. The start after that must work and save
+             too. Nothing is freed from outside.
   fast-typing
              with 11 notes saved, a note title and body, an event title and a
              Files name are typed at about 14 keys a second, then, after a
@@ -81,6 +87,15 @@ from run_qemu_child import qmp_command
 LOGIN_DENIED = "nagi-init: release Login authentication denied"
 # PID 1 logs this only after the screen with the reason was drawn.
 DATA_FULL_SHOWN = "nagi-init: startup stop shown reason=data_full"
+# PID 1 writes this only when creating a Files item failed because the storage
+# was full. Other failures do not write it.
+SAVE_REFUSED_FULL = re.compile(
+    r"nagi-init: Files found no room for a new item; Data has (\d+) blocks left for app saves\s*$")
+# PID 1 reports only fewer blocks than this (LEAST_FOR_A_SAVE).
+LEAST_FOR_A_SAVE = 16
+# Adding an item from outside may also use a block for the folder or the file's
+# block map, so filling can end a little below the limit.
+FILL_TOLERANCE = 16
 
 
 def guard_guest_input(
@@ -1393,6 +1408,13 @@ def reserved_blocks(image: Path) -> int:
     return int(re.search(r"^Reserved block count:\s+(\d+)", header, re.M).group(1))
 
 
+def ext4_internal_reserve(image: Path) -> int:
+    """Blocks the kernel refuses even to root: 2%, at most 4096."""
+    header = subprocess.run(["dumpe2fs", "-h", str(image)], capture_output=True, text=True,
+                            check=True).stdout
+    return min(int(re.search(r"^Block count:\s+(\d+)", header, re.M).group(1)) // 50, 4096)
+
+
 def sign_out(s: Scenario, guest: Guest, tabs: int, name: str) -> None:
     guest.keys(*["tab"] * tabs)
     guest.pause()
@@ -1405,9 +1427,17 @@ def says_data_is_full(guest: Guest) -> bool:
     return any(line.endswith(DATA_FULL_SHOWN) for line in guest.lines())
 
 
+def blocks_left_at_refused_save(guest: Guest) -> int | None:
+    """What PID 1 reported for a new Files item that Data had no room for."""
+    for line in guest.lines():
+        if found := SAVE_REFUSED_FULL.search(line):
+            return int(found[1])
+    return None
+
+
 def data_full(s: Scenario) -> dict[str, bool]:
-    """Data is filled from outside to just above ext4's reserved blocks, then the
-    user saves a note and a few Files items, which takes it below that line."""
+    """Data is filled from outside up to the blocks that app saves may not use,
+    then the user tries to save a note and a few Files items."""
     checks: dict[str, bool] = {}
     repaired: list[str] = []
     guest = s.boot()
@@ -1433,13 +1463,19 @@ def data_full(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
     reserved = reserved_blocks(s.data)
-    fillers, fixed = fill_data(s.data, keep_free=reserved + 2)
+    limit = reserved + ext4_internal_reserve(s.data)
+    fillers, fixed = fill_data(s.data, keep_free=limit)
     repaired += fixed
+    filled_to = free_blocks(s.data)
     s.info["Data blocks reserved by ext4"] = reserved
-    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.info["Data free blocks at the limit of app saves"] = limit
+    s.info["Data free blocks after filling"] = filled_to
+    checks["Data was filled just to the limit of app saves"] = (
+        limit - FILL_TOLERANCE <= filled_to <= limit)
     s.steps.append({"step": f"Data filled from outside with {len(fillers)} large Files items",
                     "screen": None})
 
+    left_at_refusal = None
     guest = s.boot()
     try:
         started = s.try_start(guest, "unlock-almost-full", "with Data almost full")
@@ -1459,6 +1495,7 @@ def data_full(s: Scenario) -> dict[str, bool]:
                 guest.type(f"full-item-{number}")
                 guest.keys("ret")
                 s.shot(guest, f"files-save-full-{number}", f"Files item {number} with Data full")
+            left_at_refusal = blocks_left_at_refused_save(guest)
             guest.keys("esc")
             guest.pause()
             sign_out(s, guest, 2, "signed-out-full")
@@ -1470,8 +1507,16 @@ def data_full(s: Scenario) -> dict[str, bool]:
     s.info["Data free blocks after saving while full"] = used_up
     saved_files = {name for name in full.files if name.startswith("full-item-")}
     s.info["Files items saved while full"] = sorted(saved_files)
-    # The next start is only a test of a full Data if the saves crossed the line.
-    checks["the user's saves went below the reserved blocks"] = used_up < reserved
+    # Before the start reserve, saves could use these blocks too, and the next
+    # start then had none (#1119).
+    checks["the user's saves leave the reserved blocks"] = used_up >= reserved
+    # That proves nothing unless a save was turned away at the limit. An absent
+    # item alone could also mean that the input never became a request, or that
+    # the request failed for another reason.
+    s.info["blocks left for app saves at a refused save"] = left_at_refusal
+    checks["a save request was refused at the limit"] = (
+        left_at_refusal is not None and left_at_refusal < LEAST_FOR_A_SAVE
+        and any(f"full-item-{number}" not in saved_files for number in range(1, 5)))
 
     guest = s.boot()
     try:
@@ -1532,6 +1577,115 @@ def data_full(s: Scenario) -> dict[str, bool]:
     again = last.note("after cleanup")
     checks["saving works again after space is freed"] = (
         again is not None and again.body == "saved again")
+    s.info["e2fsck repairs"] = repaired
+    checks["no file system damage"] = not repaired
+    return checks
+
+
+def data_full_delete(s: Scenario) -> dict[str, bool]:
+    """With no free block left, the user makes room inside Minagi."""
+    checks: dict[str, bool] = {}
+    glyphs = desktop_ascii_glyphs()
+    target = "large-archive-01"  # the first item fill_data adds, and the largest
+
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved in the first session")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        next_app(guest)  # Files, whose folder must exist before it is filled
+        s.shot(guest, "files", "Files opened")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 2, "signed-out")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    fillers, repaired = fill_data(s.data)
+    s.verify_data_identity()
+    if free_blocks(s.data) != 0:
+        raise DataError("Data did not reach zero free blocks")
+    if not fillers or not fillers[0].endswith(f"/{target}"):
+        raise DataError("the large Files item has an unexpected name")
+    s.steps.append({"step": "Data filled from outside", "screen": None})
+
+    guest = s.boot()
+    try:
+        started = s.try_start(guest, "unlock-full", "with Data full")
+        checks["starts with Data full"] = started
+        checks["starts or says that Data is full"] = started or says_data_is_full(guest)
+        if started:
+            guest.keys("ret")  # Notes
+            guest.pause()
+            guest.keys("esc")
+            guest.pause()
+            guest.keys("tab")
+            guest.pause()
+            next_app(guest)  # Files
+            guest.keys("home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, "trashed", "large item moved to the trash")
+            guest.keys("t")
+            s.shot(guest, "trash", "Files trash opened")
+            guest.keys("home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, "confirm", "permanent deletion confirmation")
+            if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=False):
+                raise FlowError("expected the large item on the trusted confirmation")
+            guest.keys("tab")
+            s.shot(guest, "confirm-focused", "permanent deletion approval focused")
+            if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=True):
+                raise FlowError("expected approval focus for the large item")
+            guest.keys("ret")
+            s.shot(guest, "deleted", "returned to Files after the deletion")
+            guest.keys("t")
+            guest.pause()
+            guest.keys("n")
+            guest.pause()
+            guest.type("after-delete")
+            guest.keys("ret")
+            s.shot(guest, "saved", "item saved after the deletion")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    if started:
+        view = read_data(s.data)
+        repaired += view.repairs
+        checks["the large item is gone"] = (
+            target not in view.files and not view.trash)
+        checks["saving works after the deletion"] = "after-delete" in view.files
+
+        guest = s.boot()
+        try:
+            again = s.try_start(guest, "unlock-again", "after the deletion")
+            checks["starts again after the deletion"] = again
+            if again:
+                guest.keys("ret")
+                s.note(guest, "after cleanup", "saved again")
+                s.shot(guest, "notes-saved-again", "note saved after the next start")
+        finally:
+            guest.stop()
+        s.verify_data_identity()
+        view = read_data(s.data)
+        repaired += view.repairs
+        checks["saving works after the next start"] = any(
+            note.title == "after cleanup" and note.body == "saved again" and not note.deleted
+            for note in view.notes.values())
+        checks["the item saved after the deletion stays saved"] = "after-delete" in view.files
+    else:
+        view = read_data(s.data)
+        repaired += view.repairs
+    kept = view.note("kept note")
+    checks["earlier note still on Data"] = (
+        kept is not None and kept.body == "kept body" and not kept.deleted)
     s.info["e2fsck repairs"] = repaired
     checks["no file system damage"] = not repaired
     return checks
@@ -2564,7 +2718,8 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "files-search-consent": files_search_consent,
     "files-search-consent-reboot": files_search_consent_reboot,
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
-    "data-full-start": data_full_start, "fast-typing": fast_typing,
+    "data-full-start": data_full_start, "data-full-delete": data_full_delete,
+    "fast-typing": fast_typing,
     "notes-activity": notes_activity,
     "notes-activity-reboot": notes_activity_reboot,
 }

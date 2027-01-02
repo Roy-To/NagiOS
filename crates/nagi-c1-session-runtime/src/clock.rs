@@ -12,6 +12,8 @@ struct ClockState {
     last_wall: u64,
     last_returned: u64,
     failed: bool,
+    #[cfg(test)]
+    fixed_time_for_test: Option<u64>,
 }
 
 impl LinuxIdentityClock {
@@ -26,6 +28,8 @@ impl LinuxIdentityClock {
             last_wall: wall,
             last_returned: wall,
             failed: false,
+            #[cfg(test)]
+            fixed_time_for_test: None,
         }))))
     }
 
@@ -41,6 +45,17 @@ impl LinuxIdentityClock {
     #[cfg(test)]
     fn observe_wall(&self, wall: Option<u64>) -> Result<UnixMillis, ClockFailure> {
         self.sample(|| wall)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_time_for_test(&self, time: UnixMillis) -> Result<(), ClockFailure> {
+        let mut state = self.0.lock().map_err(|_| ClockFailure::Unavailable)?;
+        if time.get() < state.last_returned {
+            return Err(ClockFailure::Unavailable);
+        }
+        state.fixed_time_for_test = Some(time.get());
+        state.last_returned = time.get();
+        Ok(())
     }
 }
 
@@ -96,6 +111,11 @@ fn sample_locked(
         return Err(ClockFailure::Unavailable);
     }
     state.last_wall = wall;
+    #[cfg(test)]
+    if let Some(fixed) = state.fixed_time_for_test {
+        state.last_returned = fixed;
+        return Ok(UnixMillis::new(fixed));
+    }
     state.last_returned = wall.max(monotonic).max(state.last_returned);
     Ok(UnixMillis::new(state.last_returned))
 }
@@ -140,6 +160,7 @@ mod tests {
             last_wall: 1,
             last_returned: 1,
             failed: false,
+            fixed_time_for_test: None,
         };
         assert_eq!(
             sample_locked(&mut state, || Some(1)),

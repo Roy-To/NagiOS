@@ -23,6 +23,7 @@ use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_profile_volume_notes_owner::FilesRootScope;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
+use super::super::linux_data_start_reserve::{DeletionAccess, RefusedSaves};
 use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
@@ -218,16 +219,18 @@ pub(super) fn start(
     #[cfg(feature = "linux-home-app")] home_selection: Option<HomeSelection>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
-        let _ = serve(
-            root,
-            channel,
-            &child,
-            stopped,
-            &consent,
-            &delete_prompts,
-            #[cfg(feature = "linux-home-app")]
-            home_selection,
-        );
+        super::serve_app_saves(|| {
+            let _ = serve(
+                root,
+                channel,
+                &child,
+                stopped,
+                &consent,
+                &delete_prompts,
+                #[cfg(feature = "linux-home-app")]
+                home_selection,
+            );
+        });
     })
 }
 
@@ -259,7 +262,10 @@ fn serve(
         }
         child_is_live(child)
     };
+    let mut deletion = DeletionAccess::new();
+    let mut refused_saves = RefusedSaves::new();
     loop {
+        deletion.check_limited()?;
         check_child()?;
         session
             .as_app_session()
@@ -293,6 +299,7 @@ fn serve(
             Ok(())
         };
         let mut searchable_query = false;
+        let mut create_found_no_room = false;
         #[cfg(feature = "linux-home-app")]
         let selection = home_selection.take();
         let reply = wire::complete_request(request, check_child, |request| match request {
@@ -346,33 +353,35 @@ fn serve(
                     .map_err(|_| revoked())
                 };
                 let mut admission = crate::supervisor::FilesDeleteAdmission::new(consent.record);
-                let reply = confirm_delete(
-                    &mut service,
-                    &authorizer,
-                    &trash_id,
-                    delete_prompts,
-                    || {
-                        check_live()?;
-                        session
-                            .as_app_session()
-                            .with_live_session_effect(|| ())
-                            .map_err(|_| revoked())
-                    },
-                    // The provider invokes this inside the C1 scope, just
-                    // before its first unlink. Supervisor serializes admission
-                    // with launch retirement, without holding its lock for I/O.
-                    |deadline| {
-                        admission
-                            .start(|| {
-                                if Instant::now() >= deadline {
-                                    return Err(io::ErrorKind::TimedOut.into());
-                                }
-                                check_child()?;
-                                channel_is_live(channel)
-                            })
-                            .map_err(|_| revoked())
-                    },
-                );
+                let reply = deletion.with(|| {
+                    confirm_delete(
+                        &mut service,
+                        &authorizer,
+                        &trash_id,
+                        delete_prompts,
+                        || {
+                            check_live()?;
+                            session
+                                .as_app_session()
+                                .with_live_session_effect(|| ())
+                                .map_err(|_| revoked())
+                        },
+                        // The provider invokes this inside the C1 scope, just
+                        // before its first unlink. Supervisor serializes admission
+                        // with launch retirement, without holding its lock for I/O.
+                        |deadline| {
+                            admission
+                                .start(|| {
+                                    if Instant::now() >= deadline {
+                                        return Err(io::ErrorKind::TimedOut.into());
+                                    }
+                                    check_child()?;
+                                    channel_is_live(channel)
+                                })
+                                .map_err(|_| revoked())
+                        },
+                    )
+                });
                 match reply {
                     Reply::PermanentlyDeleted | Reply::ReconciliationRequired => {
                         admission.finish(reply).unwrap_or(Reply::Rejected)
@@ -387,14 +396,30 @@ fn serve(
                     .map(|item| (&item.location, item.id));
                 #[cfg(not(feature = "linux-home-app"))]
                 let directory_identity = None;
-                wire::dispatch_with_directory_identity(
-                    &mut service,
-                    operation,
-                    directory_identity,
-                    &mut check_listing,
-                )
+                let trash = matches!(operation, Request::Trash { .. });
+                let dispatch = || {
+                    wire::dispatch_observing_full_storage(
+                        &mut service,
+                        operation,
+                        directory_identity,
+                        &mut check_listing,
+                        &mut || create_found_no_room = true,
+                    )
+                };
+                if trash {
+                    deletion.with(dispatch)
+                } else {
+                    dispatch()
+                }
             }
         })?;
+        if create_found_no_room {
+            if let Some(blocks) = refused_saves.without_room() {
+                super::super::log_pid1_stderr(format_args!(
+                    "nagi-init: Files found no room for a new item; Data has {blocks} blocks left for app saves"
+                ));
+            }
+        }
         index_refresh.note_mutation(&reply);
         let search_results = matches!(&reply, Reply::SearchResults { .. });
         let encoded = wire::encode_message(&reply, wire::MAX_REPLY);
