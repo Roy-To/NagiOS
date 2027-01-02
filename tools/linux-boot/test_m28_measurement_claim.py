@@ -47,14 +47,29 @@ class MeasurementClaimTests(TestCase):
             self.assertTrue(claim_once("https://api.github.com", "Roy-To/NagiOS",
                                        "b" * 40, 123, "token", "https://run/7"))
         self.assertEqual(request.call_count, 2)
-        self.assertEqual(request.call_args.args[:3], ("https://api.github.com", "token", "POST"))
-        self.assertEqual(request.call_args.args[3], "repos/Roy-To/NagiOS/commits/" + "b" * 40 + "/statuses")
+        self.assertEqual(request.call_args_list[0].args[:4], (
+            "https://api.github.com", "token", "GET",
+            "repos/Roy-To/NagiOS/commits/" + "b" * 40 + "/statuses?per_page=100&page=1",
+        ))
+        self.assertEqual(request.call_args_list[1].args[:3], (
+            "https://api.github.com", "token", "POST",
+        ))
+        self.assertEqual(request.call_args_list[1].args[3], "repos/Roy-To/NagiOS/statuses/" + "b" * 40)
         self.assertEqual(request.call_args.args[4], {
             "state": "pending",
             "context": context,
             "description": "The approved M28 measurement pair has been claimed for this PR head",
             "target_url": "https://run/7",
         })
+
+    def test_status_creation_failure_does_not_claim_measurement_pair(self):
+        with patch(
+            "m28_measurement_claim.request_json",
+            side_effect=[[], RuntimeError("create failed")],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "create failed"):
+                claim_once("https://api.github.com", "Roy-To/NagiOS", "f" * 40,
+                           123, "token", "https://run/8")
 
     def test_claim_fails_closed_on_invalid_head_and_repository(self):
         with self.assertRaisesRegex(ValueError, "full lowercase"):
@@ -72,7 +87,7 @@ class MeasurementClaimTests(TestCase):
                         123, "token", "cancelled")
         self.assertEqual(request.call_count, 2)
         self.assertEqual(request.call_args_list[0].args[2:], (
-            "POST", "repos/Roy-To/NagiOS/commits/" + "d" * 40 + "/statuses",
+            "POST", "repos/Roy-To/NagiOS/statuses/" + "d" * 40,
             {"state": "success", "context": status_context(123),
              "description": "The approved M28 measurement pair completed"},
         ))

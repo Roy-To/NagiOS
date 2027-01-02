@@ -59,12 +59,13 @@ def claim_once(api_url: str, repository: str, sha: str, pull_request: int,
     if owner in {".", ".."} or name in {".", ".."}:
         raise ValueError("repository must be owner/name")
     context = status_context(pull_request)
-    endpoint = f"repos/{repository}/commits/{sha}/statuses"
+    list_endpoint = f"repos/{repository}/commits/{sha}/statuses"
+    create_endpoint = f"repos/{repository}/statuses/{sha}"
 
     page = 1
     while True:
         query = urlencode({"per_page": 100, "page": page})
-        statuses = request_json(api_url, token, "GET", f"{endpoint}?{query}")
+        statuses = request_json(api_url, token, "GET", f"{list_endpoint}?{query}")
         if not isinstance(statuses, list):
             raise RuntimeError("GitHub status API returned an invalid response")
         if has_claim(statuses, context):
@@ -73,7 +74,7 @@ def claim_once(api_url: str, repository: str, sha: str, pull_request: int,
             break
         page += 1
 
-    request_json(api_url, token, "POST", endpoint, {
+    request_json(api_url, token, "POST", create_endpoint, {
         "state": "pending",
         "context": context,
         "description": "The approved M28 measurement pair has been claimed for this PR head",
@@ -92,7 +93,7 @@ def finish_once(api_url: str, repository: str, sha: str, pull_request: int,
     if owner in {".", ".."} or name in {".", ".."}:
         raise ValueError("repository must be owner/name")
     state = "success" if workflow_outcome == "success" else "error"
-    request_json(api_url, token, "POST", f"repos/{repository}/commits/{sha}/statuses", {
+    request_json(api_url, token, "POST", f"repos/{repository}/statuses/{sha}", {
         "state": state,
         "context": status_context(pull_request),
         "description": "The approved M28 measurement pair completed" if state == "success"
