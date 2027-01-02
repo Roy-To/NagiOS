@@ -42,6 +42,21 @@ impl LinuxIdentityClock {
     fn observe_wall(&self, wall: Option<u64>) -> Result<UnixMillis, ClockFailure> {
         self.sample(|| wall)
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_monotonic_floor_for_test(
+        &self,
+        floor: UnixMillis,
+    ) -> Result<(), ClockFailure> {
+        let mut state = self.0.lock().map_err(|_| ClockFailure::Unavailable)?;
+        if floor.get() < state.last_returned {
+            return Err(ClockFailure::Unavailable);
+        }
+        state.base = floor.get();
+        state.started = Instant::now();
+        state.last_returned = floor.get();
+        Ok(())
+    }
 }
 
 impl Clock for LinuxIdentityClock {

@@ -53,6 +53,7 @@ jobs:
             service::durable_store_failure_tests::previous_launch_terminal_receipt_ends_unattached_initial_session_on_boot
             service::durable_store_failure_tests::issuer_shutdown_drains_multiple_live_effects_before_durable_recovery
             runtime_durable_auth_tests::restart_ends_the_saved_session_and_reauthentication_persists_user_profile_without_id_reuse
+            runtime_durable_auth_tests::durable_runtime_rejects_a_guarded_effect_at_session_expiry
           )
           log="$RUNNER_TEMP/c1-linux-exact.log"
           for selector in "${c1_tests[@]}"; do

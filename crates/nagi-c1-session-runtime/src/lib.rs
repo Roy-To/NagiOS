@@ -158,6 +158,13 @@ where
         &self.recovery
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_clock_floor_for_test(&self, floor: UnixMillis) -> Result<(), RuntimeError> {
+        self.clock
+            .set_monotonic_floor_for_test(floor)
+            .map_err(|_| RuntimeError::ClockUnavailable)
+    }
+
     pub fn snapshot(&self) -> &nagi_identity_session::IdentitySnapshot {
         self.service.snapshot()
     }

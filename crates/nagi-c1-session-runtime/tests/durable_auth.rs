@@ -14,8 +14,9 @@ use nagi_identity_session::{
     AuthenticatedSystemServicePrincipal, AuthorizationFailure, AuthorizationRequest,
     CallerContextId, GuestCleanupFailure, GuestProfileCleaner, IdentityAction, IdentityAuthorizer,
     IdentityError, IdentityService, LinuxIdentitySnapshotStore, LiveStatus, LocalUserMetadata,
-    NoopIdentityEventSink, PrincipalId, ProfileId, ProfileMetadata, RecoverySource, SessionId,
-    SessionKind, SessionLifecycle, TrustedCallerContext, UnixMillis, UserId,
+    NoopIdentityEventSink, PrincipalId, ProfileId, ProfileMetadata, RecoverySource,
+    ResolutionError, SessionId, SessionKind, SessionLifecycle, TrustedCallerContext, UnixMillis,
+    UserId,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -443,6 +444,56 @@ fn restart_ends_the_saved_session_and_reauthentication_persists_user_profile_wit
     assert_eq!(
         current_handle.with_live_session_effect(|| "second session"),
         Ok("second session")
+    );
+}
+
+#[test]
+fn durable_runtime_rejects_a_guarded_effect_at_session_expiry() {
+    let directory = TestDirectory::new();
+    let service_caller = TestServiceCaller::new();
+    let caller = TestInteractiveCaller::new();
+    let (user_id, profile_id) = prepare_persistent_user(&directory, &service_caller, &caller);
+    let mut runtime = runtime(
+        &directory,
+        &service_caller,
+        &caller,
+        test_account(),
+        user_id,
+        profile_id,
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let expires_at = UnixMillis::new(now + 60_000);
+    let session_id = runtime
+        .authenticate_and_login(
+            &caller,
+            b"owner",
+            b"test",
+            expires_at,
+            &nagi_identity_session::IdempotencyKey::new("runtime-expiry").unwrap(),
+        )
+        .unwrap();
+    let context = runtime.interactive_session(&caller).unwrap();
+    let lease = context.revalidation_handle().unwrap();
+    assert_eq!(lease.session_id(), &session_id);
+    let mut effect_calls = 0;
+    assert_eq!(lease.with_live_session_effect(|| effect_calls += 1), Ok(()));
+    assert_eq!(effect_calls, 1);
+
+    runtime.set_clock_floor_for_test(expires_at).unwrap();
+    assert_eq!(
+        runtime.revalidate(&context),
+        Err(RuntimeError::Resolution(ResolutionError::Expired))
+    );
+    assert_eq!(
+        lease.with_live_session_effect(|| effect_calls += 1),
+        Err(ResolutionError::Expired)
+    );
+    assert_eq!(
+        effect_calls, 1,
+        "expired Session admitted a protected effect"
     );
 }
 
