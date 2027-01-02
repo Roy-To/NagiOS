@@ -23,9 +23,9 @@ use crate::{
 
 use super::{
     decode_kind, encode_kind, hex_decode, hex_encode, is_internal_component, map_destination_error,
-    map_io_error, next_trash_id, report_trash_recovery, restore_readback, system_time_seconds,
-    valid_trash_name, StoredTrash, INDEX_FILE, INTERNAL_DIR, MAX_METADATA_INDEX_BYTES,
-    TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
+    map_io_error, next_trash_id, report_trash_recovery, restore_readback, same_inode,
+    system_time_seconds, tags_on_device, valid_trash_name, StoredTrash, INDEX_FILE, INTERNAL_DIR,
+    MAX_METADATA_INDEX_BYTES, TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
 };
 
 /// Owner scope that carries the actual C1 lease handle bound to that root.
@@ -576,6 +576,82 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
                 contents.as_bytes(),
             )
             .map_err(map_io_error)
+    }
+
+    /// The tagged resources that deleting `path` would remove for good. Their
+    /// IDs come from inodes, which the filesystem gives to new files after a
+    /// deletion. A file that also has a link outside the tree outlives it and
+    /// is left out.
+    fn tagged_only_in_tree(
+        &self,
+        tags: &BTreeMap<ResourceId, Vec<String>>,
+        path: &Path,
+    ) -> std::io::Result<BTreeSet<ResourceId>> {
+        if tags.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let metadata = match self.root.metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let saved: BTreeSet<_> = tags.keys().map(|id| id.0 as u64).collect();
+        // The links of each tagged inode that are not in the tree.
+        let mut links_left = BTreeMap::new();
+        let mut visit = |path: &Path, metadata: FilesRootMetadata| -> std::io::Result<()> {
+            if saved.contains(&metadata.inode) {
+                let links = match links_left.get(&metadata.inode) {
+                    Some(links) => *links,
+                    None => self.link_count(path, metadata)?,
+                };
+                links_left.insert(metadata.inode, links.saturating_sub(1));
+            }
+            Ok(())
+        };
+        visit(path, metadata)?;
+        let mut directories = Vec::new();
+        if metadata.kind == FilesRootEntryKind::Directory {
+            directories.push(path.to_path_buf());
+        }
+        while let Some(directory) = directories.pop() {
+            self.root.visit_directory(&directory, |entry| {
+                let path = directory.join(&entry.name);
+                visit(&path, entry.metadata)?;
+                if entry.metadata.kind == FilesRootEntryKind::Directory {
+                    directories.push(path);
+                }
+                Ok(())
+            })?;
+        }
+        // Linux may have renumbered the device since the item was trashed, and
+        // rows of earlier boots that disagree keep their own device numbers.
+        Ok(tags
+            .keys()
+            .filter(|tagged| links_left.get(&(tagged.0 as u64)) == Some(&0))
+            .copied()
+            .collect())
+    }
+
+    /// The number of names of the entry observed at `path`.
+    fn link_count(&self, path: &Path, observed: FilesRootMetadata) -> std::io::Result<u64> {
+        // A directory has one name; its count covers its children.
+        if observed.kind == FilesRootEntryKind::Directory {
+            return Ok(1);
+        }
+        // O_PATH needs no permission on the file and has no effect on it.
+        let flags = OFlags::PATH | OFlags::NOFOLLOW;
+        self.root
+            .with_open_file(path, flags, Mode::empty(), |file| {
+                use std::os::unix::fs::MetadataExt;
+
+                let opened = file.metadata()?;
+                if opened.dev() != observed.device || opened.ino() != observed.inode {
+                    return Err(std::io::Error::other("file changed during open"));
+                }
+                Ok(opened.nlink())
+            })
     }
 
     fn next_trash_name(&self, state: &mut OwnerScopedState) -> Result<String, FilesError> {
@@ -1186,21 +1262,13 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         {
             let mut state = self.ensure_state()?;
             self.ensure_internal_dir(&mut state)?;
-            let previous = state.tags.get(&entry.id).cloned();
-            if tags.is_empty() {
-                state.tags.remove(&entry.id);
-            } else {
+            let previous = state.tags.clone();
+            state.tags.retain(|id, _| !same_inode(*id, entry.id));
+            if !tags.is_empty() {
                 state.tags.insert(entry.id, tags);
             }
             if let Err(error) = self.persist_tags(&state) {
-                match previous {
-                    Some(previous) => {
-                        state.tags.insert(entry.id, previous);
-                    }
-                    None => {
-                        state.tags.remove(&entry.id);
-                    }
-                }
+                state.tags = previous;
                 return Err(error.at(location.clone()));
             }
         }
@@ -1435,45 +1503,63 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata)
                 .at(item.entry.original_location.clone()));
         }
-        let mut denied = None;
+        let gone = self
+            .tagged_only_in_tree(&state.tags, &trash_path)
+            .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
+        let previous_tags = state.tags.clone();
+        let mut refused = None;
         let mut committed = false;
         let removal = self.root.remove_path_with_admission(&trash_path, || {
             if let Err(error) = admit() {
-                denied = Some(error);
+                refused = Some(error);
                 return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            // Forget the tags before the files: once a file is gone, a tag
+            // still saved for its inode could show up on a new file.
+            if !gone.is_empty() {
+                state.tags.retain(|id, _| !gone.contains(id));
+                if let Err(error) = self.persist_tags(&state) {
+                    state.tags = previous_tags.clone();
+                    // The new index may be in place although its sync failed.
+                    let _ = self.persist_tags(&state);
+                    refused = Some(error.at(item.entry.original_location.clone()));
+                    return Err(std::io::ErrorKind::Other.into());
+                }
             }
             committed = true;
             Ok(())
         });
-        if let Some(error) = denied {
+        if let Some(error) = refused {
             return Err(error);
         }
-        removal.map_err(|error| {
-            if committed {
-                FilesError::new(FilesErrorKind::PartialFailure)
-            } else {
-                map_io_error(error)
+        if let Err(error) = removal {
+            if !committed {
+                return Err(map_io_error(error).at(item.entry.original_location));
             }
-            .at(item.entry.original_location.clone())
-        })?;
-        let mut next_trash = state.trash.clone();
-        next_trash.remove(index);
-        let previous_tags = state.tags.remove(&id);
-        self.persist_index(&state, &next_trash).map_err(|_| {
-            if let Some(tags) = previous_tags.clone() {
-                state.tags.insert(id, tags);
-            }
-            FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location.clone())
-        })?;
-        state.trash = next_trash;
-        if self.persist_tags(&state).is_err() {
-            if let Some(tags) = previous_tags {
-                state.tags.insert(id, tags);
+            // Part of the tree may be gone. Give back the tags of what is left.
+            let left = self
+                .tagged_only_in_tree(&previous_tags, &trash_path)
+                .unwrap_or_default();
+            if !left.is_empty() {
+                state.tags.extend(
+                    previous_tags
+                        .into_iter()
+                        .filter(|(id, _)| left.contains(id)),
+                );
+                let _ = self.persist_tags(&state);
             }
             return Err(
                 FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
             );
         }
+        let mut next_trash = state.trash.clone();
+        next_trash.remove(index);
+        if self.persist_index(&state, &next_trash).is_err() {
+            return Err(
+                FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
+            );
+        }
+        state.trash = next_trash;
         Ok(())
     }
 }
@@ -1573,7 +1659,10 @@ fn load_tags_index(
     let Some(contents) = read_index_text(root, &internal_path(TAG_INDEX_FILE))? else {
         return Ok(BTreeMap::new());
     };
-    parse_tags_index(&contents)
+    let volume = root
+        .metadata(Path::new(INTERNAL_DIR))
+        .map_err(map_io_error)?;
+    Ok(tags_on_device(parse_tags_index(&contents)?, volume.device))
 }
 
 fn parse_tags_index(contents: &str) -> Result<BTreeMap<ResourceId, Vec<String>>, FilesError> {
@@ -3585,8 +3674,86 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_permanent_delete_keeps_the_tags_of_a_file_linked_from_elsewhere() {
+        with_owner_scoped_root(
+            |data, root| {
+                root.create_directory(Path::new("folder"))?;
+                for file in ["linked.txt", "folder/a.txt", "single.txt"] {
+                    root.create_file_new(Path::new(file), b"body")?;
+                }
+                let files = files_root_fixture_path(data);
+                for (file, link) in [
+                    ("linked.txt", "folder/linked.txt"),
+                    // Both links of this one go with the folder.
+                    ("folder/a.txt", "folder/b.txt"),
+                    ("single.txt", "other.txt"),
+                ] {
+                    fs::hard_link(files.join(file), files.join(link))?;
+                }
+                Ok(())
+            },
+            |files_root| {
+                let recovery_reported = Cell::new(false);
+                let delete = |path: &str| {
+                    files_root
+                        .with_active_root(|root| {
+                            let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                            let id = provider.trash(&Location::parse(path).unwrap()).unwrap().id;
+                            provider
+                                .permanently_delete_with_admission(id, &mut || Ok(()))
+                                .unwrap();
+                        })
+                        .unwrap();
+                };
+                // What a new view reads back: every saved ID, and the tagged names.
+                let tagged = |names: &[&str]| {
+                    files_root
+                        .with_active_root(|root| {
+                            let provider = OwnerScopedView::new(root, &recovery_reported);
+                            let ids: BTreeSet<_> = names
+                                .iter()
+                                .map(|name| {
+                                    let location = Location::parse(name).unwrap();
+                                    let entry = provider.metadata(&location).unwrap();
+                                    assert_eq!(entry.tags, ["private"], "{name}");
+                                    entry.id
+                                })
+                                .collect();
+                            let saved = provider.load_state(false).unwrap().tags;
+                            assert_eq!(saved.into_keys().collect::<BTreeSet<_>>(), ids);
+                        })
+                        .unwrap();
+                };
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        for path in ["linked.txt", "folder/a.txt", "single.txt"] {
+                            let location = Location::parse(path).unwrap();
+                            provider.set_tags(&location, &["private".into()]).unwrap();
+                        }
+                    })
+                    .unwrap();
+
+                delete("folder");
+                tagged(&["linked.txt", "single.txt"]);
+                delete("single.txt");
+                tagged(&["linked.txt", "other.txt"]);
+                // The last link takes the tags with it.
+                delete("linked.txt");
+                tagged(&["other.txt"]);
+                delete("other.txt");
+                tagged(&[]);
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_confirmed_recursive_delete_preserves_a_sibling_trash_entry() {
         use crate::{Actor, CapabilityRight};
+
+        // CI runs the privileged tests by name, and this is the one on folders.
+        owner_scoped_permanent_delete_keeps_the_tags_of_a_file_linked_from_elsewhere();
 
         let folder = Location::parse("folder").unwrap();
         let sibling = Location::parse("keep.txt").unwrap();
@@ -3596,6 +3763,7 @@ mod tests {
             CapabilityRight::Delete,
             CapabilityRight::PermanentDelete,
             CapabilityRight::Restore,
+            CapabilityRight::SetMetadata,
         ]);
         with_owner_scoped_root(
             |_, root| {
@@ -3607,6 +3775,17 @@ mod tests {
             },
             |root| {
                 let (folder_id, sibling_id) = with_files_service(root, rights.clone(), |files| {
+                    let nested = Location::parse("folder/nested/remove.txt").unwrap();
+                    for location in [&folder, &nested, &sibling] {
+                        let entry = files.metadata(location).unwrap();
+                        files
+                            .set_tags(
+                                &entry,
+                                &[crate::Tag::parse("private").unwrap()],
+                                Actor::User,
+                            )
+                            .unwrap();
+                    }
                     let folder_entry = files.metadata(&folder).unwrap();
                     let sibling_entry = files.metadata(&sibling).unwrap();
                     let (folder_trash, _) = files.trash(&folder_entry, Actor::User).unwrap();
@@ -3649,6 +3828,37 @@ mod tests {
                 })
                 .unwrap();
 
+                // Nothing is deleted while the tags cannot be saved.
+                let blocker = internal_path(TEMP_TAG_INDEX_FILE);
+                let saved_tags = root
+                    .with_active_root(|view| {
+                        view.create_directory(&blocker).unwrap();
+                        read_file(&view, &internal_path(TAG_INDEX_FILE)).unwrap()
+                    })
+                    .unwrap();
+                with_files_service(root, rights.clone(), |files| {
+                    let confirmation = files.request_permanent_delete(folder_id).unwrap();
+                    files
+                        .confirm_permanent_delete(confirmation, Actor::User)
+                        .unwrap_err();
+                });
+                root.with_active_root(|view| {
+                    view.remove_path(&blocker).unwrap();
+                    let trash_dir = internal_path(TRASH_DIR);
+                    let entries = view.list(&trash_dir).unwrap();
+                    let folder = entries
+                        .iter()
+                        .find(|entry| resource_id(entry.metadata) == folder_id)
+                        .unwrap();
+                    let child = trash_dir.join(&folder.name).join("nested/remove.txt");
+                    assert_eq!(read_file(&view, &child).unwrap(), b"remove");
+                    assert_eq!(
+                        read_file(&view, &internal_path(TAG_INDEX_FILE)).unwrap(),
+                        saved_tags
+                    );
+                })
+                .unwrap();
+
                 with_files_service(root, rights.clone(), |files| {
                     let confirmation = files.request_permanent_delete(folder_id).unwrap();
                     let mut calls = 0;
@@ -3665,6 +3875,10 @@ mod tests {
                     let remaining = view.list(&internal_path(TRASH_DIR)).unwrap();
                     assert_eq!(remaining.len(), 1);
                     assert_eq!(resource_id(remaining[0].metadata), sibling_id);
+                    // A new file may get any inode that the folder used.
+                    let tags = read_file(&view, &internal_path(TAG_INDEX_FILE)).unwrap();
+                    let tags = parse_tags_index(std::str::from_utf8(&tags).unwrap()).unwrap();
+                    assert_eq!(tags.keys().copied().collect::<Vec<_>>(), [sibling_id]);
                 })
                 .unwrap();
 
@@ -3684,6 +3898,9 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_reopen_requires_a_fresh_confirmation_before_permanent_delete() {
+        // CI runs the privileged tests by name, and this is the one on reopening.
+        owner_scoped_tags_survive_a_new_device_number_and_stay_editable();
+
         use crate::{Actor, CapabilityRight};
 
         let location = Location::parse("confirm.txt").unwrap();
@@ -3822,6 +4039,114 @@ mod tests {
                         );
                         let provider = OwnerScopedView::new(root, &recovery_reported);
                         assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_tags_survive_a_new_device_number_and_stay_editable() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                let mut saved = BTreeMap::new();
+                for name in ["first", "second"] {
+                    root.create_file_new(Path::new(name), b"body")?;
+                    let id = resource_id(root.metadata(Path::new(name))?);
+                    let earlier_boot = ResourceId(id.0 ^ (1 << 64));
+                    saved.insert(earlier_boot, vec!["before".to_owned()]);
+                }
+                root.create_file_new(Path::new("unclear"), b"body")?;
+                let index = encode_tags_index(&saved).unwrap();
+                root.create_file_new(&internal_path(TAG_INDEX_FILE), index.as_bytes())?;
+                Ok(())
+            },
+            |files_root| {
+                let [first, second] =
+                    ["first", "second"].map(|name| Location::parse(name).unwrap());
+                let recovery_reported = Cell::new(false);
+                // Rows of two earlier boots that differ: neither is chosen, editing
+                // another file keeps both, and setting the tags or deleting the
+                // file forgets both.
+                for delete in [false, true] {
+                    let unclear = Location::parse("unclear").unwrap();
+                    let inode = files_root
+                        .with_active_root(|root| {
+                            let provider = OwnerScopedView::new(root, &recovery_reported);
+                            let mut state = provider.load_state(false).unwrap();
+                            let id = provider.metadata(&unclear).unwrap().id;
+                            for (bit, tag) in [(65, "one"), (66, "two")] {
+                                let earlier_boot = ResourceId(id.0 ^ (1 << bit));
+                                state.tags.insert(earlier_boot, vec![tag.to_owned()]);
+                            }
+                            state.tags.remove(&id);
+                            provider.persist_tags(&state).unwrap();
+                            id.0 as u64
+                        })
+                        .unwrap();
+                    let rows = |provider: &OwnerScopedView<'_, '_>| {
+                        let tags = provider.load_state(false).unwrap().tags;
+                        tags.keys().filter(|id| id.0 as u64 == inode).count()
+                    };
+                    files_root
+                        .with_active_root(|root| {
+                            let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                            assert!(provider.metadata(&unclear).unwrap().tags.is_empty());
+                            provider.set_tags(&second, &["before".into()]).unwrap();
+                            assert_eq!(rows(&provider), 2);
+                            if delete {
+                                let id = provider.trash(&unclear).unwrap().id;
+                                provider
+                                    .permanently_delete_with_admission(id, &mut || Ok(()))
+                                    .unwrap();
+                            } else {
+                                provider.set_tags(&unclear, &[]).unwrap();
+                            }
+                            assert_eq!(rows(&provider), 0);
+                        })
+                        .unwrap();
+                }
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&first).unwrap().tags, ["before"]);
+                        assert_eq!(provider.metadata(&second).unwrap().tags, ["before"]);
+                        provider.set_tags(&first, &[]).unwrap();
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.metadata(&first).unwrap().tags.is_empty());
+                        assert_eq!(provider.metadata(&second).unwrap().tags, ["before"]);
+                    })
+                    .unwrap();
+                // Trash from an earlier boot keeps that boot's ID. Deleting it must
+                // still forget its tag, or a new file with its inode would show it.
+                let earlier_boot = files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        let id = provider.trash(&second).unwrap().id;
+                        let state = provider.load_state(false).unwrap();
+                        let mut trash = state.trash.clone();
+                        let earlier_boot = ResourceId(id.0 ^ (1 << 64));
+                        trash[0].entry.id = earlier_boot;
+                        provider.persist_index(&state, &trash).unwrap();
+                        earlier_boot
+                    })
+                    .unwrap();
+                // A view keeps the state it read, so the next boot needs a new one.
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.list_trash().unwrap()[0].id, earlier_boot);
+                        assert_eq!(provider.load_state(false).unwrap().tags.len(), 1);
+                        provider
+                            .permanently_delete_with_admission(earlier_boot, &mut || Ok(()))
+                            .unwrap();
+                        assert!(provider.load_state(false).unwrap().tags.is_empty());
                     })
                     .unwrap();
             },

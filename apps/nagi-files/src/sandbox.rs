@@ -365,6 +365,88 @@ impl SandboxProvider {
         })
     }
 
+    /// The tagged resources that deleting `name`, the trashed item `id`, would
+    /// remove for good. On Unix their IDs come from inodes, which the
+    /// filesystem gives to new files after a deletion. A file that also has a
+    /// link outside the tree outlives it and is left out.
+    #[cfg(unix)]
+    fn tagged_only_in_tree(
+        &self,
+        tags: &BTreeMap<ResourceId, Vec<String>>,
+        parent: &Dir,
+        name: &str,
+        _id: ResourceId,
+    ) -> Result<BTreeSet<ResourceId>, FilesError> {
+        // The links of each tagged resource that are not in the tree.
+        let mut links_left = BTreeMap::new();
+        if tags.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        // Rows of earlier boots that disagree keep their own device numbers.
+        let tagged: BTreeSet<_> = tags.keys().map(|id| id.0 as u64).collect();
+        let mut visit = |name: &str, metadata: &cap_std::fs::Metadata| {
+            let inode = self.resource_id(Path::new(name), metadata).0 as u64;
+            if tagged.contains(&inode) {
+                // A directory has one name; its count covers its children.
+                let links = if metadata.is_dir() {
+                    1
+                } else {
+                    metadata.nlink()
+                };
+                let left = links_left.entry(inode).or_insert(links);
+                *left = left.saturating_sub(1);
+            }
+        };
+        let metadata = match parent.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => return Err(map_io_error(error)),
+        };
+        visit(name, &metadata);
+        let mut directories = Vec::new();
+        if metadata.is_dir() {
+            directories.push(open_directory_relative(parent, name)?);
+        }
+        while let Some(directory) = directories.pop() {
+            for entry in directory.entries().map_err(map_io_error)? {
+                let name = entry
+                    .map_err(map_io_error)?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| FilesError::new(FilesErrorKind::InvalidName))?;
+                let metadata = directory.symlink_metadata(&name).map_err(map_io_error)?;
+                visit(&name, &metadata);
+                if metadata.is_dir() {
+                    directories.push(open_directory_relative(&directory, &name)?);
+                }
+            }
+        }
+        Ok(tags
+            .keys()
+            .copied()
+            .filter(|id| links_left.get(&(id.0 as u64)) == Some(&0))
+            .collect())
+    }
+
+    /// IDs come from paths here, so only the item itself had its ID.
+    #[cfg(not(unix))]
+    fn tagged_only_in_tree(
+        &self,
+        tags: &BTreeMap<ResourceId, Vec<String>>,
+        parent: &Dir,
+        name: &str,
+        id: ResourceId,
+    ) -> Result<BTreeSet<ResourceId>, FilesError> {
+        match parent.symlink_metadata(name) {
+            Ok(_) if tags.contains_key(&id) => Ok(BTreeSet::from([id])),
+            Ok(_) => Ok(BTreeSet::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(error) => Err(map_io_error(error)),
+        }
+    }
+
     fn copy_file_tree(
         &self,
         source_parent: &Dir,
@@ -1128,10 +1210,9 @@ impl FilesystemProvider for SandboxProvider {
         let entry = self.metadata(location)?;
         self.ensure_internal_dir()?;
         self.tags_mode.require_writable()?;
-        let previous = self.tags.get(&entry.id).cloned();
-        if tags.is_empty() {
-            self.tags.remove(&entry.id);
-        } else {
+        let previous = self.tags.clone();
+        self.tags.retain(|id, _| !same_inode(*id, entry.id));
+        if !tags.is_empty() {
             self.tags.insert(entry.id, tags);
         }
         if let Err(error) = self.persist_tags() {
@@ -1139,14 +1220,7 @@ impl FilesystemProvider for SandboxProvider {
             if error.kind == FilesErrorKind::PartialFailure {
                 return Err(error.at(location.clone()));
             }
-            match previous {
-                Some(previous) => {
-                    self.tags.insert(entry.id, previous);
-                }
-                None => {
-                    self.tags.remove(&entry.id);
-                }
-            }
+            self.tags = previous;
             return Err(error.at(location.clone()));
         }
         self.metadata(location)
@@ -1427,13 +1501,41 @@ impl FilesystemProvider for SandboxProvider {
             .as_ref()
             .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
         self.validate_tree_mounts(trash_dir, &item.trash_name)?;
-        self.remove_tree(trash_dir, &item.trash_name)
-            .map_err(|error| error.at(item.entry.original_location.clone()))?;
+        let gone = self.tagged_only_in_tree(&self.tags, trash_dir, &item.trash_name, id)?;
+        // Forget the tags before the files: once a file is gone, a tag still
+        // saved for its inode could show up on a new file.
+        let previous_tags = self.tags.clone();
+        if !gone.is_empty() {
+            self.tags.retain(|id, _| !gone.contains(id));
+            if let Err(error) = self.persist_tags() {
+                self.tags = previous_tags;
+                // The new index may be in place although its sync failed.
+                let _ = self.persist_tags();
+                return Err(error.at(item.entry.original_location));
+            }
+        }
+        if let Err(error) = self.remove_tree(trash_dir, &item.trash_name) {
+            // Part of the tree may be gone. Give back the tags of what is left.
+            let left = if error.kind == FilesErrorKind::PartialFailure {
+                self.tagged_only_in_tree(&previous_tags, trash_dir, &item.trash_name, id)
+                    .unwrap_or_default()
+            } else {
+                gone
+            };
+            if !left.is_empty() {
+                self.tags.extend(
+                    previous_tags
+                        .into_iter()
+                        .filter(|(id, _)| left.contains(id)),
+                );
+                let _ = self.persist_tags();
+            }
+            return Err(error.at(item.entry.original_location));
+        }
         let mut next = self.trash.clone();
         next.remove(index);
         self.trash = next;
-        self.tags.remove(&id);
-        if self.persist_index(&self.trash).is_err() || self.persist_tags().is_err() {
+        if self.persist_index(&self.trash).is_err() {
             return Err(
                 FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
             );
@@ -1799,6 +1901,151 @@ mod save_crash_tests {
         assert!(service.provider().list_trash().unwrap().is_empty());
     }
 
+    // IDs come from inodes only on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn permanently_deleting_a_folder_forgets_the_tags_inside_it() {
+        let temp = TempSandbox::new();
+        fs::create_dir_all(temp.path().join("folder/inner")).unwrap();
+        for file in ["folder/a.txt", "folder/inner/b.txt", "kept.txt"] {
+            fs::write(temp.path().join(file), file).unwrap();
+        }
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for path in ["folder", "folder/a.txt", "folder/inner/b.txt", "kept.txt"] {
+            let location = Location::parse(path).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let kept = Location::parse("kept.txt").unwrap();
+        let kept_id = provider.metadata(&kept).unwrap().id;
+        let trashed = provider.trash(&Location::parse("folder").unwrap()).unwrap();
+        provider.permanently_delete(trashed.id).unwrap();
+
+        // A new file may get any inode that the folder used.
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.tags.keys().copied().collect::<Vec<_>>(), [kept_id]);
+        assert_eq!(reopened.metadata(&kept).unwrap().tags, ["private"]);
+    }
+
+    /// A tagged folder in the trash, with a tagged file in it and another one
+    /// that stays outside.
+    #[cfg(unix)]
+    fn tagged_folder_in_trash(temp: &TempSandbox) -> (SandboxProvider, ResourceId) {
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        for file in ["folder/inside.txt", "outside.txt"] {
+            fs::write(temp.path().join(file), file).unwrap();
+        }
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for path in ["folder", "folder/inside.txt", "outside.txt"] {
+            let location = Location::parse(path).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let folder = Location::parse("folder").unwrap();
+        let trashed = provider.trash(&folder).unwrap().id;
+        (provider, trashed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permanent_delete_keeps_the_tags_of_a_file_linked_from_elsewhere() {
+        let temp = TempSandbox::new();
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        fs::write(temp.path().join("linked.txt"), b"linked").unwrap();
+        fs::hard_link(
+            temp.path().join("linked.txt"),
+            temp.path().join("folder/linked.txt"),
+        )
+        .unwrap();
+        // Both links of this one go with the folder.
+        fs::write(temp.path().join("folder/a.txt"), b"twice").unwrap();
+        fs::hard_link(
+            temp.path().join("folder/a.txt"),
+            temp.path().join("folder/b.txt"),
+        )
+        .unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for path in ["linked.txt", "folder/a.txt"] {
+            let location = Location::parse(path).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let linked = Location::parse("linked.txt").unwrap();
+        let linked_id = provider.metadata(&linked).unwrap().id;
+        let trashed = provider.trash(&Location::parse("folder").unwrap()).unwrap();
+        provider.permanently_delete(trashed.id).unwrap();
+
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.tags.keys().copied().collect::<Vec<_>>(),
+            [linked_id]
+        );
+        assert_eq!(reopened.metadata(&linked).unwrap().tags, ["private"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permanent_delete_removes_nothing_if_the_tags_cannot_be_saved() {
+        let temp = TempSandbox::new();
+        let (mut provider, trashed) = tagged_folder_in_trash(&temp);
+        let tags = provider.tags.clone();
+        let blocker = temp.path().join(INTERNAL_DIR).join(TEMP_TAG_INDEX_FILE);
+        fs::create_dir(&blocker).unwrap();
+        provider.permanently_delete(trashed).unwrap_err();
+        assert_eq!(provider.tags, tags);
+        fs::remove_dir(&blocker).unwrap();
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.tags, tags);
+        reopened.restore(trashed).unwrap();
+        for path in ["folder", "folder/inside.txt", "outside.txt"] {
+            let entry = reopened.metadata(&Location::parse(path).unwrap()).unwrap();
+            assert_eq!(entry.tags, ["private"], "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleted_files_leave_no_tags_if_the_trash_index_cannot_be_saved() {
+        let temp = TempSandbox::new();
+        let (mut provider, trashed) = tagged_folder_in_trash(&temp);
+        let outside = Location::parse("outside.txt").unwrap();
+        let outside_id = provider.metadata(&outside).unwrap().id;
+        let blocker = temp.path().join(INTERNAL_DIR).join(TEMP_INDEX_FILE);
+        fs::create_dir(&blocker).unwrap();
+        let error = provider.permanently_delete(trashed).unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        fs::remove_dir(&blocker).unwrap();
+
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.tags.keys().copied().collect::<Vec<_>>(),
+            [outside_id]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_permanent_delete_keeps_only_the_tags_of_what_is_left() {
+        let temp = TempSandbox::new();
+        let folder = Location::parse("folder").unwrap();
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        fs::write(temp.path().join("folder/body.txt"), b"body").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for path in ["folder", "folder/body.txt"] {
+            let location = Location::parse(path).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let trashed = provider.trash(&folder).unwrap();
+        FAIL_REMOVE_TREE_AFTER_FIRST.with(|fault| fault.set(true));
+        let error = provider.permanently_delete(trashed.id).unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.tags.keys().copied().collect::<Vec<_>>(),
+            [trashed.id]
+        );
+        assert_eq!(reopened.restore(trashed.id).unwrap().tags, ["private"]);
+    }
+
     #[test]
     fn partial_folder_permanent_delete_reports_partial_failure() {
         use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesService};
@@ -2108,7 +2355,8 @@ mod save_crash_tests {
         fs::create_dir(&internal).unwrap();
         let index_path = internal.join(TAG_INDEX_FILE);
         let mut original = String::new();
-        let mut id = 1u128 << 120;
+        // Inodes that no fixture file has.
+        let mut id = 1u128 << 63;
         while original.len() < MAX_METADATA_INDEX_BYTES - 64 {
             writeln!(original, "{id:032x}\t6f6c64").unwrap();
             id += 1;
@@ -2154,8 +2402,8 @@ mod save_crash_tests {
         fs::write(internal.join(TAG_INDEX_FILE), b"1\t616263\r\n2\t646566").unwrap();
         let internal = Dir::open_ambient_dir(&internal, cap_std::ambient_authority()).unwrap();
         let (index, _) = load_tags_index(&internal).unwrap();
-        assert_eq!(index.get(&ResourceId(1)).unwrap(), &["abc"]);
-        assert_eq!(index.get(&ResourceId(2)).unwrap(), &["def"]);
+        let tags = index.values().collect::<Vec<_>>();
+        assert_eq!(tags, [&["abc"], &["def"]]);
     }
 
     #[test]
@@ -2173,6 +2421,156 @@ mod save_crash_tests {
         );
         let reopened = SandboxProvider::new(temp.path()).unwrap();
         assert_eq!(reopened.metadata(&location).unwrap().tags, tags);
+    }
+
+    /// The tag index as a boot that numbered the volume `device` saved it.
+    #[cfg(unix)]
+    fn renumber_saved_tags(path: &Path, device: u64) -> String {
+        let renumbered = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|row| format!("{device:016x}{}\n", &row[16..]))
+            .collect::<String>();
+        fs::write(path, &renumbered).unwrap();
+        renumbered
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_tags_survive_a_new_device_number_and_stay_editable() {
+        let temp = TempSandbox::new();
+        let locations = ["first", "second"].map(|name| {
+            fs::write(temp.path().join(name), name).unwrap();
+            Location::parse(name).unwrap()
+        });
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for location in &locations {
+            provider.set_tags(location, &["before".into()]).unwrap();
+        }
+        let device = (provider.metadata(&locations[0]).unwrap().id.0 >> 64) as u64;
+        drop(provider);
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        let saved = renumber_saved_tags(&index, device.wrapping_add(1));
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        for location in &locations {
+            assert_eq!(reopened.metadata(location).unwrap().tags, ["before"]);
+        }
+        // Reading alone does not rewrite the saved index.
+        assert_eq!(fs::read_to_string(&index).unwrap(), saved);
+
+        // Removing one tag removes the earlier boot's row with it.
+        reopened.set_tags(&locations[0], &[]).unwrap();
+        renumber_saved_tags(&index, device.wrapping_add(2));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert!(reopened.metadata(&locations[0]).unwrap().tags.is_empty());
+        assert_eq!(reopened.metadata(&locations[1]).unwrap().tags, ["before"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_trash_from_before_a_new_device_number_forgets_its_tags() {
+        let temp = TempSandbox::new();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for name in ["gone", "kept"] {
+            fs::write(temp.path().join(name), name).unwrap();
+            let location = Location::parse(name).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let id = provider
+            .trash(&Location::parse("gone").unwrap())
+            .unwrap()
+            .id;
+        drop(provider);
+        // The tags move to the current number when read; the trash row does not.
+        let earlier_device = ((id.0 >> 64) as u64).wrapping_add(1);
+        let internal = temp.path().join(INTERNAL_DIR);
+        for index in [TAG_INDEX_FILE, INDEX_FILE] {
+            renumber_saved_tags(&internal.join(index), earlier_device);
+        }
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        let trashed = reopened.list_trash().unwrap()[0].id;
+        assert_ne!(trashed, id);
+        reopened.permanently_delete(trashed).unwrap();
+        // A new file may get the deleted file's inode, and would show its tag.
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        let kept = reopened
+            .metadata(&Location::parse("kept").unwrap())
+            .unwrap();
+        assert_eq!(kept.tags, ["private"]);
+        assert_eq!(reopened.tags.keys().copied().collect::<Vec<_>>(), [kept.id]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tags_saved_under_the_current_device_number_win_over_earlier_ones() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"item").unwrap();
+        let location = Location::parse("item").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let entry = provider.set_tags(&location, &["now".into()]).unwrap();
+        drop(provider);
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        let current = fs::read_to_string(&index).unwrap();
+        // An earlier version left one row for each device number.
+        for device in [0, u64::MAX] {
+            let earlier = ResourceId((u128::from(device) << 64) | u128::from(entry.id.0 as u64));
+            let row = format!("{earlier}\t{}\n", hex_encode(b"earlier"));
+            for rows in [format!("{row}{current}"), format!("{current}{row}")] {
+                fs::write(&index, rows).unwrap();
+                let reopened = SandboxProvider::new(temp.path()).unwrap();
+                assert_eq!(reopened.metadata(&location).unwrap().tags, ["now"]);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tags_that_differ_between_earlier_device_numbers_are_kept_until_set_or_deleted() {
+        let temp = TempSandbox::new();
+        let locations = ["unclear", "agreed", "other"].map(|name| {
+            fs::write(temp.path().join(name), name).unwrap();
+            Location::parse(name).unwrap()
+        });
+        let [unclear, agreed, other] = &locations;
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let ids = [unclear, agreed].map(|item| provider.metadata(item).unwrap().id);
+        drop(provider);
+        let row = |device: u64, id: ResourceId, tag: &str| {
+            let id = ResourceId((u128::from(device) << 64) | u128::from(id.0 as u64));
+            format!("{id}\t{}\n", hex_encode(tag.as_bytes()))
+        };
+        let differing = [row(1, ids[0], "one"), row(u64::MAX, ids[0], "two")];
+        let agreeing = [row(1, ids[1], "same"), row(u64::MAX, ids[1], "same")];
+        let saved = [differing.concat(), agreeing.concat()].concat();
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, &saved).unwrap();
+        let has_row = |row: &String| fs::read_to_string(&index).unwrap().contains(row.as_str());
+
+        // Neither row is chosen, and editing another file keeps both.
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        assert!(provider.metadata(unclear).unwrap().tags.is_empty());
+        assert_eq!(provider.metadata(agreed).unwrap().tags, ["same"]);
+        provider.set_tags(other, &["new".into()]).unwrap();
+        assert!(differing.iter().all(has_row));
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        assert!(provider.metadata(unclear).unwrap().tags.is_empty());
+
+        // Setting the tags settles it, for later device numbers too.
+        provider.set_tags(unclear, &["set".into()]).unwrap();
+        assert!(!differing.iter().any(has_row));
+        drop(provider);
+
+        // Deleting the file forgets both rows, or a new file could show one.
+        fs::write(&index, &saved).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let id = provider.trash(unclear).unwrap().id;
+        provider.permanently_delete(id).unwrap();
+        assert!(!differing.iter().any(has_row));
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(provider.metadata(agreed).unwrap().tags, ["same"]);
     }
 
     #[test]
@@ -2806,7 +3204,56 @@ fn load_tags_index(internal: &Dir) -> Result<(TagsIndex, IndexMode), FilesError>
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
         }
     }
+    #[cfg(unix)]
+    let tags_by_id = tags_on_device(
+        tags_by_id,
+        internal.dir_metadata().map_err(map_io_error)?.dev(),
+    );
     Ok((tags_by_id, index_mode(&contents)))
+}
+
+/// Saved tags under the number this boot gave the volume that holds them.
+///
+/// A `ResourceId` starts with the device number, which another disk or kernel
+/// can change while the inodes stay. The index and the files it describes are
+/// on one volume, so only the inode tells whose tags a row holds. Where earlier
+/// boots left several rows for one inode, the row of the current number wins.
+/// Without one, rows that agree become one, and rows that differ stay as they
+/// are: nothing tells which is newest, so the file shows no tags until its
+/// tags are set again.
+#[cfg(unix)]
+fn tags_on_device(saved: TagsIndex, device: u64) -> TagsIndex {
+    let mut rows_by_inode = BTreeMap::<u64, Vec<(ResourceId, Vec<String>)>>::new();
+    for (id, values) in saved {
+        rows_by_inode
+            .entry(id.0 as u64)
+            .or_default()
+            .push((id, values));
+    }
+    let mut tags = TagsIndex::new();
+    for (inode, mut rows) in rows_by_inode {
+        let current = ResourceId((u128::from(device) << 64) | u128::from(inode));
+        if let Some(index) = rows.iter().position(|(id, _)| *id == current) {
+            tags.insert(current, rows.swap_remove(index).1);
+        } else if rows.iter().all(|(_, values)| *values == rows[0].1) {
+            tags.insert(current, rows.swap_remove(0).1);
+        } else {
+            tags.extend(rows);
+        }
+    }
+    tags
+}
+
+/// Whether two IDs name one file, whatever number its volume had.
+#[cfg(unix)]
+fn same_inode(left: ResourceId, right: ResourceId) -> bool {
+    left.0 as u64 == right.0 as u64
+}
+
+/// IDs come from paths here and hold no device number.
+#[cfg(not(unix))]
+fn same_inode(left: ResourceId, right: ResourceId) -> bool {
+    left == right
 }
 
 /// A path-based resource ID is insufficient to prove that two Windows file
