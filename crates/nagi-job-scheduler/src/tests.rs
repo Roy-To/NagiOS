@@ -539,6 +539,30 @@ fn records_are_versioned_validated_and_metadata_only() {
         .contains("secret-value"));
     assert_eq!(decode_job_record(&encoded).unwrap(), result.record);
 
+    for field in ["principal", "profile"] {
+        let mut invalid_owner: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        invalid_owner["owner"][field] = serde_json::json!("");
+        assert_eq!(
+            decode_job_record(&serde_json::to_vec(&invalid_owner).unwrap()),
+            Err(JobRecordCodecError::InvalidRecord(
+                ConstraintError::InvalidOwner
+            )),
+            "invalid owner {field} should keep the codec's InvalidOwner classification"
+        );
+        assert!(
+            serde_json::from_value::<JobRecord>(invalid_owner).is_err(),
+            "direct JobRecord deserialization must reject invalid owner {field}"
+        );
+    }
+
+    let mut malformed_owner: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    malformed_owner["owner"]["principal"] = serde_json::json!(17);
+    assert_eq!(
+        decode_job_record(&serde_json::to_vec(&malformed_owner).unwrap()),
+        Err(JobRecordCodecError::Malformed),
+        "a non-string owner remains a malformed record"
+    );
+
     let mut unsupported = json;
     unsupported["schema_version"] = serde_json::json!(91);
     let error = decode_job_record(&serde_json::to_vec(&unsupported).unwrap()).unwrap_err();
