@@ -9,6 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 use std::{fmt, io, net::Shutdown, os::unix::net::UnixStream};
 use std::{io::Read, io::Write};
@@ -21,6 +22,11 @@ use nagi_sdk::app_contract::{
 use nagi_sdk::AppId;
 
 pub const DESKTOP_SURFACE_APP_ID: AppId = AppId::from_identifier(b"org.nagi.desktop");
+
+/// Routing identifier for the development-only local Servo page.
+pub const DEVELOPMENT_SERVO_SURFACE_IDENTIFIER: &[u8] = b"org.nagi.dev.servo";
+pub const DEVELOPMENT_SERVO_SURFACE_APP_ID: AppId =
+    AppId::from_identifier(DEVELOPMENT_SERVO_SURFACE_IDENTIFIER);
 
 pub const MAX_SURFACE_WIDTH: u16 = 1024;
 pub const MAX_SURFACE_HEIGHT: u16 = 768;
@@ -979,6 +985,39 @@ pub enum SurfaceServerError {
     PeerClosed,
 }
 
+struct DeadlineReader<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+    still_live: &'a mut dyn FnMut() -> bool,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if !(self.still_live)() {
+                return Err(io::Error::other("surface receive cancelled"));
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let timeout = remaining.clamp(Duration::from_micros(1), Duration::from_millis(25));
+            self.stream.set_read_timeout(Some(timeout))?;
+            match self.stream.read(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 impl SurfaceServer {
     /// Create the protocol endpoint after C3 has supplied an exclusive child
     /// stream and the C2 caller has checked the C1/C3 owner binding.
@@ -1103,8 +1142,43 @@ impl SurfaceServer {
     /// reported as PeerClosed. Any malformed event terminally closes the
     /// channel before returning its error.
     pub fn receive_frame(&mut self) -> Result<Option<bool>, SurfaceServerError> {
+        self.receive_frame_using(read_frame)
+    }
+
+    /// Use a single absolute deadline for the complete event, including partial
+    /// reads. Recheck the owner's liveness between reads and short socket waits.
+    /// A cancelled or incomplete event terminates the channel.
+    pub fn receive_frame_until(
+        &mut self,
+        deadline: Instant,
+        mut still_live: impl FnMut() -> bool,
+    ) -> Result<Option<bool>, SurfaceServerError> {
+        self.receive_frame_using(|stream| {
+            let previous_timeout = stream.read_timeout()?;
+            let result = read_frame(&mut DeadlineReader {
+                stream,
+                deadline,
+                still_live: &mut still_live,
+            });
+            let restore = stream.set_read_timeout(previous_timeout);
+            let wire = result?;
+            restore?;
+            if !still_live() {
+                return Err(io::Error::other("surface receive cancelled").into());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+            Ok(wire)
+        })
+    }
+
+    fn receive_frame_using(
+        &mut self,
+        read_wire: impl FnOnce(&mut UnixStream) -> Result<Option<Vec<u8>>, FrameError>,
+    ) -> Result<Option<bool>, SurfaceServerError> {
         self.ensure_initialized()?;
-        let wire = match read_frame(&mut self.stream) {
+        let wire = match read_wire(&mut self.stream) {
             Ok(Some(wire)) => wire,
             Ok(None) => {
                 if self.channel.is_poisoned() {
@@ -2212,6 +2286,72 @@ mod tests {
         let frame = server.presented_frame().unwrap();
         assert_eq!((frame.frame_id, frame.width, frame.height), (1, 2, 2));
         assert_eq!(frame.pixels, [0x5a; 16]);
+    }
+
+    #[test]
+    fn bounded_receive_commits_a_complete_frame_and_restores_socket_timeout() {
+        let (desktop, app) = UnixStream::pair().unwrap();
+        let previous = Some(Duration::from_secs(1));
+        desktop.set_read_timeout(previous).unwrap();
+        let observer = desktop.try_clone().unwrap();
+        let config = route_config();
+        let mut server = SurfaceServer::new(desktop, owner(), config, assignment()).unwrap();
+        let mut client = SurfaceClient::new(app, config);
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        client.present_frame(2, 2, &[0x5a; 16]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for expected in [false, false, true] {
+            assert_eq!(
+                server.receive_frame_until(deadline, || true).unwrap(),
+                Some(expected)
+            );
+        }
+        assert_eq!(server.presented_frame().unwrap().pixels, [0x5a; 16]);
+        assert_eq!(observer.read_timeout().unwrap(), previous);
+    }
+
+    #[test]
+    fn bounded_receive_closes_a_partial_event_at_the_deadline_or_loss_of_owner() {
+        for cancel in [false, true] {
+            let (desktop, mut app) = UnixStream::pair().unwrap();
+            app.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let config = route_config();
+            let mut server = SurfaceServer::new(desktop, owner(), config, assignment()).unwrap();
+            server.initialize().unwrap();
+            read_frame(&mut app).unwrap().unwrap();
+            app.write_all(b"N").unwrap();
+
+            let budget = if cancel {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(70)
+            };
+            let deadline = Instant::now() + budget;
+            let mut calls = 0;
+            let error = server
+                .receive_frame_until(deadline, || {
+                    calls += 1;
+                    !cancel || calls == 1
+                })
+                .unwrap_err();
+            let SurfaceServerError::Transport(FrameError::Io(error)) = error else {
+                panic!("unexpected error: {error:?}");
+            };
+            if cancel {
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert!(calls >= 2);
+            }
+            assert!(server.presented_frame().is_none());
+            assert_eq!(app.read(&mut [0_u8; 1]).unwrap(), 0);
+            server.revoke().unwrap();
+            assert_eq!(server.state(), SurfaceLeaseState::RevokedAwaitingExactReap);
+            server.confirm_exact_reap(&owner()).unwrap();
+            assert_eq!(server.state(), SurfaceLeaseState::Retired);
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+from functools import lru_cache
 import hashlib
 from io import StringIO
 import json
@@ -55,7 +56,8 @@ FAILURE_STAGES = frozenset({
     "answer_validation", "completion_disconnected", "media_revalidation", "media_revalidation_deadline",
     "model_loading", "model_memory", "request_deadline", "session_revalidation",
     "worker_descriptors", "worker_executable", "worker_exchange", "worker_exchange_deadline",
-    "worker_exited", "worker_identity", "worker_launch", "worker_launch_deadline", "worker_request",
+    "worker_cleanup_identity", "worker_exited", "worker_identity", "worker_launch",
+    "worker_launch_deadline", "worker_request",
 })
 
 WORKER_CHECKPOINTS = frozenset({"awaiting_worker_stage", "checking_model", "loading_model", "generating"})
@@ -72,6 +74,7 @@ HOME_CANVAS = b"\xf3\xf7\xf7"
 HOME_TEXT = b"\x19\x25\x2b"
 EMPTY_BODY = HOME_CANVAS * (304 * 86)
 SYNTHETIC_QUESTION = "What color is a clear sky?"
+JAPANESE_FIXED_QUESTION = "2たす3はいくつですか？"
 HOME_FRAME_NAMES = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
 
 
@@ -260,7 +263,62 @@ def require_lifecycle(serial, media_generation, worker_pins):
             "generated_tokens": int(tokens) if tokens is not None else None}
 
 
-def home_pixels(frame, *, question_required=True):
+@lru_cache(maxsize=2)
+def _generated_glyph_table(name):
+    font_path = Path(__file__).resolve().parents[2] / "user/nagi-init/src/font_japanese_generated.rs"
+    source = font_path.read_text(encoding="utf-8")
+    marker = f"const {name}:"
+    start = source.index(marker)
+    table_start = source.index("= &[", start) + len("= &[")
+    table_end = source.index("\n];", table_start)
+    table = source[table_start:table_end]
+    entries = {}
+    for code, rows_source in re.findall(
+        r"\(\s*0x([0-9a-fA-F]+),\s*\[(.*?)\]\s*,?\s*\)", table, re.S,
+    ):
+        rows = tuple(int(value, 16) for value in re.findall(r"0x([0-9a-fA-F]+)", rows_source))
+        if len(rows) != 9:
+            raise ValueError("generated Home prompt glyph height differs")
+        entries[int(code, 16)] = rows
+    if not entries:
+        raise ValueError("generated Home prompt font table is empty")
+    return entries
+
+
+@lru_cache(maxsize=4)
+def expected_prompt_pixels(prompt):
+    """Rasterize the fixed Home prompt with the checked-in shared app font."""
+    ascii_glyphs = _generated_glyph_table("APP_SMALL_ASCII_GLYPHS_7X9")
+    japanese_glyphs = _generated_glyph_table("JAPANESE_GLYPHS")
+    glyphs = []
+    width = 0
+    for character in prompt:
+        if ord(character) < 128:
+            rows = ascii_glyphs.get(ord(character))
+            glyph_width, advance = 7, 7
+        else:
+            rows = japanese_glyphs.get(ord(character))
+            glyph_width, advance = 9, 10
+        if rows is None:
+            raise ValueError("fixed Home prompt contains an unavailable glyph")
+        glyphs.append((rows, glyph_width, advance))
+        width += advance
+    if width > 296:
+        raise ValueError("fixed Home prompt does not fit the visible field")
+
+    pixels = bytearray(HOME_CANVAS * (296 * 9))
+    x = 0
+    for rows, glyph_width, advance in glyphs:
+        for y, bits in enumerate(rows):
+            for column in range(glyph_width):
+                if bits & (1 << (glyph_width - 1 - column)):
+                    offset = (y * 296 + x + column) * 3
+                    pixels[offset:offset + 3] = HOME_TEXT
+        x += advance
+    return bytes(pixels)
+
+
+def home_pixels(frame, *, question_required=True, expected_prompt=None):
     """Read the fixed light Home question form and its body."""
     border_color = b"\x4d\x5e\x65"
     pixel = l9_surface_pixels(frame)
@@ -275,7 +333,10 @@ def home_pixels(frame, *, question_required=True):
 
     title = region(8, 7, 312, 16)
     prompt = region(12, 43, 308, 52)
-    if question_required and not any(
+    if expected_prompt is not None:
+        if prompt != expected_prompt_pixels(expected_prompt):
+            raise ValueError("fixed question differs from its complete expected rendering")
+    elif question_required and not any(
         pixel(x, y) == HOME_TEXT for x in range(12, 308) for y in range(43, 52)
     ):
         raise ValueError("fixed question is not visible")
@@ -286,9 +347,12 @@ def home_pixels(frame, *, question_required=True):
     return (title, prompt), body
 
 
-def require_visible_home_change(question, pending, reply, stable_reply):
+def require_visible_home_change(question, pending, reply, stable_reply, *, expected_prompt=None):
     """Check the fixed light Home display; visual review still identifies the answer."""
-    title_prompt, bodies = zip(*(home_pixels(frame) for frame in (question, pending, reply, stable_reply)))
+    title_prompt, bodies = zip(*(
+        home_pixels(frame, expected_prompt=expected_prompt)
+        for frame in (question, pending, reply, stable_reply)
+    ))
     if any(view != title_prompt[0] for view in title_prompt[1:]):
         raise ValueError("Home title or question changed between captures")
     blank_body, pending_body, reply_body, stable_body = bodies
@@ -342,7 +406,12 @@ def home_request_failure(serial, terminal):
         marker for marker in HOME_FAILURE.finditer(serial, 0, terminal.start())
         if marker.groups()[1:3] == request
     ]
-    if len(markers) != 1 or markers[0].group(1) not in FAILURE_STAGES:
+    stages = [marker.group(1) for marker in markers]
+    if stages == ["worker_exited", "worker_cleanup_identity"]:
+        markers = [markers[-1]]
+    elif len(markers) != 1:
+        return HomeRequestFailed("unknown")
+    if markers[0].group(1) not in FAILURE_STAGES:
         return HomeRequestFailed("unknown")
     stage, _, _, worker_checkpoint = markers[0].groups()
     if stage not in {"worker_exited", "worker_exchange_deadline"} or worker_checkpoint not in WORKER_CHECKPOINTS:
@@ -407,9 +476,11 @@ def wait_home_answer(guest, timeout, *, before_submission=b"", timings=None, sub
     raise ValueError("Home answer was not recorded before the deadline")
 
 
-def question_form_matches(frame, compare, *, question_required=True):
+def question_form_matches(frame, compare, *, question_required=True, expected_prompt=None):
     try:
-        title_prompt, body = home_pixels(frame, question_required=question_required)
+        title_prompt, body = home_pixels(
+            frame, question_required=question_required, expected_prompt=expected_prompt,
+        )
     except ValueError:
         return False
     return compare(title_prompt, body)
@@ -432,6 +503,7 @@ def record_home(guest, flow, output, *, answer_timeout=180, timings=None):
     _, footer_y = home_footer_point(guest.ppm_frame())
     height = footer_y + 10
     require_healthy_home_guest(guest, "before opening the Home question form")
+    expected_prompt = JAPANESE_FIXED_QUESTION if flow.locale == "ja" else None
     if flow.locale == "ja":
         guest.keys("j")
     else:
@@ -442,9 +514,10 @@ def record_home(guest, flow, output, *, answer_timeout=180, timings=None):
         guest.type(SYNTHETIC_QUESTION)
     question = wait_home_capture(guest, lambda frame: question_form_matches(
         frame, lambda _, body: body == EMPTY_BODY,
+        expected_prompt=expected_prompt,
     ))
     (output / "question.ppm").write_bytes(question)
-    title_prompt, _ = home_pixels(question)
+    title_prompt, _ = home_pixels(question, expected_prompt=expected_prompt)
     ready_controls = question_controls(question, height)
     before_submission = read_bounded(guest.serial, MAX_CAPTURE_BYTES)
     if HOME_LIFECYCLE_LINE.search(before_submission):
@@ -456,9 +529,10 @@ def record_home(guest, flow, output, *, answer_timeout=180, timings=None):
     pending = wait_home_capture(guest, lambda frame: question_form_matches(
         frame, lambda identity, body: identity == title_prompt and body != EMPTY_BODY
         and question_controls(frame, height) != ready_controls,
+        expected_prompt=expected_prompt,
     ))
     (output / "pending.ppm").write_bytes(pending)
-    _, pending_body = home_pixels(pending)
+    _, pending_body = home_pixels(pending, expected_prompt=expected_prompt)
     observed_serial = wait_home_answer(
         guest, answer_timeout, before_submission=before_submission,
         timings=timings, submitted_at=submitted_at,
@@ -467,21 +541,26 @@ def record_home(guest, flow, output, *, answer_timeout=180, timings=None):
     def reply_visible(frame):
         return question_form_matches(frame, lambda identity, body: identity == title_prompt
                                      and body not in (EMPTY_BODY, pending_body)
-                                     and question_controls(frame, height) == ready_controls)
+                                     and question_controls(frame, height) == ready_controls,
+                                     expected_prompt=expected_prompt)
 
     reply = wait_home_capture(guest, reply_visible)
     (output / "reply.ppm").write_bytes(reply)
     time.sleep(0.5)
     stable = wait_home_capture(guest, reply_visible)
     (output / "reply-stable.ppm").write_bytes(stable)
-    require_visible_home_change(question, pending, reply, stable)
+    require_visible_home_change(
+        question, pending, reply, stable, expected_prompt=expected_prompt,
+    )
     return observed_serial, {
         name: hashlib.sha256(frame).hexdigest()
         for name, frame in zip(HOME_FRAME_NAMES, (question, pending, reply, stable), strict=True)
     }
 
 
-def inspect_recording(path, identity, *, observed_serial=None, observed_frames=None):
+def inspect_recording(
+    path, identity, *, question_locale=None, observed_serial=None, observed_frames=None,
+):
     serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
     if observed_serial is not None and not serial.startswith(observed_serial):
         raise ValueError("final serial does not preserve the observed Home answer")
@@ -495,7 +574,10 @@ def inspect_recording(path, identity, *, observed_serial=None, observed_frames=N
     return {
         "lifecycle": require_lifecycle(serial_text, identity["generation"],
                                        identity["worker_sha256"]),
-        "home": require_visible_home_change(*frames.values()),
+        "home": require_visible_home_change(
+            *frames.values(),
+            expected_prompt=JAPANESE_FIXED_QUESTION if question_locale == "ja" else None,
+        ),
         "recording_sha256": {"serial.log": hashlib.sha256(serial).hexdigest(), **frame_digests},
     }
 
@@ -599,7 +681,8 @@ def run_recording(bundle, output, identity, *, question_locale="en"):
                 raise ValueError("QEMU exited without a witnessed QMP quit after the recording")
             require_original_data(inode, data)
         result["recording"] = inspect_recording(
-            output, identity, observed_serial=observed_serial, observed_frames=observed_frames,
+            output, identity, question_locale=question_locale,
+            observed_serial=observed_serial, observed_frames=observed_frames,
         )
         result["generated_tokens"] = result["recording"]["lifecycle"]["generated_tokens"]
         if result["generated_tokens"] is None:
@@ -618,6 +701,8 @@ def run_recording(bundle, output, identity, *, question_locale="en"):
             result["observations_complete"] = False
             result["generated_tokens"] = None
             result.pop("recording", None)
+            result.pop("request_failure_stage", None)
+            result.pop("last_worker_checkpoint", None)
             result["error"] = "the synthetic sign-in password was found in the recording"
         write_recording_receipt(output, result)
     return result
@@ -644,7 +729,9 @@ def main():
         result = preflight(bundle, args.source, args.media_receipt_sha256, expected)
         development_argv(bundle)
         if args.inspect_recording is not None:
-            result["recording"] = inspect_recording(args.inspect_recording, result)
+            result["recording"] = inspect_recording(
+                args.inspect_recording, result, question_locale=args.question_locale,
+            )
         elif args.run_recording is not None:
             result = run_recording(bundle, args.run_recording.resolve(), result,
                                    question_locale=args.question_locale)

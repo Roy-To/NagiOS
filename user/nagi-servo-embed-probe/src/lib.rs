@@ -1,11 +1,11 @@
 use std::cell::{Cell, RefCell};
+use std::io::{self, Write};
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    DevicePoint, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
     RenderingContext, RgbaImage, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
     WebViewBuilder, WebViewDelegate,
 };
@@ -83,12 +83,51 @@ fn capture_frame(fixture: &Fixture) -> Result<RgbaImage, String> {
     Err("Servo did not deliver the fixture frame within 20 seconds".into())
 }
 
+/// Render the built-in offline page and write one RGBA PAM frame.
+pub fn write_fixed_page_frame(output: impl Write) -> Result<(), Box<dyn std::error::Error>> {
+    let frame = capture_fixed_page()?;
+    write_pam_frame(output, &frame)?;
+    Ok(())
+}
+
+/// Render the same fixed offline page for the development Desktop worker.
+pub fn capture_fixed_page() -> Result<RgbaImage, Box<dyn std::error::Error>> {
+    servo::set_embedder_tcp_provider(std::sync::Arc::new(|_, _| {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }))
+    .map_err(|_| "could not install the offline Servo connection provider")?;
+    let fixture = load_fixture(Url::parse(FIXTURE)?, None)?;
+    let frame = capture_frame(&fixture)?;
+    if frame.dimensions() != (WIDTH, HEIGHT) {
+        return Err("unexpected Servo fixture dimensions".into());
+    }
+    Ok(frame)
+}
+
+fn write_pam_frame(mut output: impl Write, frame: &RgbaImage) -> io::Result<()> {
+    let (width, height) = frame.dimensions();
+    if (width, height) != (WIDTH, HEIGHT) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected Servo fixture dimensions",
+        ));
+    }
+    write!(
+        output,
+        "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+    )?;
+    output.write_all(frame.as_raw())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nagi_network_broker_contract::{Binding, Connected, Error, Request};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     use rustls::AlertDescription;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use servo::{
+        DevicePoint, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
+    };
     use std::fs::OpenOptions;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -209,13 +248,25 @@ mod tests {
 
     fn export_frame(path: &Path, frame: &RgbaImage) -> io::Result<()> {
         let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let (width, height) = frame.dimensions();
-        write!(
-            output,
-            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
-        )?;
-        output.write_all(frame.as_raw())?;
+        write_pam_frame(&mut output, frame)?;
         output.sync_all()
+    }
+
+    #[test]
+    fn fixed_page_pam_writes_exactly_one_bounded_frame() {
+        let expected_header =
+            b"P7\nWIDTH 64\nHEIGHT 32\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+        let mut output = Vec::new();
+        let wrong = RgbaImage::new(WIDTH + 1, HEIGHT);
+        assert_eq!(
+            write_pam_frame(&mut output, &wrong).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+        );
+        assert!(output.is_empty());
+        let exact = RgbaImage::new(WIDTH, HEIGHT);
+        write_pam_frame(&mut output, &exact).unwrap();
+        assert_eq!(&output[..expected_header.len()], expected_header);
+        assert_eq!(&output[expected_header.len()..], exact.as_raw());
     }
 
     #[test]

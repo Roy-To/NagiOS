@@ -818,8 +818,12 @@ mod tests {
     #[test]
     fn pidfd_less_direct_child_cleanup_uses_the_shared_exact_reap_owner() {
         let mut reaper = Pid1ChildReaper::default();
-        let ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        let media = Arc::new(());
+        let retained = Arc::downgrade(&media);
+        let mut ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        ticket.retain_resource(media);
         reaper.register(ticket.clone()).unwrap();
+        assert!(retained.upgrade().is_some());
         let mut kernel = FakeKernel::new([Ok(Some(45)), Ok(None)], [], [Ok(Some(status(125)))]);
 
         assert_eq!(reaper.drain(&mut kernel).unwrap(), 1);
@@ -828,6 +832,46 @@ mod tests {
             kernel.events,
             [Event::ObserveAny, Event::ReapExact(45), Event::ObserveAny]
         );
+        drop(ticket);
+        assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn pidfd_less_reaper_owns_media_until_exact_reap() {
+        let mut reaper = Pid1ChildReaper::default();
+        let media = Arc::new(());
+        let retained = Arc::downgrade(&media);
+        let mut ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        ticket.retain_resource(media);
+        reaper.register(ticket).unwrap();
+
+        let mut alive = FakeKernel::new([Ok(None)], [], []);
+        assert_eq!(reaper.drain(&mut alive).unwrap(), 0);
+        assert!(retained.upgrade().is_some());
+
+        let mut exited = FakeKernel::new([Ok(Some(45)), Ok(None)], [], [Ok(Some(status(125)))]);
+        assert_eq!(reaper.drain(&mut exited).unwrap(), 1);
+        assert_eq!(
+            exited.events,
+            [Event::ObserveAny, Event::ReapExact(45), Event::ObserveAny]
+        );
+        assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn pidfd_less_failed_registration_retains_media_with_unknown_exit() {
+        let mut reaper = Pid1ChildReaper::default();
+        let mut ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        reaper.register(ReapTicket::new(45, 9045).unwrap()).unwrap();
+        let media = Arc::new(());
+        let retained = Arc::downgrade(&media);
+        ticket.retain_resource(media);
+
+        assert!(reaper.register(ticket.clone()).is_err());
+        reaper.retain_failed_ticket(ticket.clone());
+        assert!(ticket.exit_status().is_err());
+        drop(ticket);
+        assert!(retained.upgrade().is_some());
     }
 
     #[derive(Default)]
