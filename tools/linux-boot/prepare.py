@@ -290,7 +290,8 @@ def _parse_kernel_config(data: bytes, architecture: str) -> dict[str, str]:
     return values
 
 
-def _validate_init_elf(fd: int, size: int, architecture: str) -> None:
+def validate_init_elf_fd(fd: int, size: int, architecture: str) -> None:
+    """Validate a held ELF with bounded reads of its headers."""
     _validate_init_elf_reader(
         lambda count, offset: _read_at(fd, count, offset, "Nagi init artifact"),
         size, architecture,
@@ -656,7 +657,7 @@ def prepare_bundle(
         if kernel_build_record_path is not None:
             build_record_fd, _ = _open_input(kernel_build_record_path, "kernel build record")
         kernel_header = _validate_kernel(kernel_fd, kernel_info.st_size, architecture)
-        _validate_init_elf(init_fd, init_info.st_size, architecture)
+        validate_init_elf_fd(init_fd, init_info.st_size, architecture)
         kernel_actual, kernel_size = _hash_fd(kernel_fd, "Linux kernel artifact")
         if kernel_actual != kernel_expected:
             raise InputError(f"Linux kernel SHA-256 mismatch: expected {kernel_expected}, got {kernel_actual}")

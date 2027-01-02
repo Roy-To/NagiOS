@@ -15,6 +15,7 @@ use std::fs::{self, File};
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::sync::Arc;
 
 const MAPPING_NAME: &[u8] = b"nagi-development-servo";
 const MOUNT_PATH: &str = "/nagi-servo";
@@ -190,7 +191,7 @@ pub(in crate::linux_init) struct VerifiedServoWorker {
 impl VerifiedServoWorker {
     /// Use the launch owner's shmem budget. The source mount stays noexec.
     pub(in crate::linux_init) fn stage(
-        self,
+        self: &Arc<Self>,
         max_executable_bytes: NonZeroU64,
     ) -> Result<StagedServoExecutable, &'static str> {
         let file = stage_executable(
@@ -199,14 +200,17 @@ impl VerifiedServoWorker {
             self.descriptor.worker_sha256(),
             max_executable_bytes,
         )?;
-        Ok(StagedServoExecutable { file, _media: self })
+        Ok(StagedServoExecutable {
+            file,
+            _media: Arc::clone(self),
+        })
     }
 }
 
 pub(in crate::linux_init) struct StagedServoExecutable {
     file: File,
     // Keep authenticated source and mount ownership through exact child reap.
-    _media: VerifiedServoWorker,
+    _media: Arc<VerifiedServoWorker>,
 }
 
 impl StagedServoExecutable {
@@ -241,7 +245,44 @@ fn stage_executable(
     }
     // Verify the sealed file itself, then hand off that same descriptor.
     verify_worker(&executable, length, expected)?;
+    // SAFETY: The verified length is fixed and F_SEAL_WRITE prevents changes.
+    unsafe { validate_immutable_executable(&executable, length) }?;
     Ok(executable)
+}
+
+/// The file must have exactly this length and remain immutable during the call.
+unsafe fn validate_immutable_executable(file: &File, length: u64) -> Result<(), &'static str> {
+    let length = isize::try_from(length)
+        .ok()
+        .filter(|&length| length > 0)
+        .ok_or("servo_worker_format_unavailable")? as usize;
+    // SAFETY: The caller supplies a fixed file extent. The mapping is read-only.
+    let address = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if address == libc::MAP_FAILED {
+        return Err("servo_worker_format_unavailable");
+    }
+    let result = if address.is_null() {
+        Err("servo_worker_format_unavailable")
+    } else {
+        // SAFETY: The mapping covers the slice and the file cannot change.
+        let image = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), length) };
+        crate::linux_init::validate_static_x86_64_elf(image)
+            .map_err(|_| "servo_worker_format_rejected")
+    };
+    // SAFETY: The mapping is still live and the slice is no longer borrowed.
+    if unsafe { libc::munmap(address, length) } != 0 {
+        return Err("servo_worker_format_unavailable");
+    }
+    result
 }
 
 fn copy_worker(source: &File, destination: &File, length: u64) -> Result<(), &'static str> {
@@ -316,6 +357,7 @@ fn verify_digest(file: &File, length: u64, expected: &str) -> std::io::Result<bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux_init::process_lifecycle_tests::synthetic_static_elf;
     use std::fs::{remove_file, OpenOptions};
     use std::io::{Seek, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -380,24 +422,52 @@ mod tests {
     #[test]
     fn kernel_seals_protect_the_verified_executable() {
         let mut source = fixture_file("seal-source");
-        source.write_all(b"worker fixture").unwrap();
-        let digest = format!("{:x}", Sha256::digest(b"worker fixture"));
-        let budget = NonZeroU64::new(14).unwrap();
-        let executable = stage_executable(&source, 14, &digest, budget).unwrap();
+        let image = synthetic_static_elf();
+        source.write_all(&image).unwrap();
+        let digest = format!("{:x}", Sha256::digest(image));
+        let length = image.len() as u64;
+        let budget = NonZeroU64::new(length).unwrap();
+        let executable = stage_executable(&source, length, &digest, budget).unwrap();
         assert!(fcntl_get_seals(&executable)
             .unwrap()
             .contains(EXECUTABLE_SEALS));
         assert!(executable.write_at(b"W", 0).is_err());
-        assert!(executable.set_len(13).is_err());
-        assert!(executable.set_len(15).is_err());
+        assert!(executable.set_len(length - 1).is_err());
+        assert!(executable.set_len(length + 1).is_err());
         assert!(fchmod(&executable, Mode::from_raw_mode(0o444)).is_err());
 
-        source.write_at(b"W", 0).unwrap();
+        source.write_at(&[3], 64).unwrap(); // PT_INTERP in place of PT_LOAD.
         assert_eq!(
-            stage_executable(&source, 14, &digest, budget).unwrap_err(),
+            stage_executable(&source, length, &digest, budget).unwrap_err(),
             "servo_worker_digest_mismatch",
         );
-        assert!(verify_worker(&executable, 14, &digest).is_ok());
+        let mut changed = image;
+        changed[64] = 3;
+        let changed_digest = format!("{:x}", Sha256::digest(changed));
+        assert_eq!(
+            stage_executable(&source, length, &changed_digest, budget).unwrap_err(),
+            "servo_worker_format_rejected",
+        );
+        assert!(verify_worker(&executable, length, &digest).is_ok());
+    }
+
+    #[test]
+    fn immutable_format_check_requires_static_executable_with_valid_extent() {
+        let mut file = fixture_file("format-source");
+        let image = synthetic_static_elf();
+        file.write_all(&image).unwrap();
+        let length = image.len() as u64;
+        // SAFETY: This test owns the only open descriptor to the unlinked file
+        // and does not mutate it while validation runs.
+        assert_eq!(
+            unsafe { validate_immutable_executable(&file, length) },
+            Ok(())
+        );
+        file.set_len(length - 1).unwrap();
+        assert_eq!(
+            unsafe { validate_immutable_executable(&file, length - 1) },
+            Err("servo_worker_format_rejected"),
+        );
     }
 
     #[test]

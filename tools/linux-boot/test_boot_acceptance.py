@@ -380,10 +380,10 @@ class AcceptanceTests(unittest.TestCase):
                 return elf[offset:offset + size]
             with patch.object(prepare.os, "pread", side_effect=pread):
                 if elf == synthetic_static_elf():
-                    prepare._validate_init_elf(97, len(elf), "x86_64")
+                    prepare.validate_init_elf_fd(97, len(elf), "x86_64")
                 else:
                     with self.assertRaises(prepare.InputError):
-                        prepare._validate_init_elf(97, len(elf), "x86_64")
+                        prepare.validate_init_elf_fd(97, len(elf), "x86_64")
 
     def test_actual_generator_with_memory_only_io(self):
         elf = synthetic_static_elf()
