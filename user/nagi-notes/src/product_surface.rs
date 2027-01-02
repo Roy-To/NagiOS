@@ -2547,10 +2547,16 @@ impl NotesProductCanvas {
             .iter()
             .map(|&(_, _, w)| w + POINTER_CONTROL_GAP)
             .sum();
-        if view.revision_restore.is_some() && controls_width > text_width {
-            // The restore action is optional guidance. Keep Cancel visible
-            // even when the localized confirmation label does not fit.
-            controls.retain(|(code, _, _)| *code != Some(INPUT_KEY_ENTER));
+        if controls_width > text_width {
+            if view.revision_restore.is_some() {
+                // The restore action is optional guidance. Keep Cancel visible
+                // even when the localized confirmation label does not fit.
+                controls.retain(|(code, _, _)| *code != Some(INPUT_KEY_ENTER));
+            } else {
+                // Adding revision preview must not hide the pre-existing
+                // controls when that optional button makes the row too wide.
+                controls.retain(|(code, _, _)| *code != Some(INPUT_KEY_PREVIOUS_REVISION));
+            }
             controls_width = controls
                 .iter()
                 .map(|&(_, _, w)| w + POINTER_CONTROL_GAP)
@@ -3244,7 +3250,7 @@ mod tests {
     use super::layout_tests::discard;
     use super::{
         glyph, lookup_glyph, rgba, NotesProductCanvas, NotesProductView, ProductInputOutcome,
-        ProductStorageState, INPUT_KEY_BACKSPACE, LIGHT_THEME,
+        ProductStorageState, INPUT_KEY_BACKSPACE, INPUT_KEY_DELETE, LIGHT_THEME,
     };
     use crate::{
         surface::PRODUCT_NOTES_APP_ID, Block, BlockKind, InMemoryNoteStore, Locale, NoteDocument,
@@ -3635,6 +3641,48 @@ mod tests {
         );
         assert_eq!(view.selected_document.as_ref(), Some(&current));
         assert_eq!(view.restore_notice, None);
+    }
+
+    #[test]
+    fn narrow_note_keeps_existing_controls_when_revision_button_does_not_fit() {
+        use super::INPUT_KEY_PREVIOUS_REVISION;
+        use crate::owner_channel::OwnerChannelNoteStore;
+
+        let (child, _owner) = UnixStream::pair().unwrap();
+        let restore_owner = Arc::new(OwnerChannelNoteStore::new(child).unwrap());
+        let store = Arc::new(InMemoryNoteStore::new());
+        let previous = store
+            .commit(
+                &NoteDocument::new(ObjectId(0x79), "Previous", Timestamp(1)),
+                0,
+            )
+            .unwrap();
+        let mut current = previous.clone();
+        current.title = "Current".to_owned();
+        store.commit(&current, previous.revision).unwrap();
+
+        let mut view = NotesProductView::with_store(Locale::EnUs, store);
+        view.restore_owner = Some(restore_owner);
+        let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+        view.draw(&mut canvas);
+
+        for code in [
+            INPUT_KEY_ENTER,
+            INPUT_KEY_TAB,
+            INPUT_KEY_DELETE,
+            INPUT_KEY_ESCAPE,
+        ] {
+            assert!(
+                view.pointer_controls
+                    .iter()
+                    .any(|control| control.code == Some(code)),
+                "existing control {code} was hidden"
+            );
+        }
+        assert!(!view
+            .pointer_controls
+            .iter()
+            .any(|control| control.code == Some(INPUT_KEY_PREVIOUS_REVISION)));
     }
 
     fn check_previous_revision_restore(reply_unknown: bool) {
