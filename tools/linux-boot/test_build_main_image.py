@@ -81,6 +81,132 @@ class IdentityTrialImageTests(unittest.TestCase):
             self.assertEqual(key.read_bytes(), b"original anchor")
 
 
+class UnsignedOutputProjectionTests(unittest.TestCase):
+    def test_m29_pid1_key_placeholder_replacement_is_exact(self):
+        placeholder = subject.M29_PID1_KEY_PLACEHOLDER
+        public_key = bytes(reversed(range(32)))
+        self.assertNotEqual(placeholder, public_key)
+        linked_image = b"prefix" + placeholder + b"middle" + placeholder + b"suffix"
+
+        replaced, occurrences = subject._replace_m29_pid1_key_placeholder(
+            linked_image, public_key,
+        )
+
+        self.assertEqual(occurrences, 2)
+        self.assertEqual(replaced, b"prefix" + public_key + b"middle" + public_key + b"suffix")
+        with self.assertRaisesRegex(RuntimeError, "placeholder is missing"):
+            subject._replace_m29_pid1_key_placeholder(b"no placeholder", public_key)
+        with self.assertRaisesRegex(ValueError, "distinct 32-byte"):
+            subject._replace_m29_pid1_key_placeholder(linked_image, placeholder)
+
+    def test_initramfs_projection_omits_signed_payloads_and_keeps_unsigned_entries(self):
+        files = [
+            ("dev", 0o40755, b""),
+            ("catalog.bin", 0o100600, b"key-dependent catalog signature"),
+            ("nagi-data-selection.signed", 0o100644, b"selection and signature"),
+            ("nagi-system-boot-metadata.signed", 0o100644, b"metadata and signature"),
+            ("package-store/package-random.xapp", 0o100600, b"key-dependent package"),
+            ("init", 0o100755, b"stable init:" + bytes(range(32)) + b":end"),
+            ("lib/init.so", 0o100755, b"stable module"),
+        ]
+        records = subject._parse_newc_records(
+            subject.newc(files, {}), retain_payloads=None,
+        )[1]
+        projected = subject.unsigned_initramfs_projection(
+            records, bytes(range(32)),
+        )
+        self.assertEqual([entry["name"] for entry in projected], ["dev", "init", "lib/init.so"])
+        self.assertEqual(projected[2], {
+            "inode": 7, "name": "lib/init.so", "mode": 0o100755,
+            "uid": 0, "gid": 0, "nlink": 1,
+            "mtime": 0, "devmajor": 0, "devminor": 0,
+            "size": len(b"stable module"), "rdevmajor": 0, "rdevminor": 0,
+            "namesize": len("lib/init.so") + 1, "check": 0,
+            "sha256": subject.sha256(b"stable module"),
+        })
+        records[-2][1][5] = 1234
+        self.assertEqual(
+            subject.unsigned_initramfs_projection(records, bytes(range(32)))[2]["mtime"],
+            1234,
+        )
+
+    def test_projection_contains_unsigned_regions_and_full_fixed_data_template(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            repo, assets, work, output = (root / name for name in ("repo", "assets", "work", "out"))
+            for directory in (repo, assets, work, output):
+                directory.mkdir()
+            (assets / "kernel.bzImage").write_bytes(b"stable kernel")
+            (output / "data-template.raw").write_bytes(b"fixed-time fixed-uuid ext4 image")
+            (work / "org.nagi.files.manifest").write_bytes(b"files manifest\n")
+            built = {subject.IDENTITY_EXECUTABLE: root / "identity.elf"}
+            built[subject.IDENTITY_EXECUTABLE].write_bytes(b"identity ELF")
+            (work / "identity.xapp.region").write_bytes(b"unsigned identity XAPP")
+            for name, manifest, *_ in subject.APPS:
+                if manifest is not None:
+                    path = repo / manifest
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(f"manifest for {name}\n".encode())
+                region = work / f"{name}.region"
+                region.write_bytes(f"unsigned region {name}\n".encode())
+                executable = root / f"{name}.elf"
+                executable.write_bytes(f"ELF {name}\n".encode())
+                built[name] = executable
+            data = subject.DataFixture(
+                output / "data-template.raw", b"fixed selection preimage\n" + bytes(64),
+            )
+            public_key = bytes(range(32))
+            init_payload = b"stable init:" + public_key + b":end"
+            records = subject._parse_newc_records(
+                subject.newc(
+                    [("nagi-data-selection.signed", 0o100644, b"random signature"),
+                     ("init", 0o100755, init_payload)],
+                    {},
+                ),
+                retain_payloads=None,
+            )[1]
+
+            projection = subject.unsigned_output_projection(
+                repo, assets, work, output, built, records,
+                public_key=public_key, data=data, source_commit="a" * 40,
+                test_filesystem_uuid="b31f0417-8624-4768-a80d-c9d555bc060a",
+                test_e2fs_time=1_700_000_000,
+            )
+            self.assertEqual(projection["schema"], "nagi-main-image-unsigned-projection-v1")
+            self.assertEqual(projection["data_template_sha256"],
+                             subject.sha256(b"fixed-time fixed-uuid ext4 image"))
+            self.assertEqual(projection["data_selection_preimage_sha256"],
+                             subject.sha256(b"fixed selection preimage\n"))
+            self.assertEqual(projection["initramfs_unsigned_entries"][0]["sha256"],
+                             subject.sha256(b"stable init:" + bytes(32) + b":end"))
+            self.assertEqual(projection["initramfs_unsigned_entries"][0]
+                             ["public_key_occurrences_zeroed"], 1)
+            self.assertEqual(set(projection["packages"]), {name for name, *_ in subject.APPS})
+            self.assertNotIn("signatures", json.dumps(projection))
+
+    def test_data_uuid_and_e2fs_time_are_explicit_test_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            template = Path(folder) / "data-template.raw"
+            signer = mock.Mock()
+            signer.sign.return_value = bytes(64)
+            with mock.patch.object(subject, "DATA_TEMPLATE_BYTES", 16), \
+                 mock.patch.object(subject, "run") as run:
+                fixture = subject.prepare_data_fixture(
+                    template, signer, None,
+                    test_filesystem_uuid="b31f0417-8624-4768-a80d-c9d555bc060a",
+                    test_e2fs_time=1_700_000_000,
+                )
+            self.assertIn("-U", run.call_args_list[0].args[0])
+            self.assertIn("b31f0417-8624-4768-a80d-c9d555bc060a",
+                          run.call_args_list[0].args[0])
+            self.assertTrue(any(f"hash_seed={subject.REPRO_TEST_EXT4_HASH_SEED}" in argument
+                                for argument in run.call_args_list[0].args[0]))
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs["env"]["E2FSPROGS_FAKE_TIME"], "1700000000")
+            self.assertIn(b"filesystem-uuid=b31f0417-8624-4768-a80d-c9d555bc060a\n",
+                          fixture.signed_selection)
+
+
 class SdkSampleImageTests(unittest.TestCase):
     def test_build_receipt_distinguishes_signed_package_and_executable(self):
         with tempfile.TemporaryDirectory() as folder:
