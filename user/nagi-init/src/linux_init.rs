@@ -87,14 +87,6 @@ mod linux_c3_boot_launch;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    nagi_dev_local_ai,
-    feature = "linux-home-app"
-))]
-#[path = "linux_local_ai_request.rs"]
-mod linux_local_ai_request;
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
     any(all(nagi_dev_local_ai, feature = "linux-home-app"), test)
 ))]
 #[cfg_attr(
@@ -103,6 +95,14 @@ mod linux_local_ai_request;
 )]
 #[path = "linux_local_ai_memory.rs"]
 mod linux_local_ai_memory;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_dev_local_ai,
+    feature = "linux-home-app"
+))]
+#[path = "linux_local_ai_request.rs"]
+mod linux_local_ai_request;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
