@@ -832,7 +832,7 @@ impl JobRequest {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRecord {
     schema_version: u16,
@@ -861,6 +861,98 @@ pub struct JobRecord {
     retry_at: Option<TimestampMillis>,
     cancellation_requested_at: Option<TimestampMillis>,
     stop_reason: Option<StopReason>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJobOwner {
+    principal: String,
+    profile: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJobRecord {
+    schema_version: u16,
+    revision: u64,
+    id: JobId,
+    owner: RawJobOwner,
+    handler: HandlerRef,
+    trigger: JobTrigger,
+    priority: JobPriority,
+    constraints: JobConstraints,
+    state: JobState,
+    retry_policy: RetryPolicy,
+    dependencies: Vec<DependencyRef>,
+    dependency_failure_policy: DependencyFailurePolicy,
+    idempotency_key: Option<IdempotencyKey>,
+    request_ref: Option<OpaqueRef>,
+    correlation_ref: Option<OpaqueRef>,
+    checkpoint_ref: Option<CheckpointRef>,
+    progress: Option<ProgressSummary>,
+    attempt_count: u8,
+    enqueue_sequence: u64,
+    created_at: TimestampMillis,
+    updated_at: TimestampMillis,
+    started_at: Option<TimestampMillis>,
+    finished_at: Option<TimestampMillis>,
+    retry_at: Option<TimestampMillis>,
+    cancellation_requested_at: Option<TimestampMillis>,
+    stop_reason: Option<StopReason>,
+}
+
+impl TryFrom<RawJobRecord> for JobRecord {
+    type Error = ConstraintError;
+
+    fn try_from(raw: RawJobRecord) -> Result<Self, Self::Error> {
+        let principal =
+            PrincipalRef::new(raw.owner.principal).map_err(|_| ConstraintError::InvalidOwner)?;
+        let profile = raw
+            .owner
+            .profile
+            .map(OwnerProfileRef::new)
+            .transpose()
+            .map_err(|_| ConstraintError::InvalidOwner)?;
+
+        Ok(Self {
+            schema_version: raw.schema_version,
+            revision: raw.revision,
+            id: raw.id,
+            owner: JobOwner::from_authenticated_adapter(principal, profile),
+            handler: raw.handler,
+            trigger: raw.trigger,
+            priority: raw.priority,
+            constraints: raw.constraints,
+            state: raw.state,
+            retry_policy: raw.retry_policy,
+            dependencies: raw.dependencies,
+            dependency_failure_policy: raw.dependency_failure_policy,
+            idempotency_key: raw.idempotency_key,
+            request_ref: raw.request_ref,
+            correlation_ref: raw.correlation_ref,
+            checkpoint_ref: raw.checkpoint_ref,
+            progress: raw.progress,
+            attempt_count: raw.attempt_count,
+            enqueue_sequence: raw.enqueue_sequence,
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+            started_at: raw.started_at,
+            finished_at: raw.finished_at,
+            retry_at: raw.retry_at,
+            cancellation_requested_at: raw.cancellation_requested_at,
+            stop_reason: raw.stop_reason,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for JobRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawJobRecord::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1162,8 +1254,14 @@ pub fn encode_job_record(record: &JobRecord) -> Result<Vec<u8>, JobRecordCodecEr
 }
 
 pub fn decode_job_record(bytes: &[u8]) -> Result<JobRecord, JobRecordCodecError> {
-    let record: JobRecord =
+    let raw: RawJobRecord =
         serde_json::from_slice(bytes).map_err(|_| JobRecordCodecError::Malformed)?;
+    if raw.schema_version != JOB_RECORD_SCHEMA_VERSION {
+        return Err(JobRecordCodecError::InvalidRecord(
+            ConstraintError::UnsupportedSchemaVersion,
+        ));
+    }
+    let record = JobRecord::try_from(raw).map_err(JobRecordCodecError::InvalidRecord)?;
     record
         .validate()
         .map_err(JobRecordCodecError::InvalidRecord)?;
