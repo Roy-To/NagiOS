@@ -91,6 +91,17 @@ mod linux_data_start_reserve;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
+    any(all(nagi_dev_local_ai, feature = "linux-home-app"), test)
+))]
+#[cfg_attr(
+    not(all(nagi_dev_local_ai, feature = "linux-home-app")),
+    allow(dead_code)
+)]
+#[path = "linux_local_ai_memory.rs"]
+mod linux_local_ai_memory;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
     nagi_dev_local_ai,
     feature = "linux-home-app"
 ))]
